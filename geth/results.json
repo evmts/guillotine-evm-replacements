@@ -1,0 +1,203 @@
+{
+  "client": "geth",
+  "start_utc": "2026-12-11T15:10:51.303756+00:00",
+  "platform": "Linux-7.0.0-38-generic-x86_64-with-glibc2.39",
+  "go": "go version go1.26.8 linux/amd64",
+  "c_compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "cpu": 36,
+  "library_sha256": "307c5f47a1432001307201f3b7d2111aa7f153d1114c25bba4cb69d28a54db75",
+  "load_before": [
+    151.310546875,
+    149.2822265625,
+    118.4638671875
+  ],
+  "load_after": [
+    153.34228515625,
+    149.7841796875,
+    118.95751953125
+  ],
+  "benchtime_per_sample": "250ms",
+  "parity_stdout": "=== RUN   TestGuillotineFrameParity\n=== RUN   TestGuillotineFrameParity/add-one\n    guillotine_bench_test.go:56: stock output=000000000000000000000000000000000000000000000000000000000000002a gas_used=24 status=<nil>\n    guillotine_bench_test.go:56: guillotine output=000000000000000000000000000000000000000000000000000000000000002a gas_used=24 status=<nil>\n=== RUN   TestGuillotineFrameParity/add-loop-1024\n    guillotine_bench_test.go:56: stock output=0000000000000000000000000000000000000000000000000000000000000429 gas_used=38935 status=<nil>\n    guillotine_bench_test.go:56: guillotine output=0000000000000000000000000000000000000000000000000000000000000429 gas_used=38935 status=<nil>\n=== RUN   TestGuillotineFrameParity/revert\n    guillotine_bench_test.go:56: stock output=0000000000000000000000000000000000000000000000000000000000000001 gas_used=16 status=execution reverted\n    guillotine_bench_test.go:56: guillotine output=0000000000000000000000000000000000000000000000000000000000000001 gas_used=16 status=execution reverted\n=== RUN   TestGuillotineFrameParity/out-of-gas\n    guillotine_bench_test.go:56: stock output= gas_used=100 status=out of gas\n    guillotine_bench_test.go:56: guillotine output= gas_used=100 status=out of gas\n--- PASS: TestGuillotineFrameParity (0.00s)\n    --- PASS: TestGuillotineFrameParity/add-one (0.00s)\n    --- PASS: TestGuillotineFrameParity/add-loop-1024 (0.00s)\n    --- PASS: TestGuillotineFrameParity/revert (0.00s)\n    --- PASS: TestGuillotineFrameParity/out-of-gas (0.00s)\nPASS\n",
+  "samples": [
+    {
+      "pair": 1,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 264.4,
+        "add-loop-1024": 59391.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 1000000\t       264.4 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    5132\t     59391 ns/op\nPASS\n"
+    },
+    {
+      "pair": 1,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1756.0,
+        "add-loop-1024": 8976.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  163041\t      1756 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   33622\t      8976 ns/op\nPASS\n"
+    },
+    {
+      "pair": 2,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1843.0,
+        "add-loop-1024": 9082.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  164067\t      1843 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   31675\t      9082 ns/op\nPASS\n"
+    },
+    {
+      "pair": 2,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 261.6,
+        "add-loop-1024": 58973.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 1000000\t       261.6 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    4922\t     58973 ns/op\nPASS\n"
+    },
+    {
+      "pair": 3,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 266.5,
+        "add-loop-1024": 59509.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 1000000\t       266.5 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    5012\t     59509 ns/op\nPASS\n"
+    },
+    {
+      "pair": 3,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1773.0,
+        "add-loop-1024": 9962.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  160422\t      1773 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   31957\t      9962 ns/op\nPASS\n"
+    },
+    {
+      "pair": 4,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1814.0,
+        "add-loop-1024": 9293.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  163161\t      1814 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   32414\t      9293 ns/op\nPASS\n"
+    },
+    {
+      "pair": 4,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 263.9,
+        "add-loop-1024": 59434.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 1000000\t       263.9 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    4958\t     59434 ns/op\nPASS\n"
+    },
+    {
+      "pair": 5,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 264.3,
+        "add-loop-1024": 59706.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 1000000\t       264.3 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    4767\t     59706 ns/op\nPASS\n"
+    },
+    {
+      "pair": 5,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1783.0,
+        "add-loop-1024": 9632.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  162570\t      1783 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   33700\t      9632 ns/op\nPASS\n"
+    },
+    {
+      "pair": 6,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1806.0,
+        "add-loop-1024": 10171.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  161316\t      1806 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   29614\t     10171 ns/op\nPASS\n"
+    },
+    {
+      "pair": 6,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 264.2,
+        "add-loop-1024": 59892.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 1000000\t       264.2 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    4995\t     59892 ns/op\nPASS\n"
+    },
+    {
+      "pair": 7,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 264.5,
+        "add-loop-1024": 59534.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 1000000\t       264.5 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    4957\t     59534 ns/op\nPASS\n"
+    },
+    {
+      "pair": 7,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1778.0,
+        "add-loop-1024": 9351.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  162928\t      1778 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   34218\t      9351 ns/op\nPASS\n"
+    },
+    {
+      "pair": 8,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1824.0,
+        "add-loop-1024": 9530.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  162261\t      1824 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   32964\t      9530 ns/op\nPASS\n"
+    },
+    {
+      "pair": 8,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 261.8,
+        "add-loop-1024": 59575.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 1000000\t       261.8 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    4948\t     59575 ns/op\nPASS\n"
+    },
+    {
+      "pair": 9,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 264.5,
+        "add-loop-1024": 59435.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 1000000\t       264.5 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    4914\t     59435 ns/op\nPASS\n"
+    },
+    {
+      "pair": 9,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1794.0,
+        "add-loop-1024": 9833.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  161196\t      1794 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   32872\t      9833 ns/op\nPASS\n"
+    }
+  ],
+  "summary": [
+    {
+      "workload": "add-one",
+      "mode": "warm Osaka frame",
+      "baseline_name": "Geth",
+      "baseline": 264.3,
+      "guillotine": 1794.0,
+      "unit": "ns/call"
+    },
+    {
+      "workload": "add-loop-1024",
+      "mode": "warm Osaka frame",
+      "baseline_name": "Geth",
+      "baseline": 59509.0,
+      "guillotine": 9530.0,
+      "unit": "ns/call"
+    }
+  ]
+}

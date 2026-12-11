@@ -1,0 +1,4 @@
+.build/
+BenchmarkDotNet.Artifacts/
+bin/
+obj/

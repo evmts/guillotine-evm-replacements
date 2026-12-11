@@ -1,0 +1,18 @@
+[
+  {
+    "workload": "add-chain-64",
+    "mode": "warm, Guillotine Tier 1",
+    "baseline_name": "LEVM",
+    "baseline": 2230.651,
+    "guillotine": 3098.009,
+    "unit": "ns/tx"
+  },
+  {
+    "workload": "add-loop-1024",
+    "mode": "warm, Guillotine Tier 2",
+    "baseline_name": "LEVM",
+    "baseline": 41295.784,
+    "guillotine": 3898.295,
+    "unit": "ns/tx"
+  }
+]

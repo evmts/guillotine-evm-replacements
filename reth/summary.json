@@ -1,0 +1,18 @@
+[
+  {
+    "workload": "Osaka ALU loop",
+    "mode": "warm frame, Tier 2 JIT",
+    "baseline_name": "evm2 TCO",
+    "baseline": 13626.321,
+    "guillotine": 1953.76854,
+    "unit": "ns/frame"
+  },
+  {
+    "workload": "Osaka ALU loop",
+    "mode": "warm frame, fused Tier 1",
+    "baseline_name": "evm2 TCO",
+    "baseline": 13672.36448,
+    "guillotine": 7485.01064,
+    "unit": "ns/frame"
+  }
+]

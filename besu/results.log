@@ -1,0 +1,24 @@
+java version "25.0.5.1" 2026-11-17 LTS
+Java(TM) SE Runtime Environment (build 25.0.5.1+4-LTS-20)
+Java HotSpot(TM) 64-Bit Server VM (build 25.0.5.1+4-LTS-20, mixed mode, sharing)
+Linux 7.0.0-38-generic x86_64 GNU/Linux
+Model name:                              AMD EPYC 7443P 24-Core Processor
+307c5f47a1432001307201f3b7d2111aa7f153d1114c25bba4cb69d28a54db75  libguillotine_evmc.so
+parity: status=success gas=38935 output=1065 logs=0 refund=0
+sample,besu_ns_per_call,guillotine_ns_per_call
+1,56334.59,9604.34
+2,54754.07,10547.87
+3,53260.02,10083.72
+4,51868.77,10663.92
+5,51699.19,9754.25
+6,53892.75,13756.97
+7,51471.67,9549.87
+8,61649.93,13001.75
+9,54779.93,9265.08
+10,52481.16,9887.01
+11,58992.93,9360.18
+12,54337.27,9740.16
+13,53347.52,13261.83
+14,72831.58,10470.78
+15,70729.95,10782.27
+median,54337.27,10083.72

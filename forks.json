@@ -1,0 +1,22 @@
+{
+  "geth": {
+    "repository": "https://github.com/roninjin10/go-ethereum-guillotine.git",
+    "branch": "codex/guillotine-evm-replacement",
+    "commit": "dda80f11f66d0ad3437454bd90863ab6aca6e829"
+  },
+  "erigon": {
+    "repository": "https://github.com/evmts/erigon.git",
+    "branch": "codex/guillotine-evm-replacement",
+    "commit": "2c36b4da4254ea52d47878e9a9edad7e98abf5dd"
+  },
+  "foundry": {
+    "repository": "https://github.com/roninjin10/foundry.git",
+    "branch": "codex/guillotine-evm-replacement",
+    "commit": "555d17060b27f905e6c07a512be86889c6696f23"
+  },
+  "ethrex": {
+    "repository": "https://github.com/evmts/ethrex.git",
+    "branch": "codex/guillotine-evm-replacement",
+    "commit": "d2773095a552db559c447dea387f3b7611cbdb41"
+  }
+}

@@ -1,0 +1,18 @@
+[
+  {
+    "workload": "add-chain-64",
+    "mode": "warm, Guillotine Tier 2",
+    "baseline_name": "EthereumJS",
+    "baseline": 248256.601,
+    "guillotine": 190286.163,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "add-loop-1024",
+    "mode": "warm, Guillotine Tier 2",
+    "baseline_name": "EthereumJS",
+    "baseline": 3678210.054,
+    "guillotine": 263176.09,
+    "unit": "ns/call"
+  }
+]

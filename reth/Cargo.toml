@@ -1,0 +1,17 @@
+[package]
+name = "reth-guillotine-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+alloy-primitives = "1"
+evm2 = { version = "=1.0.0", default-features = false, features = ["asm-keccak", "map-foldhash"] }
+libloading = "0.8"
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-evm = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

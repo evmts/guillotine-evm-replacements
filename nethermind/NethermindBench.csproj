@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TieredPGO>true</TieredPGO>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(NethermindSource)/src/Nethermind/Nethermind.Blockchain/Nethermind.Blockchain.csproj" />
+    <ProjectReference Include="$(NethermindSource)/src/Nethermind/Nethermind.Db/Nethermind.Db.csproj" />
+    <ProjectReference Include="$(NethermindSource)/src/Nethermind/Nethermind.Evm/Nethermind.Evm.csproj" />
+    <ProjectReference Include="$(NethermindSource)/src/Nethermind/Nethermind.Specs/Nethermind.Specs.csproj" />
+    <ProjectReference Include="$(NethermindSource)/src/Nethermind/Nethermind.State/Nethermind.State.csproj" />
+    <PackageReference Include="BenchmarkDotNet" Version="0.15.8" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
+  </ItemGroup>
+</Project>

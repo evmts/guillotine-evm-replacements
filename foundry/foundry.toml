@@ -1,0 +1,9 @@
+[profile.default]
+src = "test"
+test = "test"
+libs = []
+solc = "0.8.34"
+evm_version = "osaka"
+optimizer = true
+optimizer_runs = 200
+gas_limit = 300_000_000

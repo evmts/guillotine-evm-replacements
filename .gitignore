@@ -1,0 +1,9 @@
+node_modules/
+.cache/
+.venv/
+__pycache__/
+target/
+build/
+*.so
+*.dylib
+/*/upstream/

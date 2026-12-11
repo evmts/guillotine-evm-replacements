@@ -1,0 +1,18 @@
+[
+  {
+    "workload": "add-one",
+    "mode": "warm Osaka frame",
+    "baseline_name": "Geth",
+    "baseline": 264.3,
+    "guillotine": 1794.0,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "add-loop-1024",
+    "mode": "warm Osaka frame",
+    "baseline_name": "Geth",
+    "baseline": 59509.0,
+    "guillotine": 9530.0,
+    "unit": "ns/call"
+  }
+]

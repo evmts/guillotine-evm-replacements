@@ -1,0 +1,26 @@
+[
+  {
+    "workload": "add-one",
+    "mode": "warm, Guillotine EVMC",
+    "baseline_name": "evmone Baseline",
+    "baseline": 84.173,
+    "guillotine": 1553.31,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "add-chain-64",
+    "mode": "warm, Guillotine EVMC",
+    "baseline_name": "evmone Baseline",
+    "baseline": 386.267,
+    "guillotine": 1740.237,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "add-loop-1024",
+    "mode": "warm, Guillotine EVMC",
+    "baseline_name": "evmone Baseline",
+    "baseline": 27305.667,
+    "guillotine": 8115.069,
+    "unit": "ns/call"
+  }
+]

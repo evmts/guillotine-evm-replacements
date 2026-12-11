@@ -1,0 +1,26 @@
+[
+  {
+    "workload": "add-one",
+    "mode": "warm Osaka frame",
+    "baseline_name": "Erigon",
+    "baseline": 137.0,
+    "guillotine": 1814.0,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "add-loop-1024",
+    "mode": "warm Osaka frame",
+    "baseline_name": "Erigon",
+    "baseline": 33136.0,
+    "guillotine": 10183.0,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "loop3-100M",
+    "mode": "warm Osaka frame",
+    "baseline_name": "Erigon",
+    "baseline": 96596692.0,
+    "guillotine": 13953895.0,
+    "unit": "ns/call"
+  }
+]

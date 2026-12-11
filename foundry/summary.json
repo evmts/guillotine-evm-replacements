@@ -1,0 +1,10 @@
+[
+  {
+    "workload": "forge test, 4,096 Osaka ALU calls",
+    "mode": "whole Forge invocation, Tier 2 JIT",
+    "baseline_name": "evm2 TCO",
+    "baseline": 78.095216,
+    "guillotine": 29.692523,
+    "unit": "ms/invocation"
+  }
+]

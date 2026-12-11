@@ -1,0 +1,10 @@
+[
+  {
+    "workload": "add-loop-1024",
+    "mode": "warm VM transaction frame",
+    "baseline_name": "Nethermind",
+    "baseline": 22818.655975341797,
+    "guillotine": 9018.879348754883,
+    "unit": "ns/call"
+  }
+]

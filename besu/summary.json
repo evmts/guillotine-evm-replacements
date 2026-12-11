@@ -1,0 +1,10 @@
+[
+  {
+    "workload": "add-loop-1024",
+    "mode": "warm message call",
+    "baseline_name": "Besu EVM v2",
+    "baseline": 54337.27,
+    "guillotine": 10083.72,
+    "unit": "ns/call"
+  }
+]

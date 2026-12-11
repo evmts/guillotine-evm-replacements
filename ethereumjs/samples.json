@@ -1,0 +1,181 @@
+{
+  "runtime": {
+    "node": "26.3.0",
+    "bun": "1.4.2",
+    "boringssl": "41bf9b59c2ebf277a7aa427e1ecad5cc80dd4d4f",
+    "openssl": "1.1.0",
+    "llhttp": "9.3.0",
+    "libarchive": "ded82291ab41d5e355831b96b0e1ff49e24d8939",
+    "mimalloc": "6a64e1ba7f5b2130d4efccb67ec87fd0003f0f6a",
+    "picohttpparser": "066d2b1e9ab820703db0837a7255d92d30f0c9f5",
+    "uwebsockets": "744846f844374847c902b5e7fd59b4342a51ef99",
+    "webkit": "2e2aa2290fac856d6f451ceacb58f7f5b44dd057",
+    "zig": "04e7f6ac1e009525bc00934f20199c68f04e0a24",
+    "zlib": "12731092979c6d07f42da27da673a9f6c7b13586",
+    "tinycc": "05f0fafaa3be31e31d7b4b5c17dc60f62c991171",
+    "lolhtml": "725ce499aa9b71e38b7a2d0a9fbb6d7294a4079e",
+    "ares": "c7a3138dcfe3bb0eaaf10c0c24c36dc66dc790ab",
+    "libdeflate": "c8c56a20f8f621e6a966b716b31f1dedab6a41e3",
+    "usockets": "744846f844374847c902b5e7fd59b4342a51ef99",
+    "lshpack": "8905c024b6d052f083a3d11d0a169b3c2735c8a1",
+    "zstd": "f8745da6ff1ad1e7bab384bd1f9d742439278e99",
+    "v8": "14.6.202.34-node.20",
+    "uv": "1.48.0",
+    "napi": "10",
+    "icu": "78.3",
+    "unicode": "17.0",
+    "sqlite": "3.53.2",
+    "modules": "147"
+  },
+  "platform": "linux",
+  "release": "7.0.0-38-generic",
+  "cpu": "AMD EPYC 7443P 24-Core Processor",
+  "calls_per_sample": 1000,
+  "warmup_calls": 1000,
+  "rows": [
+    {
+      "workload": "add-chain-64",
+      "mode": "stock",
+      "state_root": "306fb38e2a38378a1e90d08b59765ba7210c12fd9b20f1487ab2f686e9efd99a",
+      "gas_used": 402,
+      "output": "0000000000000000000000000000000000000000000000000000000000000069",
+      "samples_ns_per_call": [
+        245977.383,
+        241222.18,
+        240301.695,
+        214511.541,
+        230464.666,
+        250535.819,
+        271195.624,
+        264637.062,
+        331057.35,
+        233847.976,
+        321059.315,
+        337995.497
+      ]
+    },
+    {
+      "workload": "add-chain-64",
+      "mode": "tier-1",
+      "state_root": "306fb38e2a38378a1e90d08b59765ba7210c12fd9b20f1487ab2f686e9efd99a",
+      "gas_used": 402,
+      "output": "0000000000000000000000000000000000000000000000000000000000000069",
+      "transport": "bun-ffi",
+      "jit": null,
+      "samples_ns_per_call": [
+        171586.509,
+        205285.927,
+        183765.108,
+        201740.789,
+        174624.715,
+        171607.339,
+        191101.69,
+        197338.69,
+        208774.48,
+        188153.316,
+        206982.151,
+        218057.948
+      ]
+    },
+    {
+      "workload": "add-chain-64",
+      "mode": "tier-2",
+      "state_root": "306fb38e2a38378a1e90d08b59765ba7210c12fd9b20f1487ab2f686e9efd99a",
+      "gas_used": 402,
+      "output": "0000000000000000000000000000000000000000000000000000000000000069",
+      "transport": "bun-ffi",
+      "jit": {
+        "nativeFrames": "13001",
+        "interpretedFrames": "1",
+        "unhashedFrames": "0",
+        "compileFailures": "0"
+      },
+      "samples_ns_per_call": [
+        176339.421,
+        175197.228,
+        220788.823,
+        189970.026,
+        166013.534,
+        178179.522,
+        210637.082,
+        190295.259,
+        194438.858,
+        190277.068,
+        248112.105,
+        227956.23
+      ]
+    },
+    {
+      "workload": "add-loop-1024",
+      "mode": "stock",
+      "state_root": "cdb8ace9cb9a2df0fa912116d9ec45a2921c0db36ce1106fa3a14ab299fab0c6",
+      "gas_used": 38935,
+      "output": "0000000000000000000000000000000000000000000000000000000000000429",
+      "samples_ns_per_call": [
+        2392876.603,
+        3409245.214,
+        3574869.342,
+        3642254.316,
+        3742875.159,
+        3831977.22,
+        3714165.792,
+        3561642.908,
+        4179744.759,
+        3745180.973,
+        3634925.046,
+        3759605.797
+      ]
+    },
+    {
+      "workload": "add-loop-1024",
+      "mode": "tier-1",
+      "state_root": "cdb8ace9cb9a2df0fa912116d9ec45a2921c0db36ce1106fa3a14ab299fab0c6",
+      "gas_used": 38935,
+      "output": "0000000000000000000000000000000000000000000000000000000000000429",
+      "transport": "bun-ffi",
+      "jit": null,
+      "samples_ns_per_call": [
+        232625.139,
+        255535.792,
+        237113.222,
+        282902.395,
+        283901.973,
+        290205.885,
+        248052.523,
+        223875.871,
+        317544.468,
+        309496.558,
+        298054.418,
+        345272.555
+      ]
+    },
+    {
+      "workload": "add-loop-1024",
+      "mode": "tier-2",
+      "state_root": "cdb8ace9cb9a2df0fa912116d9ec45a2921c0db36ce1106fa3a14ab299fab0c6",
+      "gas_used": 38935,
+      "output": "0000000000000000000000000000000000000000000000000000000000000429",
+      "transport": "bun-ffi",
+      "jit": {
+        "nativeFrames": "13001",
+        "interpretedFrames": "1",
+        "unhashedFrames": "0",
+        "compileFailures": "0"
+      },
+      "samples_ns_per_call": [
+        229753.409,
+        232061.607,
+        264384.542,
+        247721.62,
+        349386.285,
+        337157.084,
+        238485.344,
+        269793.149,
+        314182.699,
+        318083.289,
+        222351.762,
+        261967.639
+      ]
+    }
+  ]
+}

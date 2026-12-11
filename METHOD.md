@@ -1,0 +1,46 @@
+# Benchmark method
+
+Each pair uses a common client revision, execution boundary, workload, fork rules,
+inputs, state, warm-up policy, and machine. The client README identifies the
+timed boundary and the parity checks. Reported speedup is baseline duration
+divided by Guillotine duration. A value below 1× means Guillotine took longer.
+
+Use the upstream benchmark suite where the integration can exercise the same
+workload on both engines. The shared [Osaka fixtures](fixtures/osaka.json)
+provide an additional stateless call comparison. Each fixture reads a 32-byte
+calldata word, adds a fixed value, and returns a 32-byte word. Its gas figures
+cover execution only. Transaction, test-suite, message-call, and EVMC ABI timings
+include different host work, so compare numbers within each row.
+
+Build both variants in release mode with gas checks enabled. Reset state the
+same way across variants and document how caches are warmed. Measure cold and warmed cases
+independently when both are available. Where the interface permits tier
+selection, retain raw results for the fused interpreter and native JIT and
+require native-frame counters before labeling a run JIT. The stock EVMC plugin
+has fixed JIT and cold-tier settings and accepts the fusion option.
+
+To reproduce the native build used by the shared examples, use Zig 0.17.1, a
+stable Rust toolchain and a C compiler. The source pin is
+[`50df26d6f4bb2dac581a9971fbc1f05ba9726287`](https://github.com/evmts/guillotine/tree/50df26d6f4bb2dac581a9971fbc1f05ba9726287).
+
+```sh
+jj git clone --branch main https://github.com/evmts/guillotine.git guillotine-src
+jj -R guillotine-src new 50df26d6f4bb2dac581a9971fbc1f05ba9726287
+# From the root of guillotine-src
+zig build evmc shared napi -Doptimize=ReleaseFast -Dstrip=true
+```
+
+Run the commands in each example directory to verify and measure it. Each
+`summary.json` feeds the root table. Rebuild that table from the repository root.
+
+```sh
+python3 scripts/render-readme.py > README.md
+```
+
+The forks and commit IDs are recorded in [forks.json](forks.json). To populate
+their `upstream/` paths with Jujutsu, run `python3 scripts/checkout-forks.py`.
+Pass a client name to fetch just that fork.
+
+The six actively maintained L1 execution clients listed by Ethereum.org define
+the L1 comparison set. The repository also includes EthereumJS, Foundry,
+Py-EVM, and a standalone EVMC host. [Ethereum execution clients](https://ethereum.org/developers/docs/nodes-and-clients/#execution-clients)

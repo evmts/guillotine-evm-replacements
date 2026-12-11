@@ -1,0 +1,229 @@
+{
+  "client": "erigon",
+  "start_utc": "2026-12-11T15:11:09.611557+00:00",
+  "platform": "Linux-7.0.0-38-generic-x86_64-with-glibc2.39",
+  "go": "go version go1.26.8 linux/amd64",
+  "c_compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "cpu": 36,
+  "library_sha256": "307c5f47a1432001307201f3b7d2111aa7f153d1114c25bba4cb69d28a54db75",
+  "load_before": [
+    153.7509765625,
+    149.9892578125,
+    119.35498046875
+  ],
+  "load_after": [
+    155.88720703125,
+    150.68115234375,
+    120.234375
+  ],
+  "benchtime_per_sample": "250ms",
+  "parity_stdout": "=== RUN   TestGuillotineFrameParity\n=== RUN   TestGuillotineFrameParity/add-one\n    guillotine_bench_test.go:63: stock output=000000000000000000000000000000000000000000000000000000000000002a gas_used=24 status=<nil>\n    guillotine_bench_test.go:63: guillotine output=000000000000000000000000000000000000000000000000000000000000002a gas_used=24 status=<nil>\n=== RUN   TestGuillotineFrameParity/add-loop-1024\n    guillotine_bench_test.go:63: stock output=0000000000000000000000000000000000000000000000000000000000000429 gas_used=38935 status=<nil>\n    guillotine_bench_test.go:63: guillotine output=0000000000000000000000000000000000000000000000000000000000000429 gas_used=38935 status=<nil>\n=== RUN   TestGuillotineFrameParity/revert\n    guillotine_bench_test.go:63: stock output=0000000000000000000000000000000000000000000000000000000000000001 gas_used=16 status=execution reverted\n    guillotine_bench_test.go:63: guillotine output=0000000000000000000000000000000000000000000000000000000000000001 gas_used=16 status=execution reverted\n=== RUN   TestGuillotineFrameParity/out-of-gas\n    guillotine_bench_test.go:63: stock output= gas_used=100 status=out of gas\n    guillotine_bench_test.go:63: guillotine output= gas_used=100 status=out of gas\n=== RUN   TestGuillotineFrameParity/loop3-100M\n    guillotine_bench_test.go:63: stock output= gas_used=100000000 status=out of gas\n    guillotine_bench_test.go:63: guillotine output= gas_used=100000000 status=out of gas\n--- PASS: TestGuillotineFrameParity (0.12s)\n    --- PASS: TestGuillotineFrameParity/add-one (0.00s)\n    --- PASS: TestGuillotineFrameParity/add-loop-1024 (0.00s)\n    --- PASS: TestGuillotineFrameParity/revert (0.00s)\n    --- PASS: TestGuillotineFrameParity/out-of-gas (0.00s)\n    --- PASS: TestGuillotineFrameParity/loop3-100M (0.11s)\nPASS\n",
+  "samples": [
+    {
+      "pair": 1,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 137.4,
+        "add-loop-1024": 33113.0,
+        "loop3-100M": 96588834.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 2200833\t       137.4 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    8995\t     33113 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t       3\t  96588834 ns/op\nPASS\n"
+    },
+    {
+      "pair": 1,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1801.0,
+        "add-loop-1024": 9452.0,
+        "loop3-100M": 13993641.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  161778\t      1801 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   33114\t      9452 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t      20\t  13993641 ns/op\nPASS\n"
+    },
+    {
+      "pair": 2,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1820.0,
+        "add-loop-1024": 10051.0,
+        "loop3-100M": 14028600.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  159349\t      1820 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   29866\t     10051 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t      20\t  14028600 ns/op\nPASS\n"
+    },
+    {
+      "pair": 2,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 136.4,
+        "add-loop-1024": 33358.0,
+        "loop3-100M": 97613366.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 2223258\t       136.4 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    8926\t     33358 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t       3\t  97613366 ns/op\nPASS\n"
+    },
+    {
+      "pair": 3,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 137.3,
+        "add-loop-1024": 33211.0,
+        "loop3-100M": 96474683.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 2183606\t       137.3 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    9019\t     33211 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t       3\t  96474683 ns/op\nPASS\n"
+    },
+    {
+      "pair": 3,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1830.0,
+        "add-loop-1024": 10230.0,
+        "loop3-100M": 13940494.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  160766\t      1830 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   29167\t     10230 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t      20\t  13940494 ns/op\nPASS\n"
+    },
+    {
+      "pair": 4,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1784.0,
+        "add-loop-1024": 10222.0,
+        "loop3-100M": 13838206.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  166466\t      1784 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   29644\t     10222 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t      20\t  13838206 ns/op\nPASS\n"
+    },
+    {
+      "pair": 4,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 138.0,
+        "add-loop-1024": 33006.0,
+        "loop3-100M": 96437359.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 2222947\t       138.0 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    8886\t     33006 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t       3\t  96437359 ns/op\nPASS\n"
+    },
+    {
+      "pair": 5,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 136.5,
+        "add-loop-1024": 33424.0,
+        "loop3-100M": 96737088.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 2223366\t       136.5 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    8955\t     33424 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t       3\t  96737088 ns/op\nPASS\n"
+    },
+    {
+      "pair": 5,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1816.0,
+        "add-loop-1024": 10183.0,
+        "loop3-100M": 14086844.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  162846\t      1816 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   29730\t     10183 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t      20\t  14086844 ns/op\nPASS\n"
+    },
+    {
+      "pair": 6,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1811.0,
+        "add-loop-1024": 10004.0,
+        "loop3-100M": 13903848.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  160659\t      1811 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   31706\t     10004 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t      20\t  13903848 ns/op\nPASS\n"
+    },
+    {
+      "pair": 6,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 137.0,
+        "add-loop-1024": 33136.0,
+        "loop3-100M": 96596692.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 2241061\t       137.0 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    9075\t     33136 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t       3\t  96596692 ns/op\nPASS\n"
+    },
+    {
+      "pair": 7,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 134.2,
+        "add-loop-1024": 32969.0,
+        "loop3-100M": 96425466.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 2271212\t       134.2 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    9196\t     32969 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t       3\t  96425466 ns/op\nPASS\n"
+    },
+    {
+      "pair": 7,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1814.0,
+        "add-loop-1024": 10012.0,
+        "loop3-100M": 13953895.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  162460\t      1814 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   30192\t     10012 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t      20\t  13953895 ns/op\nPASS\n"
+    },
+    {
+      "pair": 8,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1842.0,
+        "add-loop-1024": 10290.0,
+        "loop3-100M": 13805793.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  159372\t      1842 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   29155\t     10290 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t      21\t  13805793 ns/op\nPASS\n"
+    },
+    {
+      "pair": 8,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 137.2,
+        "add-loop-1024": 33158.0,
+        "loop3-100M": 97609818.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 2193177\t       137.2 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    8964\t     33158 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t       3\t  97609818 ns/op\nPASS\n"
+    },
+    {
+      "pair": 9,
+      "backend": "stock",
+      "ns_per_frame": {
+        "add-one": 134.8,
+        "add-loop-1024": 32897.0,
+        "loop3-100M": 97628252.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t 2225449\t       134.8 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t    9140\t     32897 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t       3\t  97628252 ns/op\nPASS\n"
+    },
+    {
+      "pair": 9,
+      "backend": "guillotine",
+      "ns_per_frame": {
+        "add-one": 1795.0,
+        "add-loop-1024": 10705.0,
+        "loop3-100M": 14035637.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm\ncpu: AMD EPYC 7443P 24-Core Processor               \nBenchmarkGuillotineFrame/add-one         \t  163819\t      1795 ns/op\nBenchmarkGuillotineFrame/add-loop-1024   \t   28392\t     10705 ns/op\nBenchmarkGuillotineFrame/loop3-100M      \t      21\t  14035637 ns/op\nPASS\n"
+    }
+  ],
+  "summary": [
+    {
+      "workload": "add-one",
+      "mode": "warm Osaka frame",
+      "baseline_name": "Erigon",
+      "baseline": 137.0,
+      "guillotine": 1814.0,
+      "unit": "ns/call"
+    },
+    {
+      "workload": "add-loop-1024",
+      "mode": "warm Osaka frame",
+      "baseline_name": "Erigon",
+      "baseline": 33136.0,
+      "guillotine": 10183.0,
+      "unit": "ns/call"
+    },
+    {
+      "workload": "loop3-100M",
+      "mode": "warm Osaka frame",
+      "baseline_name": "Erigon",
+      "baseline": 96596692.0,
+      "guillotine": 13953895.0,
+      "unit": "ns/call"
+    }
+  ]
+}
