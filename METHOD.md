@@ -16,12 +16,14 @@ Build both variants in release mode with gas checks enabled. Reset state the
 same way across variants and document how caches are warmed. Measure cold and warmed cases
 independently when both are available. Where the interface permits tier
 selection, retain raw results for the fused interpreter and native JIT and
-require native-frame counters before labeling a run JIT. The stock EVMC plugin
-has fixed JIT and cold-tier settings and accepts the fusion option.
+require native-frame counters before labeling a run JIT. The pinned EVMC plug-in
+keeps the cold tier enabled and the JIT disabled. The benchmark adapters can
+check those settings through EVMC and enable fusion.
 
 To reproduce the native build used by the shared examples, use Zig 0.17.1, a
 stable Rust toolchain and a C compiler. The source pin is
 [`50df26d6f4bb2dac581a9971fbc1f05ba9726287`](https://github.com/evmts/guillotine/tree/50df26d6f4bb2dac581a9971fbc1f05ba9726287).
+Use a repository checkout to include the SDK headers needed by the EVMC adapters.
 
 ```sh
 jj git clone --branch main https://github.com/evmts/guillotine.git guillotine-src
@@ -31,7 +33,9 @@ zig build evmc shared napi -Doptimize=ReleaseFast -Dstrip=true
 ```
 
 Run the commands in each example directory to verify and measure it. Each
-`summary.json` feeds the root table. Rebuild that table from the repository root.
+`upstream-summary.json` feeds the root table. Keep the raw samples and parity
+checks linked from the corresponding client README. Rebuild the index from the
+repository root.
 
 ```sh
 python3 scripts/render-readme.py > README.md

@@ -15,6 +15,7 @@ CLIENTS = (
     ("Besu", "besu"),
     ("Erigon", "erigon"),
     ("ethrex", "ethrex"),
+    ("ZEVM", "zevm"),
     ("evmone / EVMC", "evmc"),
     ("Py-EVM", "py-evm"),
 )
@@ -33,17 +34,19 @@ def render():
     lines = [
         "# Guillotine EVM replacements",
         "",
-        "Runnable examples and paired measurements. Read the [benchmark method](METHOD.md).",
+        "Runnable integrations and paired upstream benchmark results. [Benchmark method](METHOD.md)",
         "",
-        "| Client | Workload | Mode | Baseline | Guillotine | Speedup |",
-        "| --- | --- | --- | ---: | ---: | ---: |",
+        " · ".join(f"[{name}]({directory}/README.md)" for name, directory in CLIENTS),
     ]
+    results = []
     for name, directory in CLIENTS:
         path = ROOT / directory
         example = f"[{name}]({directory}/README.md)"
         if not (path / "README.md").is_file():
             raise ValueError(f"{path} needs a README")
-        summary = path / "summary.json"
+        summary = path / "upstream-summary.json"
+        if not summary.is_file():
+            continue
         rows = json.loads(summary.read_text())
         if not rows:
             raise ValueError(f"{summary} contains no results")
@@ -56,18 +59,26 @@ def render():
                 for key in ("workload", "mode", "unit", "baseline_name")
             }
             stock_time, replacement_time, unit = display_times(baseline, guillotine, values["unit"])
-            lines.append(
+            results.append(
                 f"| {example} | {values['workload']} | {values['mode']} | "
                 f"{stock_time:,.2f} {unit} ({values['baseline_name']}) | "
                 f"{replacement_time:,.2f} {unit} | {baseline / guillotine:.2f}× |"
             )
-    lines.extend(["", "Compare timings within each row.", ""])
+    if results:
+        lines.extend([
+            "",
+            "| Client | Upstream workload | Mode | Baseline | Guillotine | Speedup |",
+            "| --- | --- | --- | ---: | ---: | ---: |",
+            *results,
+            "",
+            "Compare timings within each row.",
+        ])
     forks = json.loads((ROOT / "forks.json").read_text())
     links = [
         f"[{name} fork]({forks[directory]['repository'].removesuffix('.git')}/tree/{forks[directory]['commit']})"
         for name, directory in CLIENTS if directory in forks
     ]
-    lines.extend([" · ".join(links), ""])
+    lines.extend(["", " · ".join(links), ""])
     return "\n".join(lines)
 
 

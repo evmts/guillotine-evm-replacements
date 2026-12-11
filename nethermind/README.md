@@ -1,33 +1,36 @@
 # Nethermind with Guillotine
 
-[Nethermind 2.3.0](https://github.com/NethermindEth/nethermind/tree/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e) exposes an experimental `FrameCodeRunner<EthereumGasPolicy>` constructor parameter. [GuillotineRunner.cs](GuillotineRunner.cs) uses that parameter to run the shared Osaka arithmetic loop on Guillotine EVMC. Nethermind still owns world state and frame lifecycle. Its own RETURN operation stages the native output after the adapter restores the terminal memory and gas.
+## Upstream benchmark
 
-The example accepts the untraced, noncancelable, top-level loop beginning at PC 0. Other frame shapes stay on Nethermind's interpreter. The adapter has no EVMC state callbacks. Nethermind documents runner registration for read-only query environments. This example constructs the VM directly in its benchmark process. [FrameCodeRunner contract](https://github.com/NethermindEth/nethermind/blob/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e/src/Nethermind/Nethermind.Evm/FrameCodeRunner.cs)
+The primary comparison uses Nethermind 2.3.0's `OpcodeChainBenchmarks` at commit `8b187c8c`. The selected cases are `Arithmetic`, `Bitwise`, and `Stack`. Each uses the upstream Osaka bytecode, calldata, state setup, 3,846-opcode normalization, 100,000 workload warmups, and 400,000 STOP refreshes. [Upstream benchmark source](https://github.com/NethermindEth/nethermind/blob/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e/src/Nethermind/Nethermind.Evm.Benchmark/OpcodeChainBenchmarks.cs)
+
+The [harness overlay](upstream/inject.py) selects the noncancelable cases, injects Guillotine via the existing `FrameCodeRunner<EthereumGasPolicy>` seam, and captures parity and coverage. Both variants still use the upstream frame entry, RETURN, cleanup, and in-memory state. The stock VM counts 3,846 opcodes per call, and the replacement adapter reports the fixture's known count at that boundary. The preflight checks gas, returned bytes, logs, refunds, and account state. The run rejects any selected frame that the replacement runner fails to finish.
+
+BenchmarkDotNet medians on an AMD Ryzen 5 PRO 3600 with Ubuntu 24.04 and .NET 11.0.1. Each engine ran in a separate CLR process on logical CPU 2. Times are normalized per opcode using the upstream 3,846-opcode divisor. Guillotine used ReleaseFast EVMC with fusion enabled and the plug-in's fixed JIT-off setting. [Raw BenchmarkDotNet reports](upstream-results.json) · [Parity and frame coverage](upstream-parity.json)
+
+| Upstream case | Nethermind | Guillotine | Speedup |
+| --- | ---: | ---: | ---: |
+| `Arithmetic` | 2.892 ns/opcode | 3.895 ns/opcode | 0.74× |
+| `Bitwise` | 2.481 ns/opcode | 2.943 ns/opcode | 0.84× |
+| `Stack` | 2.173 ns/opcode | 2.971 ns/opcode | 0.73× |
 
 ## Run
 
-Use Linux x86-64, the .NET 11.0.101 SDK, a C compiler, Python 3 and the pinned Guillotine EVMC release build. From the standalone repository root:
+Use Linux x86-64, the .NET 11.0.101 SDK, Python 3, a C compiler, and the [pinned Guillotine build](../METHOD.md). From the repository root:
 
 ```sh
 export GUILLOTINE_SOURCE=/absolute/path/to/guillotine
 export GUILLOTINE_EVMC_LIB=/absolute/path/to/libguillotine_evmc.so
-nethermind/run.sh --verify
-nethermind/run.sh
+nethermind/upstream/run.sh --verify
+taskset -c 2 nethermind/upstream/run.sh
 ```
 
-The script builds from Nethermind's pinned upstream source archive. It pins `Microsoft.Bcl.Cryptography` 10.0.16 in the temporary source tree for both variants so the .NET package audit remains enabled. [Microsoft advisory](https://github.com/advisories/GHSA-jhxf-6qff-p2jg)
+The setup downloads the pinned Nethermind source and pins `Microsoft.Bcl.Cryptography` 10.0.16 for both variants. BenchmarkDotNet 0.15.8 uses its in-process toolchain for .NET 11, with separate invocations and JSON exports under `nethermind/upstream/.build/results/`. [Microsoft advisory](https://github.com/advisories/GHSA-jhxf-6qff-p2jg)
 
-## Benchmark
+## Whole-node EXPB suite
 
-[Program.cs](Program.cs) follows Nethermind's own BenchmarkDotNet [EvmBenchmarks workload harness](https://github.com/NethermindEth/nethermind/blob/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e/src/Nethermind/Nethermind.Evm.Benchmark/EvmBenchmarks.cs). It runs the same VM transaction entry point with the stock interpreter or the injected frame runner. Each call rents fresh frame state and resets the same in-memory world state. Setup verifies output word 1065, 38,935 execution gas, 11,273 opcodes, unchanged account state and zero logs or refund. The release build uses .NET tiered PGO. The EVMC library enables fusion and retains its dispatch cache. Its Tier 0 policy is fixed and native JIT is off.
+Nethermind's default EXPB workflow uses Docker, 100 superblocks, and the AMD64 runner's staged `/mnt/sda/nethermind-flat-snapshot` plus `/mnt/sda/expb-data/github-action-compressed-mainnet-flat.yaml`. The block-pinned flat fixture lives at `/mnt/sda/nethermind-flat-25490000`. The exact staged snapshot and payload sizes are unavailable in the public workflow. Its campaign preflight checks for 2 GiB free at root and 10 GiB beyond staged data, and the job has a 12-hour limit. [Upstream EXPB workflow](https://github.com/NethermindEth/nethermind/blob/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e/.github/workflows/run-expb-reproducible-benchmarks.yml) · [EXPB tool](https://github.com/NethermindEth/execution-payloads-benchmarks)
 
-Linux x86-64, AMD EPYC 7443P, CPU 39, .NET 11.0.1, SDK 11.0.101.
-BenchmarkDotNet 0.15.8 used its in-process toolchain with six warmup
-iterations and twelve measured iterations per engine. The table uses
-BenchmarkDotNet's reported median.
+For sizing context, Nethermind documents a separate public Mainnet archive at block 26,032,570 with a 2.00 TB download, roughly 2.2 TB extracted, and 2.99 TB free required for restore. A whole-node Guillotine comparison needs the matching EXPB snapshot and payload corpus and a validated stateful integration. [Nethermind archive snapshot sizes](https://docs.nethermind.io/fundamentals/archive-snapshots/)
 
-| Workload | Nethermind | Guillotine | Speedup |
-| --- | ---: | ---: | ---: |
-| Osaka add loop × 1,024 | 22.82 µs/call | 9.02 µs/call | 2.53× |
-
-[BenchmarkDotNet report](results.json) · [Raw output and build identity](results.log)
+The earlier shared arithmetic benchmark and its raw samples are kept as a [secondary synthetic example](SYNTHETIC.md).

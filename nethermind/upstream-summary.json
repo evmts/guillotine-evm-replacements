@@ -1,0 +1,26 @@
+[
+  {
+    "workload": "Arithmetic",
+    "mode": "warm upstream frame (Osaka)",
+    "baseline_name": "Nethermind",
+    "baseline": 2.8917335434872475,
+    "guillotine": 3.8951670487473793,
+    "unit": "ns/opcode"
+  },
+  {
+    "workload": "Bitwise",
+    "mode": "warm upstream frame (Osaka)",
+    "baseline_name": "Nethermind",
+    "baseline": 2.4810928804950048,
+    "guillotine": 2.9429445529566785,
+    "unit": "ns/opcode"
+  },
+  {
+    "workload": "Stack",
+    "mode": "warm upstream frame (Osaka)",
+    "baseline_name": "Nethermind",
+    "baseline": 2.173275666378218,
+    "guillotine": 2.97069916152359,
+    "unit": "ns/opcode"
+  }
+]

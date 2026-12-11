@@ -1,0 +1,96 @@
+diff --git a/execution/vm/runtime/guillotine_loop_bench_test.go b/execution/vm/runtime/guillotine_loop_bench_test.go
+new file mode 100644
+index 0000000000..343a25809f
+--- /dev/null
++++ b/execution/vm/runtime/guillotine_loop_bench_test.go
+@@ -0,0 +1,51 @@
++//go:build cgo && guillotinebench
++
++package runtime
++
++import (
++	"errors"
++	"os"
++	"testing"
++
++	"github.com/erigontech/erigon/execution/vm"
++	"github.com/erigontech/erigon/internal/guillotinebench"
++)
++
++func init() {
++	configureLoopBenchmark = configureGuillotineLoop
++}
++
++func configureGuillotineLoop(b *testing.B, cfg *Config, name string, code []byte) bool {
++	b.Helper()
++	switch name {
++	case "loop-100M", "loop2-100M", "loop3-100M":
++	default:
++		return false
++	}
++	backend := os.Getenv("EVM_BACKEND")
++	if backend == "" {
++		return false
++	}
++	if backend != "stock" && backend != "guillotine" {
++		b.Fatalf("unknown EVM_BACKEND %q", backend)
++	}
++	// Keep the upstream workload under the latest standard EVMC revision
++	// on both arms. The runtime default is Amsterdam.
++	cfg.ChainConfig.AmsterdamTime = nil
++	if backend == "stock" {
++		return true
++	}
++	engine, err := guillotinebench.Open(os.Getenv("GUILLOTINE_EVMC_LIB"), code)
++	if err != nil {
++		b.Fatal(err)
++	}
++	b.Cleanup(engine.Close)
++	cfg.EVMConfig.OsakaFrameExecutor = func(code, input []byte, gas uint64) ([]byte, uint64, error) {
++		output, remaining, err := engine.Run(code, input, gas)
++		if errors.Is(err, guillotinebench.ErrOutOfGas) {
++			err = vm.ErrOutOfGas
++		}
++		return output, remaining, err
++	}
++	return true
++}
+diff --git a/execution/vm/runtime/runtime_bench_test.go b/execution/vm/runtime/runtime_bench_test.go
+index 7e8f15ac56..4c162c82a7 100644
+--- a/execution/vm/runtime/runtime_bench_test.go
++++ b/execution/vm/runtime/runtime_bench_test.go
+@@ -357,6 +357,9 @@
+ 	b.StopTimer()
+ }
+ 
++// configureLoopBenchmark is set by the tagged Guillotine benchmark adapter.
++var configureLoopBenchmark func(b *testing.B, cfg *Config, name string, code []byte) bool
++
+ // benchmarkNonModifyingCode benchmarks code, but if the code modifies the
+ // state, this should not be used, since it does not reset the state between runs.
+ func benchmarkNonModifyingCode(gas mdgas.MdGas, code []byte, name string, tracerCode string, b *testing.B) { //nolint:unparam
+@@ -376,6 +379,7 @@
+ 	// TODO revise
+ 	//
+ 	cfg.Origin = accounts.ZeroAddress
++	verify := configureLoopBenchmark != nil && configureLoopBenchmark(b, cfg, name, code)
+ 	//if len(tracerCode) > 0 {
+ 	//	tracer, err := tracers.DefaultDirectory.New(tracerCode, new(tracers.Context), nil, cfg.ChainConfig)
+ 	//	if err != nil {
+@@ -410,8 +414,15 @@
+ 	// cfg.State.CreateAccount(cfg.Origin)
+ 	// set the receiver's (the executing contract) code for execution.
+ 	require.NoError(b, cfg.State.SetCode(destination, code, tracing.CodeChangeUnspecified))
+-	_, warmLeft, _, warmErr := vmenv.Call(sender, destination, nil, gas, cfg.Value, false /* bailout */)
++	output, warmLeft, _, warmErr := vmenv.Call(sender, destination, nil, gas, cfg.Value, false /* bailout */)
+ 	mustOOG(b, warmLeft, warmErr)
++	if verify {
++		if len(output) != 0 {
++			b.Fatalf("%s: unexpected output %x", name, output)
++		}
++		b.Logf("loop-parity name=%s code=%x gas=%d gas_left=%d output=%x status=%v",
++			name, code, gas.Total(), warmLeft.Total(), output, warmErr)
++	}
+ 
+ 	b.Run(name, func(b *testing.B) {
+ 		b.ReportAllocs()

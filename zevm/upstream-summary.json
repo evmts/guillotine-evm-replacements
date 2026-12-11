@@ -1,0 +1,42 @@
+[
+  {
+    "workload": "fib_1000",
+    "mode": "ZEVM upstream archive p50",
+    "baseline_name": "Guillotine Mini",
+    "baseline": 35040,
+    "guillotine": 14230,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "keccak_loop_128",
+    "mode": "ZEVM upstream archive p50",
+    "baseline_name": "Guillotine Mini",
+    "baseline": 59440,
+    "guillotine": 28880,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "sload_sstore_64",
+    "mode": "ZEVM upstream archive p50",
+    "baseline_name": "Guillotine Mini",
+    "baseline": 53310,
+    "guillotine": 8760,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "erc20_transfer",
+    "mode": "ZEVM upstream archive p50",
+    "baseline_name": "Guillotine Mini",
+    "baseline": 6867000,
+    "guillotine": 4900000,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "snailtracer",
+    "mode": "ZEVM upstream archive p50",
+    "baseline_name": "Guillotine Mini",
+    "baseline": 31402000,
+    "guillotine": 22829000,
+    "unit": "ns/call"
+  }
+]

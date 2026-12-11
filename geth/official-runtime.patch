@@ -1,0 +1,246 @@
+diff --git a/core/vm/guillotine_bench_test.go b/core/vm/guillotine_bench_test.go
+index b21eaf03e1..f041bfcc9a 100644
+--- a/core/vm/guillotine_bench_test.go
++++ b/core/vm/guillotine_bench_test.go
+@@ -94,12 +94,15 @@
+ 	if library == "" {
+ 		tb.Fatal("set GUILLOTINE_EVMC_LIB to the absolute path of the Guillotine EVMC v12 library")
+ 	}
+-	engine, err := guillotinebench.Open(library, code)
++	engine, err := guillotinebench.Open(library, guillotinebench.Osaka, code)
+ 	if err != nil {
+ 		tb.Fatal(err)
+ 	}
+ 	tb.Cleanup(engine.Close)
+-	return Config{OsakaFrameExecutor: func(code, input []byte, gas uint64) ([]byte, uint64, error) {
++	return Config{StatelessFrameExecutor: func(revision FrameRevision, code, input []byte, gas uint64) ([]byte, uint64, error) {
++		if revision != FrameOsaka {
++			return nil, 0, errors.New("expected Osaka for the frame benchmark")
++		}
+ 		output, remaining, err := engine.Run(code, input, gas)
+ 		switch {
+ 		case errors.Is(err, guillotinebench.ErrOutOfGas):
+diff --git a/core/vm/interpreter.go b/core/vm/interpreter.go
+index f089b4259a..2407b50863 100644
+--- a/core/vm/interpreter.go
++++ b/core/vm/interpreter.go
+@@ -25,11 +25,19 @@
+ 	"github.com/holiman/uint256"
+ )
+ 
++// FrameRevision identifies the fork used by the stateless frame hook.
++type FrameRevision uint8
++
++const (
++	FrameCancun FrameRevision = iota
++	FrameOsaka
++)
++
+ // Config are the configuration options for the Interpreter
+ type Config struct {
+-	// OsakaFrameExecutor replaces the interpreter for explicitly supported
++	// StatelessFrameExecutor replaces the interpreter for registered Cancun or
+ 	// Osaka bytecode that requires no state, tracing, or host callbacks.
+-	OsakaFrameExecutor func(code, input []byte, gas uint64) (output []byte, gasLeft uint64, err error) `json:"-" toml:"-"`
++	StatelessFrameExecutor func(revision FrameRevision, code, input []byte, gas uint64) (output []byte, gasLeft uint64, err error) `json:"-" toml:"-"`
+ 
+ 	Tracer *tracing.Hooks
+ 
+@@ -118,16 +126,25 @@
+ 		return nil, nil
+ 	}
+ 	contract.Input = input
+-	if execute := evm.Config.OsakaFrameExecutor; execute != nil {
+-		if !evm.chainRules.IsOsaka || evm.chainRules.IsAmsterdam || evm.chainRules.IsBogota ||
++	if execute := evm.Config.StatelessFrameExecutor; execute != nil {
++		if evm.chainRules.IsAmsterdam || evm.chainRules.IsBogota ||
+ 			evm.Config.Tracer != nil || len(evm.Config.ExtraEips) != 0 ||
+ 			evm.Config.EnablePreimageRecording || contract.Gas.StateGas != 0 {
+-			return nil, fmt.Errorf("external Osaka frame executor requires untraced, unmodified Osaka rules")
++			return nil, fmt.Errorf("stateless frame executor requires untraced Cancun or Osaka rules")
++		}
++		var revision FrameRevision
++		switch {
++		case evm.chainRules.IsOsaka:
++			revision = FrameOsaka
++		case evm.chainRules.IsCancun && !evm.chainRules.IsPrague:
++			revision = FrameCancun
++		default:
++			return nil, fmt.Errorf("stateless frame executor requires Cancun or Osaka")
+ 		}
+ 		gas := contract.Gas.ExecutionGas
+-		output, remaining, err := execute(contract.Code, input, gas)
++		output, remaining, err := execute(revision, contract.Code, input, gas)
+ 		if remaining > gas || !contract.Gas.ChargeExecutionOnly(gas-remaining) {
+-			return nil, fmt.Errorf("external Osaka frame returned invalid gas: %d (budget %d)", remaining, gas)
++			return nil, fmt.Errorf("stateless frame returned invalid gas: %d (budget %d)", remaining, gas)
+ 		}
+ 		return output, err
+ 	}
+diff --git a/core/vm/runtime/guillotine_loop_bench_test.go b/core/vm/runtime/guillotine_loop_bench_test.go
+new file mode 100644
+index 0000000000..09fd120ad9
+--- /dev/null
++++ b/core/vm/runtime/guillotine_loop_bench_test.go
+@@ -0,0 +1,51 @@
++//go:build cgo && guillotinebench
++
++package runtime
++
++import (
++	"errors"
++	"os"
++	"testing"
++
++	"github.com/ethereum/go-ethereum/core/vm"
++	"github.com/ethereum/go-ethereum/internal/guillotinebench"
++)
++
++func init() {
++	configureLoopBenchmark = configureGuillotineLoop
++}
++
++func configureGuillotineLoop(b *testing.B, cfg *Config, name string, code []byte) bool {
++	b.Helper()
++	switch name {
++	case "loop-100M", "loop2-100M":
++	default:
++		return false
++	}
++	backend := os.Getenv("EVM_BACKEND")
++	if backend == "" {
++		return false
++	}
++	if backend != "stock" && backend != "guillotine" {
++		b.Fatalf("unknown EVM_BACKEND %q", backend)
++	}
++	if backend == "stock" {
++		return true
++	}
++	engine, err := guillotinebench.Open(os.Getenv("GUILLOTINE_EVMC_LIB"), guillotinebench.Cancun, code)
++	if err != nil {
++		b.Fatal(err)
++	}
++	b.Cleanup(engine.Close)
++	cfg.EVMConfig.StatelessFrameExecutor = func(revision vm.FrameRevision, code, input []byte, gas uint64) ([]byte, uint64, error) {
++		if revision != vm.FrameCancun {
++			return nil, 0, errors.New("expected Cancun for BenchmarkSimpleLoop")
++		}
++		output, remaining, err := engine.Run(code, input, gas)
++		if errors.Is(err, guillotinebench.ErrOutOfGas) {
++			err = vm.ErrOutOfGas
++		}
++		return output, remaining, err
++	}
++	return true
++}
+diff --git a/core/vm/runtime/runtime_test.go b/core/vm/runtime/runtime_test.go
+index 125fae7950..084ca28007 100644
+--- a/core/vm/runtime/runtime_test.go
++++ b/core/vm/runtime/runtime_test.go
+@@ -414,6 +414,9 @@
+ 	}
+ }
+ 
++// configureLoopBenchmark is set by the tagged Guillotine benchmark adapter.
++var configureLoopBenchmark func(b *testing.B, cfg *Config, name string, code []byte) bool
++
+ // benchmarkNonModifyingCode benchmarks code, but if the code modifies the
+ // state, this should not be used, since it does not reset the state between runs.
+ func benchmarkNonModifyingCode(gas uint64, code []byte, name string, tracerCode string, b *testing.B) {
+@@ -450,7 +453,15 @@
+ 	//cfg.State.CreateAccount(cfg.Origin)
+ 	// set the receiver's (the executing contract) code for execution.
+ 	cfg.State.SetCode(destination, code, tracing.CodeChangeUnspecified)
+-	Call(destination, nil, cfg)
++	verify := configureLoopBenchmark != nil && configureLoopBenchmark(b, cfg, name, code)
++	output, left, err := Call(destination, nil, cfg)
++	if verify {
++		if len(output) != 0 || left != 0 || err != vm.ErrOutOfGas {
++			b.Fatalf("%s: output=%x gas_left=%d status=%v", name, output, left, err)
++		}
++		b.Logf("loop-parity name=%s code=%x gas=%d gas_left=%d output=%x status=%v",
++			name, code, gas, left, output, err)
++	}
+ 
+ 	b.Run(name, func(b *testing.B) {
+ 		b.ReportAllocs()
+diff --git a/internal/guillotinebench/engine.go b/internal/guillotinebench/engine.go
+index 5ecdef62b3..07b181c6e0 100644
+--- a/internal/guillotinebench/engine.go
++++ b/internal/guillotinebench/engine.go
+@@ -1,6 +1,6 @@
+ //go:build cgo && guillotinebench
+ 
+-// Package guillotinebench loads Guillotine for isolated Osaka bytecode benchmarks.
++// Package guillotinebench loads Guillotine for isolated bytecode benchmarks.
+ package guillotinebench
+ 
+ /*
+@@ -30,13 +30,13 @@
+ 
+ static struct evmc_result execute(
+     struct evmc_vm* vm, const uint8_t* code, size_t code_len,
+-    const uint8_t* input, size_t input_len, int64_t gas
++    const uint8_t* input, size_t input_len, int64_t gas, enum evmc_revision revision
+ ) {
+     struct evmc_message msg = {
+         .kind = EVMC_CALL, .gas = gas,
+         .input_data = input, .input_size = input_len
+     };
+-    return vm->execute(vm, NULL, NULL, EVMC_OSAKA, &msg, code, code_len);
++    return vm->execute(vm, NULL, NULL, revision, &msg, code, code_len);
+ }
+ 
+ static void release_result(const struct evmc_result* result) {
+@@ -59,16 +59,28 @@
+ 	ErrRevert   = errors.New("Guillotine EVMC frame reverted")
+ )
+ 
++// Revision selects the EVMC rules for all calls on the instance.
++type Revision C.enum_evmc_revision
++
++const (
++	Cancun Revision = C.EVMC_CANCUN
++	Osaka  Revision = C.EVMC_OSAKA
++)
++
+ // Engine owns one EVMC VM and its shared library. Callers use it serially.
+ type Engine struct {
+-	library unsafe.Pointer
+-	vm      *C.struct_evmc_vm
+-	code    map[string]struct{}
++	library  unsafe.Pointer
++	vm       *C.struct_evmc_vm
++	revision Revision
++	code     map[string]struct{}
+ }
+ 
+ // Open checks bytecode once, before timing. Only opcodes that are independent of
+ // host state and the block/transaction environment are accepted.
+-func Open(path string, programs ...[]byte) (*Engine, error) {
++func Open(path string, revision Revision, programs ...[]byte) (*Engine, error) {
++	if revision != Cancun && revision != Osaka {
++		return nil, fmt.Errorf("unsupported revision %d", revision)
++	}
+ 	allowed := make(map[string]struct{}, len(programs))
+ 	for _, code := range programs {
+ 		for pc := 0; pc < len(code); pc++ {
+@@ -98,7 +110,7 @@
+ 		C.dlclose(lib)
+ 		return nil, fmt.Errorf("load EVMC v12 factory and apply execution options: %s", path)
+ 	}
+-	return &Engine{library: lib, vm: vm, code: allowed}, nil
++	return &Engine{library: lib, vm: vm, revision: revision, code: allowed}, nil
+ }
+ 
+ func (e *Engine) Close() {
+@@ -115,7 +127,7 @@
+ 		return nil, 0, fmt.Errorf("frame gas %d exceeds EVMC range", gas)
+ 	}
+ 	result := C.execute(e.vm, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(code))), C.size_t(len(code)),
+-		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(input))), C.size_t(len(input)), C.int64_t(gas))
++		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(input))), C.size_t(len(input)), C.int64_t(gas), C.enum_evmc_revision(e.revision))
+ 	defer C.release_result(&result)
+ 
+ 	if result.gas_left < 0 || uint64(result.gas_left) > gas || result.gas_refund != 0 {

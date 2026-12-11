@@ -1,0 +1,80 @@
+{
+  "start_utc": "2026-12-11T18:04:29.395628+00:00",
+  "platform": "Linux-6.8.0-146-generic-x86_64-with-glibc2.39",
+  "cpu_model": "AMD Ryzen 5 PRO 3600 6-Core Processor",
+  "cpu_affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "java": [
+    "openjdk version \"25.0.5.1\" 2026-11-17 LTS",
+    "OpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)",
+    "OpenJDK 64-Bit Server VM Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS, mixed mode, sharing)"
+  ],
+  "sample_order": [
+    [
+      "stock",
+      "guillotine"
+    ],
+    [
+      "guillotine",
+      "stock"
+    ],
+    [
+      "stock",
+      "guillotine"
+    ]
+  ],
+  "evmc_sha256": "508012f42a37d9304d826f4ea4c723a475eb11ff83cbcb56fc19410e5da5c56b",
+  "script_sha256": "c69ed84506a92ea4710397ad86aa8bf0cd0b662efb6a3edd7f49257675eada31",
+  "results": {
+    "divadd": {
+      "baseline_ns": [
+        5264088535,
+        11571619309,
+        5504337565
+      ],
+      "guillotine_ns": [
+        252515071,
+        250679850,
+        252656950
+      ],
+      "parity": {
+        "stateRoot": "0x50a40498b97253b4093f575bdb506e42084cc97b6eefbe0fc6b2a021e93115a9",
+        "output": "0xff00ffffffffffffffffffffffffffaaffffffffffffffffbc00000000000007",
+        "gasUsed": "0x350c53c1",
+        "pass": true,
+        "fork": "Istanbul"
+      },
+      "guillotine_frames_per_process": 11,
+      "baseline_median_ns": 5504337565,
+      "guillotine_median_ns": 252515071
+    },
+    "divadd_unr100": {
+      "baseline_ns": [
+        2960973227,
+        2973490597,
+        2698794602
+      ],
+      "guillotine_ns": [
+        209499142,
+        211351348,
+        211460624
+      ],
+      "parity": {
+        "stateRoot": "0x460da27a0c67a93a098e046f6deaae1be5fd2e4db56c97c1c39b6cc5dc7394c9",
+        "output": "0xff00ffffffffffffffffffffffffffaaffffffffffffffffbc00000000000007",
+        "gasUsed": "0x1fe68258",
+        "pass": true,
+        "fork": "Istanbul"
+      },
+      "guillotine_frames_per_process": 11,
+      "baseline_median_ns": 2960973227,
+      "guillotine_median_ns": 211351348
+    }
+  }
+}

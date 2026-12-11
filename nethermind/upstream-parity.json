@@ -1,0 +1,44 @@
+{
+  "Arithmetic": {
+    "receipt": {
+      "gas": 11536,
+      "output": "0000000000000000000000000000000000000000000000000000000000000781",
+      "opcodes": 3846,
+      "refund": 0,
+      "logs": 0,
+      "stateRoot": "0x90790e0d482ba05bcc4af9404a406d6c200136c3e854cfbcd73eedf91a3180f1",
+      "balance": "1",
+      "nonce": "0"
+    },
+    "verified_frames": 100001,
+    "timed_job_frames": 886434
+  },
+  "Bitwise": {
+    "receipt": {
+      "gas": 11536,
+      "output": "0000000000000000000000000000000000000000000000000000000000000001",
+      "opcodes": 3846,
+      "refund": 0,
+      "logs": 0,
+      "stateRoot": "0x90790e0d482ba05bcc4af9404a406d6c200136c3e854cfbcd73eedf91a3180f1",
+      "balance": "1",
+      "nonce": "0"
+    },
+    "verified_frames": 100001,
+    "timed_job_frames": 1869474
+  },
+  "Stack": {
+    "receipt": {
+      "gas": 10256,
+      "output": "0000000000000000000000000000000000000000000000000000000000000001",
+      "opcodes": 3846,
+      "refund": 0,
+      "logs": 0,
+      "stateRoot": "0x90790e0d482ba05bcc4af9404a406d6c200136c3e854cfbcd73eedf91a3180f1",
+      "balance": "1",
+      "nonce": "0"
+    },
+    "verified_frames": 100001,
+    "timed_job_frames": 1017506
+  }
+}

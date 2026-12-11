@@ -6,8 +6,8 @@ using Nethermind.Evm.GasPolicy;
 using Nethermind.Int256;
 using Nethermind.Specs.Forks;
 
-// This example accepts one immutable frame shape. EVMC does not expose an
-// interpreter's terminal stack, memory, PC, or opcode count for arbitrary code.
+// Only explicitly selected pure frame shapes are admitted because EVMC does
+// not expose terminal stack, memory, PC, or opcode counts for arbitrary code.
 #pragma warning disable NMEVM0001
 internal sealed class GuillotineRunner : FrameCodeRunner<EthereumGasPolicy>, IDisposable
 {
@@ -16,6 +16,18 @@ internal sealed class GuillotineRunner : FrameCodeRunner<EthereumGasPolicy>, IDi
     public const ulong GasUsed = 38_935;
     public const int Instructions = 3 + 11 * 1024 + 6;
     private readonly NativeVm _native = new();
+    private CodeInfo? _selectedCode;
+    private ulong _gasUsed = GasUsed;
+    private int _instructions = Instructions;
+
+    public void SelectOfficialCode(CodeInfo code, ulong gasUsed, int instructions)
+    {
+        _selectedCode = code;
+        _gasUsed = gasUsed;
+        _instructions = instructions;
+    }
+
+    public bool IsSelected(CodeInfo code) => ReferenceEquals(code, _selectedCode);
     public int Completed { get; private set; }
 
     protected override unsafe EvmExceptionType Run(
@@ -31,29 +43,30 @@ internal sealed class GuillotineRunner : FrameCodeRunner<EthereumGasPolicy>, IDi
         if (ContractVersion != 1 || flags != FrameRunFlags.None || programCounter != 0 ||
             !vm.VmState.IsTopLevel || stack.Head != 0 || vm.VmState.Memory.Size != 0 ||
             !ReferenceEquals(vm.BlockExecutionContext.Spec, Osaka.Instance) ||
-            gas.Value < GasUsed || gas.Value > long.MaxValue ||
-            !codeInfo.CodeSpan.SequenceEqual(Loop))
+            gas.Value < _gasUsed || gas.Value > long.MaxValue ||
+            (_selectedCode is null ? !codeInfo.CodeSpan.SequenceEqual(Loop) : !IsSelected(codeInfo)))
         {
             return Declined;
         }
 
+        ReadOnlySpan<byte> bytecode = _selectedCode is null ? Loop : codeInfo.CodeSpan;
         ReadOnlySpan<byte> input = vm.VmState.Env.InputData.Span;
         Span<byte> output = stackalloc byte[32];
         long left;
-        fixed (byte* code = Loop, data = input, result = output)
-            left = Native.Run(_native, code, (nuint)Loop.Length, data, (nuint)input.Length, (long)gas.Value, result);
+        fixed (byte* code = bytecode, data = input, result = output)
+            left = Native.Run(_native, code, (nuint)bytecode.Length, data, (nuint)input.Length, (long)gas.Value, result);
 
         // The no-host EVMC call has no side effects. Declining is still safe if
         // its result fails the shape check, and the harness checks acceptance.
-        if (left < 0 || gas.Value - (ulong)left != GasUsed)
+        if (left < 0 || gas.Value - (ulong)left != _gasUsed)
             return Declined;
 
         if (!vm.VmState.Memory.TrySaveWord(UInt256.Zero, output))
             return EvmExceptionType.OutOfGas;
 
         gas.Value = (ulong)left;
-        programCounter = Loop.Length;
-        vm.AddOpCodes(Instructions);
+        programCounter = bytecode.Length;
+        vm.AddOpCodes(_instructions);
         EvmExceptionType push = stack.PushUInt256<OffFlag>(new UInt256(32));
         if (push != EvmExceptionType.None)
             return push;

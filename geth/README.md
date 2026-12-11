@@ -5,9 +5,31 @@ The fork adds an opt-in `vm.Config.OsakaFrameExecutor` to Geth v1.17.11. The ben
 - [Geth fork and example](https://github.com/roninjin10/go-ethereum-guillotine/blob/dda80f11f66d0ad3437454bd90863ab6aca6e829/core/vm/guillotine_bench_test.go)
 - [Upstream v1.17.11](https://github.com/ethereum/go-ethereum/tree/8f1cb1550562e2066276b9b815af025758e03926)
 
-## Results
+## Official workload
 
-Median warm frame latency from nine alternating pairs, with `GOMAXPROCS=1` and affinity to logical CPU 36 on a shared Linux AMD EPYC 7443P host. The timed path includes frame execution, gas accounting and result handling. Guillotine uses fusion with the stock EVMC cold tier and fixed JIT-off setting. [Raw samples and parity log](results.json)
+Geth's `BenchmarkSimpleLoop` provides `loop-100M` and `loop2-100M`. The patch enables the Guillotine executor in the benchmark's existing runtime helper, using its default Cancun rules and its 100 million gas budget. Both modes retain the same timed `runtime.Call`. The warm-up verifies empty output, exhausted gas, and the out-of-gas status. [Upstream benchmark](https://github.com/ethereum/go-ethereum/blob/8f1cb1550562e2066276b9b815af025758e03926/core/vm/runtime/runtime_test.go#L465) · [Benchmark patch](official-runtime.patch)
+
+The measured checkout applies that patch to the fork above. These selected cases are tight stateless loops that exercise stack operations, jumps, and fused dispatch.
+
+Median of nine alternating pairs on an AMD Ryzen 5 PRO 3600 running Ubuntu 24.04. Both engines used logical CPU 2 and `GOMAXPROCS=1`. Guillotine used ReleaseFast EVMC with fusion enabled and the EVMC plug-in's fixed JIT-off setting. [Raw samples and parity receipts](upstream-results.json)
+
+| Upstream case | Geth | Guillotine | Speedup |
+| --- | ---: | ---: | ---: |
+| `loop-100M` | 136.22 ms/call | 17.24 ms/call | 7.90× |
+| `loop2-100M` | 211.55 ms/call | 12.28 ms/call | 17.23× |
+
+Set `GUILLOTINE_EVMC_LIB` to the absolute path of the shared library before running the suite.
+
+```sh
+python3 scripts/checkout-forks.py geth
+patch -d geth/upstream -p1 < geth/official-runtime.patch
+python3 geth/measure.py geth geth/upstream --suite upstream \
+  --library "$GUILLOTINE_EVMC_LIB" --out /tmp/geth-upstream-results.json
+```
+
+## Secondary frame measurements
+
+Median warm frame latency from nine alternating pairs, with `GOMAXPROCS=1` and affinity to logical CPU 36 on a shared Linux AMD EPYC 7443P host. The timed path includes frame execution, gas accounting and result handling. Guillotine uses fusion with the stock EVMC cold tier and fixed JIT-off setting. [Raw samples and parity log](results.json) · [Frame summary](summary.json)
 
 | Workload | Geth | Guillotine | Speedup |
 | --- | ---: | ---: | ---: |
@@ -26,7 +48,7 @@ Run from the benchmark repository root. Set `GUILLOTINE_EVMC_LIB` to the absolut
 
 ```sh
 python3 scripts/checkout-forks.py geth
-python3 geth/measure.py geth geth/upstream \
+python3 geth/measure.py geth geth/upstream --suite frames \
   --library "$GUILLOTINE_EVMC_LIB" --out /tmp/geth-results.json
 ```
 

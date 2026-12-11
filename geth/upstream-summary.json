@@ -1,0 +1,18 @@
+[
+  {
+    "workload": "loop-100M",
+    "mode": "warm upstream runtime.Call (Cancun)",
+    "baseline_name": "Geth",
+    "baseline": 136216796.0,
+    "guillotine": 17240670.0,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "loop2-100M",
+    "mode": "warm upstream runtime.Call (Cancun)",
+    "baseline_name": "Geth",
+    "baseline": 211547058.0,
+    "guillotine": 12275455.0,
+    "unit": "ns/call"
+  }
+]

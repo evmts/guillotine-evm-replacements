@@ -4,6 +4,13 @@ node_modules/
 __pycache__/
 target/
 build/
+.build/
 *.so
 *.dylib
-/*/upstream/
+/geth/upstream/
+/erigon/upstream/
+/foundry/upstream/
+/ethrex/upstream/
+/nethermind/upstream/bin/
+/nethermind/upstream/obj/
+/nethermind/upstream/BenchmarkDotNet.Artifacts/

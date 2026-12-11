@@ -1,0 +1,255 @@
+{
+  "client": "erigon",
+  "suite": "upstream",
+  "start_utc": "2026-12-11T17:37:23.386566+00:00",
+  "platform": "Linux-6.8.0-146-generic-x86_64-with-glibc2.39",
+  "go": "go version go1.26.8 linux/amd64",
+  "c_compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "cpu": 2,
+  "library_sha256": "508012f42a37d9304d826f4ea4c723a475eb11ff83cbcb56fc19410e5da5c56b",
+  "load_before": [
+    4.359375,
+    3.392578125,
+    2.62646484375
+  ],
+  "load_after": [
+    2.328125,
+    2.9873046875,
+    2.54345703125
+  ],
+  "benchtime_per_sample": "250ms",
+  "parity_stdout": null,
+  "upstream_parity": [
+    {
+      "workload": "loop-100M",
+      "code": "5b600080808060045a505050505050600056",
+      "gas_used": 100000000,
+      "output": "",
+      "status": "out of gas"
+    },
+    {
+      "workload": "loop2-100M",
+      "code": "5b630102030464010203040550506500000000000056600056",
+      "gas_used": 100000000,
+      "output": "",
+      "status": "out of gas"
+    },
+    {
+      "workload": "loop3-100M",
+      "code": "5b630102030464010203040550506500000000000056",
+      "gas_used": 100000000,
+      "output": "",
+      "status": "out of gas"
+    }
+  ],
+  "samples": [
+    {
+      "pair": 1,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 85873351.0,
+        "loop2-100M": 104381448.0,
+        "loop3-100M": 103276546.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       3\t  85873351 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       3\t 104381448 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t       3\t 103276546 ns/op\t     109 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 1,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17162957.0,
+        "loop2-100M": 12491505.0,
+        "loop3-100M": 12243262.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      16\t  17162957 ns/op\t     440 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      22\t  12491505 ns/op\t      88 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t      24\t  12243262 ns/op\t      88 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 2,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17161940.0,
+        "loop2-100M": 12215861.0,
+        "loop3-100M": 12304080.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      16\t  17161940 ns/op\t     440 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      24\t  12215861 ns/op\t      88 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t      24\t  12304080 ns/op\t      88 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 2,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 86014728.0,
+        "loop2-100M": 104048517.0,
+        "loop3-100M": 103061229.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       3\t  86014728 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       3\t 104048517 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t       3\t 103061229 ns/op\t     109 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 3,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 85626091.0,
+        "loop2-100M": 103863324.0,
+        "loop3-100M": 103160096.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       3\t  85626091 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       3\t 103863324 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t       3\t 103160096 ns/op\t     109 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 3,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17706267.0,
+        "loop2-100M": 12233633.0,
+        "loop3-100M": 12734637.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      16\t  17706267 ns/op\t      92 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      21\t  12233633 ns/op\t      89 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t      22\t  12734637 ns/op\t      88 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 4,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17153302.0,
+        "loop2-100M": 12304420.0,
+        "loop3-100M": 12182545.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      16\t  17153302 ns/op\t     440 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      24\t  12304420 ns/op\t      88 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t      24\t  12182545 ns/op\t      88 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 4,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 85640264.0,
+        "loop2-100M": 103666572.0,
+        "loop3-100M": 103131274.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       3\t  85640264 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       3\t 103666572 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t       3\t 103131274 ns/op\t     109 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 5,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 85744324.0,
+        "loop2-100M": 103460152.0,
+        "loop3-100M": 102834405.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       3\t  85744324 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       3\t 103460152 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t       3\t 102834405 ns/op\t     109 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 5,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17151834.0,
+        "loop2-100M": 12310593.0,
+        "loop3-100M": 12335003.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      16\t  17151834 ns/op\t     440 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      24\t  12310593 ns/op\t      88 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t      24\t  12335003 ns/op\t      88 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 6,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17142107.0,
+        "loop2-100M": 12526891.0,
+        "loop3-100M": 12167768.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      16\t  17142107 ns/op\t     440 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      22\t  12526891 ns/op\t      88 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t      24\t  12167768 ns/op\t      88 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 6,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 85666060.0,
+        "loop2-100M": 103683855.0,
+        "loop3-100M": 102623792.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       3\t  85666060 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       3\t 103683855 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t       3\t 102623792 ns/op\t     109 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 7,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 85926371.0,
+        "loop2-100M": 103425096.0,
+        "loop3-100M": 102900658.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       3\t  85926371 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       3\t 103425096 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t       3\t 102900658 ns/op\t     109 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 7,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17194827.0,
+        "loop2-100M": 12439736.0,
+        "loop3-100M": 12146876.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      16\t  17194827 ns/op\t     440 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      22\t  12439736 ns/op\t      88 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t      24\t  12146876 ns/op\t      88 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 8,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17191318.0,
+        "loop2-100M": 12140542.0,
+        "loop3-100M": 12130094.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      15\t  17191318 ns/op\t     464 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      24\t  12140542 ns/op\t      88 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t      24\t  12130094 ns/op\t      88 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 8,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 85643685.0,
+        "loop2-100M": 103355674.0,
+        "loop3-100M": 102597444.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       3\t  85643685 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       3\t 103355674 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t       3\t 102597444 ns/op\t     109 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 9,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 85732881.0,
+        "loop2-100M": 103469087.0,
+        "loop3-100M": 102734617.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       3\t  85732881 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       3\t 103469087 ns/op\t     109 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t       3\t 102734617 ns/op\t     109 B/op\t       1 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 9,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17124724.0,
+        "loop2-100M": 12128726.0,
+        "loop3-100M": 12133371.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/erigontech/erigon/execution/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_bench_test.go:234: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      16\t  17124724 ns/op\t     440 B/op\t       1 allocs/op\n    runtime_bench_test.go:235: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      24\t  12128726 ns/op\t      88 B/op\t       1 allocs/op\n    runtime_bench_test.go:236: loop-parity name=loop3-100M code=5b630102030464010203040550506500000000000056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop3-100M\nBenchmarkSimpleLoop/loop3-100M        \t      24\t  12133371 ns/op\t      88 B/op\t       1 allocs/op\nPASS\n"
+    }
+  ],
+  "summary": [
+    {
+      "workload": "loop-100M",
+      "mode": "warm upstream EVM.Call (Osaka)",
+      "baseline_name": "Erigon",
+      "baseline": 85732881.0,
+      "guillotine": 17161940.0,
+      "unit": "ns/call"
+    },
+    {
+      "workload": "loop2-100M",
+      "mode": "warm upstream EVM.Call (Osaka)",
+      "baseline_name": "Erigon",
+      "baseline": 103666572.0,
+      "guillotine": 12304420.0,
+      "unit": "ns/call"
+    },
+    {
+      "workload": "loop3-100M",
+      "mode": "warm upstream EVM.Call (Osaka)",
+      "baseline_name": "Erigon",
+      "baseline": 102900658.0,
+      "guillotine": 12182545.0,
+      "unit": "ns/call"
+    }
+  ],
+  "checkout_commit": "2c36b4da4254ea52d47878e9a9edad7e98abf5dd",
+  "overlay_sha256": "6cb776d5b8e26377f741859932cebcf07d1887346abc43be3fed55c309ea790a"
+}

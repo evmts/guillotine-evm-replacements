@@ -8,6 +8,7 @@
     <TieredPGO>true</TieredPGO>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="upstream/**/*.cs" />
     <ProjectReference Include="$(NethermindSource)/src/Nethermind/Nethermind.Blockchain/Nethermind.Blockchain.csproj" />
     <ProjectReference Include="$(NethermindSource)/src/Nethermind/Nethermind.Db/Nethermind.Db.csproj" />
     <ProjectReference Include="$(NethermindSource)/src/Nethermind/Nethermind.Evm/Nethermind.Evm.csproj" />

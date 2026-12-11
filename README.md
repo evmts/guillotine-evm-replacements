@@ -1,28 +1,26 @@
 # Guillotine EVM replacements
 
-Runnable examples and paired measurements. Read the [benchmark method](METHOD.md).
+Runnable integrations and paired upstream benchmark results. [Benchmark method](METHOD.md)
 
-| Client | Workload | Mode | Baseline | Guillotine | Speedup |
+[Reth](reth/README.md) · [Geth](geth/README.md) · [Nethermind](nethermind/README.md) · [EthereumJS](ethereumjs/README.md) · [Foundry](foundry/README.md) · [Besu](besu/README.md) · [Erigon](erigon/README.md) · [ethrex](ethrex/README.md) · [ZEVM](zevm/README.md) · [evmone / EVMC](evmc/README.md) · [Py-EVM](py-evm/README.md)
+
+| Client | Upstream workload | Mode | Baseline | Guillotine | Speedup |
 | --- | --- | --- | ---: | ---: | ---: |
-| [Reth](reth/README.md) | Osaka ALU loop | warm frame, Tier 2 JIT | 13.63 µs/frame (evm2 TCO) | 1.95 µs/frame | 6.97× |
-| [Reth](reth/README.md) | Osaka ALU loop | warm frame, fused Tier 1 | 13.67 µs/frame (evm2 TCO) | 7.49 µs/frame | 1.83× |
-| [Geth](geth/README.md) | add-one | warm Osaka frame | 264.30 ns/call (Geth) | 1,794.00 ns/call | 0.15× |
-| [Geth](geth/README.md) | add-loop-1024 | warm Osaka frame | 59.51 µs/call (Geth) | 9.53 µs/call | 6.24× |
-| [Nethermind](nethermind/README.md) | add-loop-1024 | warm VM transaction frame | 22.82 µs/call (Nethermind) | 9.02 µs/call | 2.53× |
-| [EthereumJS](ethereumjs/README.md) | add-chain-64 | warm, Guillotine Tier 2 | 248.26 µs/call (EthereumJS) | 190.29 µs/call | 1.30× |
-| [EthereumJS](ethereumjs/README.md) | add-loop-1024 | warm, Guillotine Tier 2 | 3,678.21 µs/call (EthereumJS) | 263.18 µs/call | 13.98× |
-| [Foundry](foundry/README.md) | forge test, 4,096 Osaka ALU calls | whole Forge invocation, Tier 2 JIT | 78.10 ms/invocation (evm2 TCO) | 29.69 ms/invocation | 2.63× |
-| [Besu](besu/README.md) | add-loop-1024 | warm message call | 54.34 µs/call (Besu EVM v2) | 10.08 µs/call | 5.39× |
-| [Erigon](erigon/README.md) | add-one | warm Osaka frame | 137.00 ns/call (Erigon) | 1,814.00 ns/call | 0.08× |
-| [Erigon](erigon/README.md) | add-loop-1024 | warm Osaka frame | 33.14 µs/call (Erigon) | 10.18 µs/call | 3.25× |
-| [Erigon](erigon/README.md) | loop3-100M | warm Osaka frame | 96.60 ms/call (Erigon) | 13.95 ms/call | 6.92× |
-| [ethrex](ethrex/README.md) | add-chain-64 | warm, Guillotine Tier 1 | 2.23 µs/tx (LEVM) | 3.10 µs/tx | 0.72× |
-| [ethrex](ethrex/README.md) | add-loop-1024 | warm, Guillotine Tier 2 | 41.30 µs/tx (LEVM) | 3.90 µs/tx | 10.59× |
-| [evmone / EVMC](evmc/README.md) | add-one | warm, Guillotine EVMC | 84.17 ns/call (evmone Baseline) | 1,553.31 ns/call | 0.05× |
-| [evmone / EVMC](evmc/README.md) | add-chain-64 | warm, Guillotine EVMC | 386.27 ns/call (evmone Baseline) | 1,740.24 ns/call | 0.22× |
-| [evmone / EVMC](evmc/README.md) | add-loop-1024 | warm, Guillotine EVMC | 27.31 µs/call (evmone Baseline) | 8.12 µs/call | 3.36× |
-| [Py-EVM](py-evm/README.md) | add-one | warm Prague bytecode | 38.14 µs/call (Py-EVM) | 17.12 µs/call | 2.23× |
-| [Py-EVM](py-evm/README.md) | add-loop-1024 | warm Prague bytecode | 11,775.52 µs/call (Py-EVM) | 25.83 µs/call | 455.80× |
+| [Geth](geth/README.md) | loop-100M | warm upstream runtime.Call (Cancun) | 136.22 ms/call (Geth) | 17.24 ms/call | 7.90× |
+| [Geth](geth/README.md) | loop2-100M | warm upstream runtime.Call (Cancun) | 211.55 ms/call (Geth) | 12.28 ms/call | 17.23× |
+| [Nethermind](nethermind/README.md) | Arithmetic | warm upstream frame (Osaka) | 2.89 ns/opcode (Nethermind) | 3.90 ns/opcode | 0.74× |
+| [Nethermind](nethermind/README.md) | Bitwise | warm upstream frame (Osaka) | 2.48 ns/opcode (Nethermind) | 2.94 ns/opcode | 0.84× |
+| [Nethermind](nethermind/README.md) | Stack | warm upstream frame (Osaka) | 2.17 ns/opcode (Nethermind) | 2.97 ns/opcode | 0.73× |
+| [Besu](besu/README.md) | divadd | warm upstream message call (Istanbul) | 5,504.34 ms/call (Besu) | 252.52 ms/call | 21.80× |
+| [Besu](besu/README.md) | divadd_unr100 | warm upstream message call (Istanbul) | 2,960.97 ms/call (Besu) | 211.35 ms/call | 14.01× |
+| [Erigon](erigon/README.md) | loop-100M | warm upstream EVM.Call (Osaka) | 85.73 ms/call (Erigon) | 17.16 ms/call | 5.00× |
+| [Erigon](erigon/README.md) | loop2-100M | warm upstream EVM.Call (Osaka) | 103.67 ms/call (Erigon) | 12.30 ms/call | 8.43× |
+| [Erigon](erigon/README.md) | loop3-100M | warm upstream EVM.Call (Osaka) | 102.90 ms/call (Erigon) | 12.18 ms/call | 8.45× |
+| [ZEVM](zevm/README.md) | fib_1000 | ZEVM upstream archive p50 | 35.04 µs/call (Guillotine Mini) | 14.23 µs/call | 2.46× |
+| [ZEVM](zevm/README.md) | keccak_loop_128 | ZEVM upstream archive p50 | 59.44 µs/call (Guillotine Mini) | 28.88 µs/call | 2.06× |
+| [ZEVM](zevm/README.md) | sload_sstore_64 | ZEVM upstream archive p50 | 53.31 µs/call (Guillotine Mini) | 8.76 µs/call | 6.09× |
+| [ZEVM](zevm/README.md) | erc20_transfer | ZEVM upstream archive p50 | 6.87 ms/call (Guillotine Mini) | 4.90 ms/call | 1.40× |
+| [ZEVM](zevm/README.md) | snailtracer | ZEVM upstream archive p50 | 31.40 ms/call (Guillotine Mini) | 22.83 ms/call | 1.38× |
 
 Compare timings within each row.
 

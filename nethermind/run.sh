@@ -39,8 +39,12 @@ PY
 fi
 
 "$here/build-native.sh" "$build/native/libpure_evm.so"
-dotnet build -c Release -m:"${BUILD_JOBS:-4}"
-dotnet run -c Release --no-build -- --verify
+if [ "${1:-}" = "--prepare" ]; then
+    exit 0
+fi
+project="$here/NethermindBench.csproj"
+dotnet build "$project" -c Release -m:"${BUILD_JOBS:-4}"
+dotnet run --project "$project" -c Release --no-build -- --verify
 if [ "${1:-}" != "--verify" ]; then
-    dotnet run -c Release --no-build -- --filter '*EvmBenchmarks*' --exporters json "$@"
+    dotnet run --project "$project" -c Release --no-build -- --filter '*EvmBenchmarks*' --exporters json "$@"
 fi

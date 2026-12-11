@@ -1,0 +1,26 @@
+[
+  {
+    "workload": "loop-100M",
+    "mode": "warm upstream EVM.Call (Osaka)",
+    "baseline_name": "Erigon",
+    "baseline": 85732881.0,
+    "guillotine": 17161940.0,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "loop2-100M",
+    "mode": "warm upstream EVM.Call (Osaka)",
+    "baseline_name": "Erigon",
+    "baseline": 103666572.0,
+    "guillotine": 12304420.0,
+    "unit": "ns/call"
+  },
+  {
+    "workload": "loop3-100M",
+    "mode": "warm upstream EVM.Call (Osaka)",
+    "baseline_name": "Erigon",
+    "baseline": 102900658.0,
+    "guillotine": 12182545.0,
+    "unit": "ns/call"
+  }
+]

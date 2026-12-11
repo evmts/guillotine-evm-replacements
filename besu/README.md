@@ -1,31 +1,29 @@
 # Besu with Guillotine
 
-[Besu 26.11.3](https://github.com/besu-eth/besu/tree/88978bb4849f97fc0413636d243bbbe0b90c47f1) accepts an EVM instance in its embeddable `MessageCallProcessor`. [GuillotineEvm.java](GuillotineEvm.java) subclasses `EVM` and overrides `runToHalt` for the shared Osaka arithmetic loop. Java's Foreign Function and Memory API invokes the Guillotine EVMC library in-process. Besu still creates the frame, manages gas and world state, and completes the call. The example uses the embeddable processor with an in-memory world and provides no node command-line or plugin integration. [Besu plugin services](https://docs.besu-eth.org/plugins/services)
+## Upstream benchmark
 
-The demonstration admits an untraced, top-level call from PC 0 with the shared loop bytecode, one calldata word and sufficient gas. Other frame shapes run on Besu. The adapter supplies no EVMC state callbacks. [Besu MessageCallProcessor](https://github.com/besu-eth/besu/blob/88978bb4849f97fc0413636d243bbbe0b90c47f1/evm/src/main/java/org/hyperledger/besu/evm/processor/MessageCallProcessor.java)
+The primary comparison runs the two cases in Besu 26.11.3's `bench-loop.sh`: `divadd` and `divadd_unr100`. It uses the upstream script, Istanbul genesis, calldata, gas limits and repeat counts. The runner loads the matching official Besu distribution and changes one dispatch call in a local classpath overlay. Both engines use Besu's original message processing and report the CLI's gas, return data, state root, fork and final timed iteration. [Upstream fixture script](https://github.com/besu-eth/besu/blob/88978bb4849f97fc0413636d243bbbe0b90c47f1/ethereum/evmtool/src/test/benchmarks/bench-loop.sh)
+
+The [Guillotine adapter](upstream/GuillotineToolFrames.java) admits the two exact, untraced, top-level fixture calls. It uses the EVMC Istanbul revision and checks that all 11 bytecode frames execute natively for each invocation of the upstream script. The paired runner checks success, fork, state root, gas and return bytes. Guillotine uses the ReleaseFast EVMC build with fusion enabled and the EVMC plugin’s fixed tier settings.
+
+Median of three alternating pairs on an AMD Ryzen 5 PRO 3600 running Ubuntu 24.04 and Temurin 25.0.5.1. Both backends had access to the same six physical cores. Each sample is the last timed iteration reported by the upstream CLI. [Raw samples and parity receipts](upstream-results.json)
+
+| Upstream case | Besu | Guillotine | Speedup |
+| --- | ---: | ---: | ---: |
+| `divadd` | 5,504.34 ms/call | 252.52 ms/call | 21.80× |
+| `divadd_unr100` | 2,960.97 ms/call | 211.35 ms/call | 14.01× |
+
+With both backends pinned to logical CPU 2, the same cases measured 19.65× and 12.98×. [Single-core samples](upstream-single-core.json)
 
 ## Run
 
-Use Linux x86-64, JDK 25, a C compiler and the pinned Guillotine EVMC release build. From the standalone repository root:
+Use Linux x86-64, JDK 25, Python 3, a C compiler and the [pinned Guillotine build](../METHOD.md). From the repository root:
 
 ```sh
 export GUILLOTINE_SOURCE=/absolute/path/to/guillotine
 export GUILLOTINE_EVMC_LIB=/absolute/path/to/libguillotine_evmc.so
-besu/run.sh --verify
-besu/run.sh
+besu/upstream/run.sh --verify
+taskset -c 0-5 besu/upstream/run.sh
 ```
 
-The script checks the official Besu distribution checksum. Set `BESU_HOME` to reuse an installed copy of that release.
-
-## Benchmark
-
-Both variants use a warmed message processor and create a fresh frame for each call. The stock baseline enables Besu's optimized opcodes and EVM v2. Guillotine uses ReleaseFast EVMC with fusion and one retained dispatch cache. This EVMC build has a fixed Tier 0 policy and native JIT is off. The benchmark checks that every replacement sample actually used Guillotine, and verifies output word 1065, 38,935 execution gas, unchanged account state and zero logs or refund in both variants. The harness alternates engine order over 15 paired batches of 2,000 calls after 20 warmup batches per engine.
-
-Linux x86-64, AMD EPYC 7443P, CPU 38, Java 25.0.5.1. Median of batch
-times divided by the number of calls in each batch.
-
-| Workload | Besu v2 | Guillotine | Speedup |
-| --- | ---: | ---: | ---: |
-| Osaka add loop × 1,024 | 54.34 µs/call | 10.08 µs/call | 5.39× |
-
-[Raw samples and build identity](results.log)
+The runner alternates the order of the two engines across three pairs. Each arm invokes the original script and uses its last-iteration timing. Set `BESU_HOME` to reuse the pinned distribution. The earlier shared arithmetic benchmark and its raw samples are kept as a [secondary synthetic example](SYNTHETIC.md).

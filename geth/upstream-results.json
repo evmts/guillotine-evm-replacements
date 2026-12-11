@@ -1,0 +1,222 @@
+{
+  "client": "geth",
+  "suite": "upstream",
+  "start_utc": "2026-12-11T17:35:07.126302+00:00",
+  "platform": "Linux-6.8.0-146-generic-x86_64-with-glibc2.39",
+  "go": "go version go1.26.8 linux/amd64",
+  "c_compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "cpu": 2,
+  "library_sha256": "508012f42a37d9304d826f4ea4c723a475eb11ff83cbcb56fc19410e5da5c56b",
+  "load_before": [
+    2.904296875,
+    3.10546875,
+    2.4482421875
+  ],
+  "load_after": [
+    2.14306640625,
+    2.869140625,
+    2.40625
+  ],
+  "benchtime_per_sample": "250ms",
+  "parity_stdout": null,
+  "upstream_parity": [
+    {
+      "workload": "loop-100M",
+      "code": "5b600080808060045a505050505050600056",
+      "gas_used": 100000000,
+      "output": "",
+      "status": "out of gas"
+    },
+    {
+      "workload": "loop2-100M",
+      "code": "5b630102030464010203040550506500000000000056600056",
+      "gas_used": 100000000,
+      "output": "",
+      "status": "out of gas"
+    }
+  ],
+  "samples": [
+    {
+      "pair": 1,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 136023006.0,
+        "loop2-100M": 215190600.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       2\t 136023006 ns/op\t   44820 B/op\t      37 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       2\t 215190600 ns/op\t   44820 B/op\t      37 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 1,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17433954.0,
+        "loop2-100M": 12352477.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      15\t  17433954 ns/op\t   44596 B/op\t      31 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      21\t  12352477 ns/op\t   44222 B/op\t      31 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 2,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17307753.0,
+        "loop2-100M": 12319602.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      16\t  17307753 ns/op\t   44573 B/op\t      31 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      21\t  12319602 ns/op\t   44222 B/op\t      31 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 2,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 139796496.0,
+        "loop2-100M": 211433646.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       2\t 139796496 ns/op\t   44820 B/op\t      37 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       2\t 211433646 ns/op\t   44820 B/op\t      37 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 3,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 136453512.0,
+        "loop2-100M": 211871694.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       2\t 136453512 ns/op\t   44820 B/op\t      37 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       2\t 211871694 ns/op\t   44820 B/op\t      37 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 3,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17247942.0,
+        "loop2-100M": 12297760.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      15\t  17247942 ns/op\t   44596 B/op\t      31 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      21\t  12297760 ns/op\t   44222 B/op\t      31 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 4,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17226899.0,
+        "loop2-100M": 12278355.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      15\t  17226899 ns/op\t   44596 B/op\t      31 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      21\t  12278355 ns/op\t   44222 B/op\t      31 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 4,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 134164935.0,
+        "loop2-100M": 211368406.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       2\t 134164935 ns/op\t   44820 B/op\t      37 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       2\t 211368406 ns/op\t   44820 B/op\t      37 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 5,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 133349923.0,
+        "loop2-100M": 203460170.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       2\t 133349923 ns/op\t   44820 B/op\t      37 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       2\t 203460170 ns/op\t   44820 B/op\t      37 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 5,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17238634.0,
+        "loop2-100M": 12275455.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      15\t  17238634 ns/op\t   44596 B/op\t      31 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      21\t  12275455 ns/op\t   44222 B/op\t      31 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 6,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17237237.0,
+        "loop2-100M": 12265560.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      15\t  17237237 ns/op\t   44596 B/op\t      31 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      21\t  12265560 ns/op\t   44222 B/op\t      31 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 6,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 136272464.0,
+        "loop2-100M": 211547058.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       2\t 136272464 ns/op\t   44820 B/op\t      37 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       2\t 211547058 ns/op\t   44820 B/op\t      37 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 7,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 136216796.0,
+        "loop2-100M": 211751615.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       2\t 136216796 ns/op\t   44820 B/op\t      37 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       2\t 211751615 ns/op\t   44820 B/op\t      37 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 7,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17240607.0,
+        "loop2-100M": 12260185.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      15\t  17240607 ns/op\t   44596 B/op\t      31 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      21\t  12260185 ns/op\t   44222 B/op\t      31 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 8,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17240670.0,
+        "loop2-100M": 12261768.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      15\t  17240670 ns/op\t   44596 B/op\t      31 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      21\t  12261768 ns/op\t   44222 B/op\t      31 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 8,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 134851752.0,
+        "loop2-100M": 214824260.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       2\t 134851752 ns/op\t   44820 B/op\t      37 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       2\t 214824260 ns/op\t   44820 B/op\t      37 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 9,
+      "backend": "stock",
+      "ns_per_call": {
+        "loop-100M": 138261223.0,
+        "loop2-100M": 209920229.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t       2\t 138261223 ns/op\t   44820 B/op\t      37 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t       2\t 209920229 ns/op\t   44820 B/op\t      37 allocs/op\nPASS\n"
+    },
+    {
+      "pair": 9,
+      "backend": "guillotine",
+      "ns_per_call": {
+        "loop-100M": 17247586.0,
+        "loop2-100M": 12261738.0
+      },
+      "stdout": "goos: linux\ngoarch: amd64\npkg: github.com/ethereum/go-ethereum/core/vm/runtime\ncpu: AMD Ryzen 5 PRO 3600 6-Core Processor          \nBenchmarkSimpleLoop\n    runtime_test.go:462: loop-parity name=loop-100M code=5b600080808060045a505050505050600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop-100M\nBenchmarkSimpleLoop/loop-100M         \t      15\t  17247586 ns/op\t   44596 B/op\t      31 allocs/op\n    runtime_test.go:462: loop-parity name=loop2-100M code=5b630102030464010203040550506500000000000056600056 gas=100000000 gas_left=0 output= status=out of gas\nBenchmarkSimpleLoop/loop2-100M\nBenchmarkSimpleLoop/loop2-100M        \t      21\t  12261738 ns/op\t   44222 B/op\t      31 allocs/op\nPASS\n"
+    }
+  ],
+  "summary": [
+    {
+      "workload": "loop-100M",
+      "mode": "warm upstream runtime.Call (Cancun)",
+      "baseline_name": "Geth",
+      "baseline": 136216796.0,
+      "guillotine": 17240670.0,
+      "unit": "ns/call"
+    },
+    {
+      "workload": "loop2-100M",
+      "mode": "warm upstream runtime.Call (Cancun)",
+      "baseline_name": "Geth",
+      "baseline": 211547058.0,
+      "guillotine": 12275455.0,
+      "unit": "ns/call"
+    }
+  ],
+  "checkout_commit": "dda80f11f66d0ad3437454bd90863ab6aca6e829",
+  "overlay_sha256": "ac5d073e02366e4bc3c24feea50f16c31d72c483bde567c51646106d6001427e"
+}
