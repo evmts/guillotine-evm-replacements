@@ -312,18 +312,26 @@ type deepReply struct {
 	fault  any
 }
 type deepWorker struct {
-	jobs    chan deepJob
+	jobs    chan *deepJob
 	replies chan deepReply
 }
 
 var idleDeep = make(chan *deepWorker, min(runtime.GOMAXPROCS(0), 8))
 
-func runDeep(j deepJob) (reply deepReply) {
+func setDeepDepthForTest(d int) {
+	C.set_deep_depth_for_test(C.int(d))
+}
+
+func runDeep(j *deepJob) (reply deepReply) {
 	defer func() { reply.fault = recover() }()
 	stack := j.msg.Stack
 	stack.deep = true
 	defer func() { stack.deep = false }()
-	reply.result = executeNative(j.h, j.tx, j.msg, j.code)
+	res, needDeep := executeNative(j.h, j.tx, j.msg, j.code)
+	if needDeep {
+		panic("EVMC deep worker requested deep stack")
+	}
+	reply.result = res
 	return
 }
 
@@ -340,18 +348,19 @@ func goDeepWorker(raw C.uintptr_t) {
 			return
 		}
 		answer := runDeep(job)
-		job = deepJob{}
+		*job = deepJob{}
 		w.replies <- answer
 		answer = deepReply{}
 	}
 }
 
-func executeDeep(j deepJob) Result {
+//go:noinline
+func executeDeep(j *deepJob) Result {
 	var w *deepWorker
 	select {
 	case w = <-idleDeep:
 	default:
-		w = &deepWorker{make(chan deepJob), make(chan deepReply, 1)}
+		w = &deepWorker{make(chan *deepJob), make(chan deepReply, 1)}
 		id := cgo.NewHandle(w)
 		if rc := C.start_deep_worker(C.uintptr_t(id)); rc != 0 {
 			id.Delete()
@@ -386,18 +395,20 @@ func takeBigOutput(r C.Res) []byte {
 }
 
 func Execute(h Host, t Tx, m Message, code []byte) Result {
-	if m.Depth >= 3 {
+	res, needDeep := executeNative(h, t, m, code)
+	if needDeep {
 		if m.Stack == nil {
 			m.Stack = new(HostStack)
 		}
-		if !m.Stack.deep {
-			return executeDeep(deepJob{h, t, m, code})
+		if m.Stack.deep {
+			panic("EVMC deep worker requested deep stack")
 		}
+		return executeDeep(&deepJob{h: h, tx: t, msg: m, code: code})
 	}
-	return executeNative(h, t, m, code)
+	return res
 }
 
-func executeNative(h Host, t Tx, m Message, code []byte) Result {
+func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 	if m.Revision < 12 || m.Revision > 14 {
 		panic("unsupported EVMC revision")
 	}
@@ -441,6 +452,9 @@ func executeNative(h Host, t Tx, m Message, code []byte) Result {
 	}
 	stack.arg.copied = 0
 	r := C.execute_host(C.uintptr_t(id), &stack.arg, ptr(code), C.size_t(len(code)), ptr(m.Input), C.size_t(len(m.Input)), (*C.W)(unsafe.Pointer(unsafe.SliceData(stack.hashes))), C.int(m.Revision))
+	if r.status_code == C.EVMC_NEED_DEEP_STACK {
+		return Result{}, true
+	}
 	copied := stack.arg.copied != 0
 	if stack.fault != nil {
 		if r.release != nil {
@@ -472,7 +486,7 @@ func executeNative(h Host, t Tx, m Message, code []byte) Result {
 	} else {
 		out = takeBigOutput(r)
 	}
-	return Result{Status: int(r.status_code), Left: uint64(r.gas_left), Refund: int64(r.gas_refund), Output: out}
+	return Result{Status: int(r.status_code), Left: uint64(r.gas_left), Refund: int64(r.gas_refund), Output: out}, false
 }
 
 var Replacement = func() bool {

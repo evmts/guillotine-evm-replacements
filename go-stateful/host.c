@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "host.h"
 #include <pthread.h>
 #include <dlfcn.h>
@@ -86,12 +89,21 @@ static pthread_once_t once=PTHREAD_ONCE_INIT;
 static pthread_key_t key;
 static struct evmc_vm *(*factory)(void);
 static int osaka_only;
+static int env_deep_depth=HOST_MAX_INLINE_DEPTH;
+static int deep_depth_override;
 static void drop(void *p){struct evmc_vm *vm=p;vm->destroy(vm);}
 static void init_host(void){
  const char *path=getenv("GUILLOTINE_EVMC_LIB");
  if(!path||!*path)abort();
  const char *strict=getenv("GUILLOTINE_OSAKA_ONLY");
  if(strict && !strcmp(strict,"1"))osaka_only=1;
+ const char *dd=getenv("GUILLOTINE_DEEP_DEPTH");
+ if(dd && *dd){
+  char *end=NULL;
+  long v=strtol(dd,&end,10);
+  if(!end||*end!='\0'||v<1||v>HOST_MAX_INLINE_DEPTH)abort();
+  env_deep_depth=(int)v;
+ }
  void *lib=dlopen(path,RTLD_LOCAL|RTLD_NOW);
  if(lib){
   approved_dso=lib;
@@ -146,6 +158,65 @@ void release_host(Res*r){if(r->release)r->release(r);}
 // jobs and results cross synchronized Go channels, never an async C pointer.
 extern void goDeepWorker(uintptr_t);
 static _Thread_local int on_deep_stack;
+#define HOST_MIN_NATIVE_STACK (1536u*1024u)
+#define HOST_STACK_HEADROOM (1024u*1024u)
+static _Thread_local int tls_stack_state;
+static _Thread_local uintptr_t tls_stack_lo;
+static _Thread_local uintptr_t tls_stack_hi;
+
+void set_deep_depth_for_test(int d){
+ if(d<0||d>HOST_MAX_INLINE_DEPTH)abort();
+ __atomic_store_n(&deep_depth_override,d,__ATOMIC_RELEASE);
+}
+
+static void init_tls_stack(uintptr_t sp){
+ uintptr_t lo=0,hi=0;
+ size_t sz=0;
+#if defined(__APPLE__)
+ pthread_t self=pthread_self();
+ void *top=pthread_get_stackaddr_np(self);
+ sz=pthread_get_stacksize_np(self);
+ hi=(uintptr_t)top;
+ if(top && sz>=HOST_MIN_NATIVE_STACK && sz<=hi){
+  lo=hi-sz;
+ }
+#elif defined(__linux__)
+ pthread_attr_t attr;
+ if(pthread_getattr_np(pthread_self(),&attr)==0){
+  void *addr=NULL;
+  size_t guard=0;
+  int rc=pthread_attr_getstack(&attr,&addr,&sz);
+  int grc=pthread_attr_getguardsize(&attr,&guard);
+  pthread_attr_destroy(&attr);
+  if(rc==0 && grc==0 && addr!=NULL && sz>=HOST_MIN_NATIVE_STACK && guard<sz && (sz-guard)>=HOST_MIN_NATIVE_STACK){
+   lo=(uintptr_t)addr+guard;
+   hi=(uintptr_t)addr+sz;
+  }
+ }
+#endif
+ if(lo!=0 && hi>lo && sp>lo && sp<hi){
+  tls_stack_lo=lo;
+  tls_stack_hi=hi;
+  tls_stack_state=1;
+ } else {
+  tls_stack_state=-1;
+ }
+}
+
+static int needs_deep_stack(int depth){
+ int limit=__atomic_load_n(&deep_depth_override,__ATOMIC_ACQUIRE);
+ if(limit<=0)limit=env_deep_depth;
+ if(depth>=limit)return 1;
+ if(depth<3)return 0;
+ volatile char probe=0;
+ uintptr_t sp=(uintptr_t)&probe;
+ if(tls_stack_state==0)init_tls_stack(sp);
+ if(tls_stack_state!=1)return 1;
+ if(sp<=tls_stack_lo || sp>=tls_stack_hi)return 1;
+ if((sp-tls_stack_lo)<HOST_STACK_HEADROOM)return 1;
+ return 0;
+}
+
 static void *deep(void *opaque){
  on_deep_stack=1;
  goDeepWorker((uintptr_t)opaque);
@@ -163,6 +234,10 @@ int start_deep_worker(uintptr_t id){
  return err;
 }
 Res execute_host(uintptr_t id,ExecArg *arg,uint8_t *code,size_t len,uint8_t *input,size_t n,W *hashes,int rev){
- if(arg->msg.depth>=3 && !on_deep_stack)abort();
+ pthread_once(&once,init_host);
+ if(!on_deep_stack && needs_deep_stack(arg->msg.depth)){
+  arg->copied=0;
+  return (Res){.status_code=EVMC_NEED_DEEP_STACK};
+ }
  return invoke(id,arg,code,len,input,n,hashes,rev);
 }

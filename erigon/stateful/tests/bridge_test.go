@@ -77,7 +77,7 @@ func (h *fakeHost) Publish(a Address, changes []Change) bool {
 	return h.fail != "reject"
 }
 func TestDeep(t *testing.T) {
-	for _, depth := range []int{3, 4, 16, 128, 1024} {
+	for _, depth := range []int{3, 4, 16, 63, 64, 65, 128, 1024} {
 		h := &fakeHost{last: depth, leaf: tiny}
 		r := h.run(0, nested)
 		if r.Status != 0 || h.requests != depth || h.stack.id != 0 || len(h.stack.active) != 0 {
@@ -86,27 +86,29 @@ func TestDeep(t *testing.T) {
 	}
 }
 func TestConcurrent(t *testing.T) {
-	var wg sync.WaitGroup
-	for id := 1; id <= 24; id++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			h := &fakeHost{value: byte(id)}
-			for i := 0; i < 64; i++ {
-				r := h.run(3, readBalance)
-				if r.Status != 0 || len(r.Output) != 32 || r.Output[31] != byte(id) {
-					t.Errorf("worker %d result=%+v", id, r)
-					return
+	for _, depth := range []int{3, 64} {
+		var wg sync.WaitGroup
+		for id := 1; id <= 24; id++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				h := &fakeHost{value: byte(id)}
+				for i := 0; i < 32; i++ {
+					r := h.run(depth, readBalance)
+					if r.Status != 0 || len(r.Output) != 32 || r.Output[31] != byte(id) {
+						t.Errorf("depth %d worker %d result=%+v", depth, id, r)
+						return
+					}
+					r = h.run(depth, storage)
+					if r.Status != 0 || len(r.Output) != 32 || r.Output[31] != 42 || h.loads != i+1 || h.stores != i+1 {
+						t.Errorf("depth %d bad state on %d iteration %d: %+v", depth, id, i, r)
+						return
+					}
 				}
-				r = h.run(3, storage)
-				if r.Status != 0 || len(r.Output) != 32 || r.Output[31] != 42 || h.loads != i+1 || h.stores != i+1 {
-					t.Errorf("bad state on %d iteration %d: %+v", id, i, r)
-					return
-				}
-			}
-		}(id)
+			}(id)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 }
 func TestExec(t *testing.T) {
 	h := new(fakeHost)
@@ -136,19 +138,24 @@ func TestExec(t *testing.T) {
 	}
 }
 func TestFault(t *testing.T) {
-	for _, kind := range []string{"query", "load", "store", "reject", "call"} {
-		h := &fakeHost{fail: kind, token: new(int), last: 5, leaf: storage}
-		if kind == "query" {
-			h.leaf = readBalance
-		}
-		var cause any
-		func() { defer func() { cause = recover() }(); h.run(0, nested) }()
-		if cause == nil || kind != "reject" && cause != h.token || len(h.stack.active) != 0 || h.stack.id != 0 {
-			t.Fatalf("fault %s: %v", kind, cause)
-		}
-		h.fail = ""
-		if r := h.run(3, tiny); r.Status != 0 || r.Output[31] != 42 {
-			t.Fatal(r)
+	for _, last := range []int{5, 66} {
+		for _, kind := range []string{"query", "load", "store", "reject", "call"} {
+			h := &fakeHost{fail: kind, token: new(int), last: last, leaf: storage}
+			if kind == "query" {
+				h.leaf = readBalance
+			}
+			var cause any
+			func() { defer func() { cause = recover() }(); h.run(0, nested) }()
+			if cause == nil || kind != "reject" && cause != h.token || len(h.stack.active) != 0 || h.stack.id != 0 || h.stack.deep {
+				t.Fatalf("last=%d fault %s: %v", last, kind, cause)
+			}
+			h.fail = ""
+			if r := h.run(3, tiny); r.Status != 0 || r.Output[31] != 42 {
+				t.Fatal(r)
+			}
+			if r := h.run(64, tiny); r.Status != 0 || r.Output[31] != 42 {
+				t.Fatal(r)
+			}
 		}
 	}
 }
@@ -240,12 +247,20 @@ func BenchmarkBridge(b *testing.B) {
 	for _, tc := range []struct {
 		name string
 		d    int
+		last int
 		code []byte
 	}{
-		{"shallow", 2, tiny}, {"deep", 3, tiny}, {"deepBalance", 3, readBalance}, {"deepStorage", 3, storage}, {"deepHash", 3, unhex("60205f205f5260205ff3")}, {"tree", 0, nested},
+		{"shallow", 2, 6, tiny},
+		{"deep", 3, 6, tiny},
+		{"deep64", 64, 6, tiny},
+		{"deepBalance", 3, 6, readBalance},
+		{"deepStorage", 3, 6, storage},
+		{"deepHash", 3, 6, unhex("60205f205f5260205ff3")},
+		{"tree", 0, 6, nested},
+		{"tree12", 0, 12, nested},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			h := &fakeHost{last: 6, leaf: tiny}
+			h := &fakeHost{last: tc.last, leaf: tiny}
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				if r := h.run(tc.d, tc.code); r.Status != 0 {

@@ -12,7 +12,13 @@ func TestOCC(t *testing.T) {
 		leaf          []byte
 		last          int
 	}{
-		{"load", "load", storage, 5}, {"query", "query_", readBalance, 5}, {"store", "apply", storage, 5}, {"call", "query_", nested, 3},
+		{"load", "load", storage, 5},
+		{"query", "query_", readBalance, 5},
+		{"store", "apply", storage, 5},
+		{"call", "query_", nested, 3},
+		{"load", "load", storage, 66},
+		{"query", "query_", readBalance, 66},
+		{"store", "apply", storage, 66},
 	} {
 		h := &fakeHost{fail: tc.failure, token: new(int), leaf: tc.leaf, last: tc.last}
 		st := &h.stack
@@ -80,7 +86,10 @@ func TestOwnedResults(t *testing.T) {
 
 // Simulate a host catching a dependency panic and returning success from CALL.
 // The outer native frame still has to fail closed even if bytecode ignores CALL.
-type swallow struct{ *fakeHost }
+type swallow struct {
+	*fakeHost
+	childDepth int
+}
 
 func (h *swallow) Call(m Message) (result Result) {
 	defer func() {
@@ -89,16 +98,18 @@ func (h *swallow) Call(m Message) (result Result) {
 		}
 		result = Result{Status: 0}
 	}()
-	return h.run(4, readBalance)
+	return h.run(h.childDepth, readBalance)
 }
 func TestCaughtDependency(t *testing.T) {
-	h := &swallow{&fakeHost{token: new(int), fail: "query"}}
-	var fault any
-	func() {
-		defer func() { fault = recover() }()
-		Execute(h, Tx{Number: 100}, Message{Stack: &h.stack, Revision: 14, Gas: 3000000, Depth: 3}, append(append([]byte{}, nested[:len(nested)-1]...), storage...))
-	}()
-	if fault != h.token || h.stores != 0 || h.loads != 0 || !h.stack.Cancelled || len(h.stack.turn.Frames) != 2 || h.stack.id != 0 {
-		t.Fatalf("fault=%v host=%+v", fault, h.fakeHost)
+	for _, parentDepth := range []int{3, 63} {
+		h := &swallow{fakeHost: &fakeHost{token: new(int), fail: "query"}, childDepth: parentDepth + 1}
+		var fault any
+		func() {
+			defer func() { fault = recover() }()
+			Execute(h, Tx{Number: 100}, Message{Stack: &h.stack, Revision: 14, Gas: 3000000, Depth: parentDepth}, append(append([]byte{}, nested[:len(nested)-1]...), storage...))
+		}()
+		if fault != h.token || h.stores != 0 || h.loads != 0 || !h.stack.Cancelled || len(h.stack.turn.Frames) != 2 || h.stack.id != 0 || h.stack.deep {
+			t.Fatalf("parentDepth=%d fault=%v host=%+v", parentDepth, fault, h.fakeHost)
+		}
 	}
 }

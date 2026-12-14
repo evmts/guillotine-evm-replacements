@@ -199,8 +199,8 @@ func TestDifferentialStateParity(t *testing.T) {
 		}
 	}
 
-	// 4. Deep nested storage commit & revert across depth 8 and depth 16.
-	for _, depth := range []int{8, 16} {
+	// 4. Deep nested storage commit across depth 8, depth 16 (inline) and depth 66 (crossing deep worker).
+	for _, depth := range []int{8, 16, 66} {
 		cfg := newOsakaTestCfg(t)
 		leafBytes, _ := hex.DecodeString("5f54600101805f555f5260205ff3")
 		cur := common.HexToAddress(fmt.Sprintf("0xd%02x00", depth))
