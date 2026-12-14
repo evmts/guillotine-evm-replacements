@@ -213,6 +213,66 @@ func TestDifferentialStateParity(t *testing.T) {
 		}
 		t.Logf("parity deep-storage D%d left=%d leaf=%d root=%d", depth, left.Execution, lv.Bytes32()[31], rv.Bytes32()[31])
 	}
+
+	// 5. Direct batched writeback hook invariants (GuillotineReadSlot / GuillotinePublish).
+	{
+		cfg := newErigonOsakaCfg(t)
+		addr := accounts.InternAddress(common.HexToAddress("0xee01"))
+		absent := accounts.InternAddress(common.HexToAddress("0xee02"))
+		k0Raw := [32]byte{31: 0}
+		k1Raw := [32]byte{31: 1}
+		k0 := accounts.InternKey(k0Raw)
+		k1 := accounts.InternKey(k1Raw)
+		v1 := [32]byte{31: 0x11}
+		v2 := [32]byte{31: 0x22}
+		v3 := [32]byte{31: 0x33}
+		if err := cfg.State.CreateAccount(addr, true); err != nil {
+			t.Fatal(err)
+		}
+		orig, cur, warm, ok := cfg.State.GuillotineReadSlot(addr, k0)
+		if !ok || warm || orig != ([32]byte{}) || cur != ([32]byte{}) {
+			t.Fatalf("cold read mismatch: orig=%x cur=%x warm=%v ok=%v", orig, cur, warm, ok)
+		}
+		orig, cur, warm, ok = cfg.State.GuillotineReadSlot(addr, k0)
+		if !ok || !warm || orig != ([32]byte{}) || cur != ([32]byte{}) {
+			t.Fatalf("warm read mismatch: orig=%x cur=%x warm=%v ok=%v", orig, cur, warm, ok)
+		}
+		// Zero-to-zero publish on absent account must not create the account.
+		if !cfg.State.GuillotinePublish(absent, []state.GuillotineChange{{Key: k0Raw}}) {
+			t.Fatal("absent zero-write failed")
+		}
+		if exist, err := cfg.State.Exist(absent); err != nil || exist {
+			t.Fatalf("absent zero-write created account: exist=%v err=%v", exist, err)
+		}
+		// Multi-slot publish commits both slots and preserves committed origin on dirty read.
+		snap := cfg.State.PushSnapshot()
+		if !cfg.State.GuillotinePublish(addr, []state.GuillotineChange{
+			{Key: k0Raw, Expected: [32]byte{}, Value: v1},
+			{Key: k1Raw, Expected: [32]byte{}, Value: v3},
+		}) {
+			t.Fatal("batch publish failed")
+		}
+		orig, cur, warm, ok = cfg.State.GuillotineReadSlot(addr, k0)
+		if !ok || !warm || orig != ([32]byte{}) || cur != v1 {
+			t.Fatalf("dirty read mismatch: orig=%x cur=%x warm=%v ok=%v", orig, cur, warm, ok)
+		}
+		// Expected mismatch must fail without mutating the slot.
+		if cfg.State.GuillotinePublish(addr, []state.GuillotineChange{{Key: k0Raw, Expected: v2, Value: v3}}) {
+			t.Fatal("mismatched expected value unexpectedly succeeded")
+		}
+		got0, err := cfg.State.GetState(addr, k0)
+		if err != nil || got0.Bytes32() != v1 {
+			t.Fatalf("mismatched publish mutated slot: %x err=%v", got0.Bytes32(), err)
+		}
+		cfg.State.RevertToSnapshot(snap, nil)
+		cfg.State.PopSnapshot(snap)
+		got0, _ = cfg.State.GetState(addr, k0)
+		got1, _ := cfg.State.GetState(addr, k1)
+		if got0.Bytes32() != ([32]byte{}) || got1.Bytes32() != ([32]byte{}) {
+			t.Fatalf("snapshot revert failed after GuillotinePublish: %x %x", got0.Bytes32(), got1.Bytes32())
+		}
+		t.Logf("parity wb-hooks ok=1")
+	}
 }
 
 func BenchmarkStatefulWorkloads(b *testing.B) {

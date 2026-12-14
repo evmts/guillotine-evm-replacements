@@ -226,6 +226,67 @@ func TestDifferentialStateParity(t *testing.T) {
 		}
 		t.Logf("parity deep-storage D%d left=%d leaf=%d root=%d", depth, left, leafSlot, rootSlot)
 	}
+
+	// 5. Direct batched writeback hook invariants (GuillotineReadSlot / GuillotinePublish / GuillotinePopSnapshot).
+	{
+		cfg := newOsakaTestCfg(t)
+		addr := common.HexToAddress("0xee01")
+		absent := common.HexToAddress("0xee02")
+		k0 := common.Hash{31: 0}
+		k1 := common.Hash{31: 1}
+		v1 := common.Hash{31: 0x11}
+		v2 := common.Hash{31: 0x22}
+		v3 := common.Hash{31: 0x33}
+		cfg.State.CreateAccount(addr)
+		cfg.State.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
+		cfg.State.SetState(addr, k0, v1)
+		root, err := cfg.State.Commit(cfg.ChainConfig.Rules(cfg.BlockNumber, true, cfg.Time), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.State, err = state.New(root, cfg.State.Database())
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig, cur, warm, ok := cfg.State.GuillotineReadSlot(addr, k0)
+		if !ok || warm || orig != v1 || cur != v1 {
+			t.Fatalf("cold clean read mismatch: orig=%x cur=%x warm=%v ok=%v", orig, cur, warm, ok)
+		}
+		orig, cur, warm, ok = cfg.State.GuillotineReadSlot(addr, k0)
+		if !ok || !warm || orig != v1 || cur != v1 {
+			t.Fatalf("warm clean read mismatch: orig=%x cur=%x warm=%v ok=%v", orig, cur, warm, ok)
+		}
+		// Zero-to-zero publish on absent account must not create the account.
+		if !cfg.State.GuillotinePublish(absent, []state.GuillotineChange{{Key: k0}}) || cfg.State.Exist(absent) {
+			t.Fatal("absent zero-write created account or failed")
+		}
+		// Multi-slot publish commits both dirty slots; subsequent read preserves committed origin.
+		snap := cfg.State.Snapshot()
+		if !cfg.State.GuillotinePublish(addr, []state.GuillotineChange{
+			{Key: k0, Expected: v1, Value: v2},
+			{Key: k1, Expected: common.Hash{}, Value: v3},
+		}) {
+			t.Fatal("batch publish failed")
+		}
+		orig, cur, warm, ok = cfg.State.GuillotineReadSlot(addr, k0)
+		if !ok || !warm || orig != v1 || cur != v2 {
+			t.Fatalf("dirty read mismatch: orig=%x cur=%x warm=%v ok=%v", orig, cur, warm, ok)
+		}
+		// Expected mismatch must fail without applying the mismatched slot.
+		if cfg.State.GuillotinePublish(addr, []state.GuillotineChange{{Key: k0, Expected: v1, Value: v3}}) {
+			t.Fatal("mismatched expected value unexpectedly succeeded")
+		}
+		if cfg.State.GetState(addr, k0) != v2 {
+			t.Fatal("mismatched publish mutated slot")
+		}
+		cfg.State.RevertToSnapshot(snap)
+		if cfg.State.GetState(addr, k0) != v1 || cfg.State.GetState(addr, k1) != (common.Hash{}) {
+			t.Fatal("snapshot revert failed after GuillotinePublish")
+		}
+		snap2 := cfg.State.Snapshot()
+		cfg.State.GuillotinePopSnapshot(snap2)
+		t.Logf("parity wb-hooks ok=1")
+	}
 }
 
 func BenchmarkStatefulWorkloads(b *testing.B) {

@@ -8,6 +8,7 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	s "github.com/erigontech/erigon/execution/vm/stateful"
@@ -15,8 +16,9 @@ import (
 )
 
 var (
-	errEvmcUndefined = errors.New("EVMC undefined instruction")
-	errEvmcHalt      = errors.New("EVMC exceptional halt")
+	errEvmcUndefined    = errors.New("EVMC undefined instruction")
+	errEvmcHalt         = errors.New("EVMC exceptional halt")
+	errWritebackFailure = errors.New("writeback failure")
 )
 
 type stateHost struct {
@@ -141,7 +143,6 @@ func (h *stateHost) Call(m s.Message) (r s.Result) {
 	var created accounts.Address
 	save := e.frameRefund
 	e.frameRefund = 0
-	defer func() { e.frameRefund = save }()
 	oldDelegate := e.evmcDelegate
 	oldDelegateVal := e.evmcDelegateVal
 	e.evmcDelegate = nil
@@ -150,6 +151,7 @@ func (h *stateHost) Call(m s.Message) (r s.Result) {
 		e.evmcDelegate = &e.evmcDelegateVal
 	}
 	defer func() {
+		e.frameRefund = save
 		e.evmcDelegateVal = oldDelegateVal
 		e.evmcDelegate = oldDelegate
 	}()
@@ -230,13 +232,6 @@ func (e *EVM) Run(c Contract, gas mdgas.MdGas, input []byte, readOnly bool) (out
 		}
 		db := e.IntraBlockState()
 		snapshot := db.PushSnapshot()
-		defer db.PopSnapshot(snapshot)
-		defer func() {
-			if x := recover(); x != nil {
-				db.RevertToSnapshot(snapshot, errors.New("writeback failure"))
-				panic(x)
-			}
-		}()
 		prev := e.readOnly
 		e.readOnly = prev || readOnly
 		e.returnData = nil
@@ -249,6 +244,12 @@ func (e *EVM) Run(c Contract, gas mdgas.MdGas, input []byte, readOnly bool) (out
 			h.c = prevC
 			e.depth--
 			e.readOnly = prev
+			if x := recover(); x != nil {
+				db.RevertToSnapshot(snapshot, errWritebackFailure)
+				db.PopSnapshot(snapshot)
+				panic(x)
+			}
+			db.PopSnapshot(snapshot)
 		}()
 		var t s.Tx
 		if depth > 0 {
@@ -338,39 +339,19 @@ func frameError(status int) error {
 
 func (h *stateHost) ReadSlot(addr s.Address, key s.Word) (orig, cur s.Word, warm, ok bool) {
 	d := h.e.IntraBlockState()
-	a, k := accounts.InternAddress(addr), accounts.InternKey(key)
-	_, added := d.AddSlotToAccessList(a, k)
-	current, err := d.GetState(a, k)
-	if err != nil {
-		return
-	}
-	original, err := d.GetCommittedState(a, k)
-	if err != nil {
-		return
-	}
-	return original.Bytes32(), current.Bytes32(), !added, true
+	return d.GuillotineReadSlot(accounts.InternAddress(addr), accounts.InternKey(key))
 }
 
 func (h *stateHost) Publish(addr s.Address, changes []s.Change) bool {
 	if h.e.readOnly {
 		return false
 	}
-	d := h.e.IntraBlockState()
-	a := accounts.InternAddress(addr)
-	for i := range changes {
-		r := &changes[i]
-		k := accounts.InternKey(r.Key)
-		cur, err := d.GetState(a, k)
-		if err != nil || cur.Bytes32() != r.Expected {
-			return false
-		}
-		var next uint256.Int
-		next.SetBytes(r.Value[:])
-		if err = d.SetState(a, k, next); err != nil {
-			return false
-		}
+	if unsafe.Sizeof(state.GuillotineChange{}) != unsafe.Sizeof(s.Change{}) {
+		panic("writeback change layout mismatch")
 	}
-	return true
+	d := h.e.IntraBlockState()
+	batch := unsafe.Slice((*state.GuillotineChange)(unsafe.Pointer(unsafe.SliceData(changes))), len(changes))
+	return d.GuillotinePublish(accounts.InternAddress(addr), batch)
 }
 
 func (e *EVM) BeginFrameCount()         { e.workerHosts.Cancelled = false; e.frameTrace.BeginAttempt() }

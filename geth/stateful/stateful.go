@@ -124,7 +124,6 @@ func (h *stateHost) Call(m s.Message) (r s.Result) {
 	var created common.Address
 	save := e.frameRefund
 	e.frameRefund = 0
-	defer func() { e.frameRefund = save }()
 	oldDelegate := e.evmcDelegate
 	oldDelegateVal := e.evmcDelegateVal
 	e.evmcDelegate = nil
@@ -133,6 +132,7 @@ func (h *stateHost) Call(m s.Message) (r s.Result) {
 		e.evmcDelegate = &e.evmcDelegateVal
 	}
 	defer func() {
+		e.frameRefund = save
 		e.evmcDelegateVal = oldDelegateVal
 		e.evmcDelegate = oldDelegate
 	}()
@@ -209,16 +209,11 @@ func (e *EVM) Run(c *Contract, input []byte, readOnly bool) (out []byte, err err
 		if !e.chainRules.IsCancun || e.chainRules.IsAmsterdam || e.Config.Tracer != nil || len(e.Config.ExtraEips) != 0 {
 			panic("unsupported fork or trace configuration")
 		}
-		if _, ok := e.StateDB.(*state.StateDB); !ok {
+		db, ok := e.StateDB.(*state.StateDB)
+		if !ok {
 			panic("unsupported state hooks")
 		}
-		snapshot := e.StateDB.Snapshot()
-		defer func() {
-			if x := recover(); x != nil {
-				e.StateDB.RevertToSnapshot(snapshot)
-				panic(x)
-			}
-		}()
+		snapshot := db.Snapshot()
 		prev := e.readOnly
 		e.readOnly = prev || readOnly
 		e.returnData = nil
@@ -231,6 +226,11 @@ func (e *EVM) Run(c *Contract, input []byte, readOnly bool) (out []byte, err err
 			h.c = prevC
 			e.depth--
 			e.readOnly = prev
+			if x := recover(); x != nil {
+				db.RevertToSnapshot(snapshot)
+				panic(x)
+			}
+			db.GuillotinePopSnapshot(snapshot)
 		}()
 		var t s.Tx
 		if depth > 0 {
@@ -326,23 +326,17 @@ func frameError(status int) error {
 
 func (h *stateHost) ReadSlot(a s.Address, k s.Word) (orig, cur s.Word, warm, ok bool) {
 	db := h.e.StateDB.(*state.StateDB)
-	warm = db.GuillotineWarmSlot(a, k)
-	cur, orig = db.GetStateAndCommittedState(a, k)
-	return orig, cur, warm, db.Error() == nil
+	return db.GuillotineReadSlot(a, k)
 }
 
 func (h *stateHost) Publish(a s.Address, changes []s.Change) bool {
 	if h.e.readOnly {
 		return false
 	}
-	db := h.e.StateDB.(*state.StateDB)
-	for i := range changes {
-		r := &changes[i]
-		// Compare against the value returned by the same journaled SetState.
-		// On mismatch the frame checkpoint rolls back this and all earlier batches.
-		if db.SetState(a, r.Key, r.Value) != r.Expected || db.Error() != nil {
-			return false
-		}
+	if unsafe.Sizeof(state.GuillotineChange{}) != unsafe.Sizeof(s.Change{}) {
+		panic("writeback change layout mismatch")
 	}
-	return true
+	db := h.e.StateDB.(*state.StateDB)
+	batch := unsafe.Slice((*state.GuillotineChange)(unsafe.Pointer(unsafe.SliceData(changes))), len(changes))
+	return db.GuillotinePublish(a, batch)
 }

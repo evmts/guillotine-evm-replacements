@@ -45,6 +45,11 @@ func (s *stateObject) guillotineSetState(key, value common.Hash) (common.Hash, c
 	return prev, origin
 }
 
+// GuillotineChange mirrors stateful.Change for zero-copy batched writeback.
+type GuillotineChange struct {
+	Key, Expected, Value common.Hash
+}
+
 // GuillotineWarmSlot warms the slot in the access list and returns true if the
 // slot was already warm.
 func (s *StateDB) GuillotineWarmSlot(addr common.Address, slot common.Hash) bool {
@@ -60,4 +65,52 @@ func (s *StateDB) GuillotineWarmSlot(addr common.Address, slot common.Hash) bool
 		s.journal.accessListAddSlot(addr, slot)
 	}
 	return !slotMod
+}
+
+// GuillotineReadSlot warms the slot and returns committed original and current
+// storage values in a single StateDB call.
+func (s *StateDB) GuillotineReadSlot(addr common.Address, slot common.Hash) (orig, cur common.Hash, warm, ok bool) {
+	warm = s.GuillotineWarmSlot(addr, slot)
+	if obj := s.getStateObject(addr); obj != nil {
+		cur, orig = obj.getState(slot)
+	}
+	return orig, cur, warm, s.Error() == nil
+}
+
+// GuillotinePublish verifies expected storage values and applies a writeback
+// batch using a single state-object lookup for the contract address.
+func (s *StateDB) GuillotinePublish(addr common.Address, changes []GuillotineChange) bool {
+	obj := s.getStateObject(addr)
+	for i := range changes {
+		c := &changes[i]
+		if obj == nil {
+			if c.Expected != (common.Hash{}) {
+				return false
+			}
+			if c.Value == (common.Hash{}) {
+				continue
+			}
+			obj = s.createObject(addr)
+		}
+		prev, origin := obj.getState(c.Key)
+		if prev != c.Expected {
+			return false
+		}
+		if prev != c.Value {
+			s.journal.storageChange(obj.address, c.Key, prev, origin)
+			obj.setState(c.Key, c.Value, origin)
+		}
+		if s.Error() != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// GuillotinePopSnapshot drops an unconsumed writeback recovery snapshot from
+// the top of validRevisions when the frame completes normally.
+func (s *StateDB) GuillotinePopSnapshot(revid int) {
+	if n := len(s.journal.validRevisions); n > 0 && s.journal.validRevisions[n-1].id == revid {
+		s.journal.validRevisions = s.journal.validRevisions[:n-1]
+	}
 }
