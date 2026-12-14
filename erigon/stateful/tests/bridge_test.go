@@ -152,6 +152,90 @@ func TestFault(t *testing.T) {
 		}
 	}
 }
+func TestHandleTableAndOutputBoundaries(t *testing.T) {
+	// Stale and zero handles must fail closed.
+	for _, bad := range []uintptr{0, (1 << handleBits) | 7} {
+		var caught any
+		func() { defer func() { caught = recover() }(); _ = lookupHandle(bad) }()
+		if caught == nil {
+			t.Fatalf("expected panic for handle %#x", bad)
+		}
+	}
+	// Saturate all fast slots to exercise the cgo.Handle overflow fallback.
+	stacks := make([]HostStack, handleSlots+64)
+	ids := make([]uintptr, len(stacks))
+	fallbacks := 0
+	for i := range stacks {
+		ids[i] = acquireHandle(&stacks[i])
+		if ids[i]&handleFallback != 0 {
+			fallbacks++
+		}
+		if lookupHandle(ids[i]) != &stacks[i] {
+			t.Fatalf("handle %d mismatch", i)
+		}
+	}
+	if fallbacks == 0 {
+		t.Fatal("expected overflow fallback handles")
+	}
+	for i, id := range ids {
+		releaseHandle(id)
+		if id&handleFallback == 0 {
+			var caught any
+			func() { defer func() { caught = recover() }(); _ = lookupHandle(id) }()
+			if caught == nil {
+				t.Fatalf("released handle %d did not fail", i)
+			}
+		}
+	}
+	// Verify exact output ownership across inline boundary (0, 1, 511, 512, 513, 2048 bytes).
+	h := new(fakeHost)
+	var saved [][]byte
+	sizes := []int{0, 1, 32, 511, 512, 513, 2048}
+	for idx, sz := range sizes {
+		var code []byte
+		if sz == 0 {
+			code = unhex("5f5ff3")
+		} else {
+			tag := byte(0x11 + idx)
+			code = unhex(string([]byte{
+				'6', '0', "0123456789abcdef"[tag>>4], "0123456789abcdef"[tag&15],
+				'5', 'f', '5', '3',
+				'6', '0', "0123456789abcdef"[(tag^0x5a)>>4], "0123456789abcdef"[(tag^0x5a)&15],
+				'6', '1',
+				"0123456789abcdef"[((sz-1)>>12)&15], "0123456789abcdef"[((sz-1)>>8)&15],
+				"0123456789abcdef"[((sz-1)>>4)&15], "0123456789abcdef"[(sz-1)&15],
+				'5', '3',
+				'6', '1',
+				"0123456789abcdef"[(sz>>12)&15], "0123456789abcdef"[(sz>>8)&15],
+				"0123456789abcdef"[(sz>>4)&15], "0123456789abcdef"[sz&15],
+				'5', 'f', 'f', '3',
+			}))
+		}
+		r := h.run(0, code)
+		if r.Status != 0 || len(r.Output) != sz {
+			t.Fatalf("sz=%d r=%+v", sz, r)
+		}
+		saved = append(saved, r.Output)
+	}
+	runtime.GC()
+	for idx, sz := range sizes {
+		out := saved[idx]
+		if len(out) != sz {
+			t.Fatalf("saved sz=%d len=%d", sz, len(out))
+		}
+		if sz == 1 {
+			if out[0] != byte((0x11+idx)^0x5a) {
+				t.Fatalf("sz=1 got %x", out[0])
+			}
+		} else if sz > 1 {
+			tag := byte(0x11 + idx)
+			if out[0] != tag || out[sz-1] != (tag^0x5a) {
+				t.Fatalf("sz=%d edges got %x/%x", sz, out[0], out[sz-1])
+			}
+		}
+	}
+}
+
 func BenchmarkBridge(b *testing.B) {
 	for _, tc := range []struct {
 		name string

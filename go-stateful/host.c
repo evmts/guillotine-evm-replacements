@@ -2,7 +2,12 @@
 #include <pthread.h>
 #include <dlfcn.h>
 #include <string.h>
-struct evmc_host_context { uintptr_t id; Tx tx; int failed; };
+struct evmc_host_context {
+ uintptr_t id;
+ Tx tx;
+ int failed;
+ uint8_t call_out[HOST_INLINE_OUT];
+};
 #include "writeback.h"
 #include "worker.h"
 static void *approved_dso;
@@ -40,7 +45,17 @@ static W hash(H*h,const A*a){ Query q={.op=HASH,.a=*a}; query(h,&q);return q.v; 
 static size_t copy_code(H*h,const A*a,size_t off,uint8_t*p,size_t n){ Query q={.op=COPY,.a=*a,.n=off,.data=p,.len=n}; query(h,&q);return q.n; }
 static bool destroy(H*h,const A*a,const A*b){ Query q={.op=DESTROY,.a=*a,.b=*b}; query(h,&q);return q.n; }
 static void free_output(const Res*r){free((void*)r->output_data);}
-static Res call(H*h,const Msg*m){ Query q={.op=CALL,.msg=m}; query(h,&q);if(q.result.output_data) q.result.release=free_output;return q.result; }
+static Res call(H*h,const Msg*m){
+ Query q={.op=CALL,.msg=m,.call_out=h->call_out,.call_out_cap=HOST_INLINE_OUT};
+ query(h,&q);
+ if(q.call_out_inline){
+  q.result.output_data=h->call_out;
+  q.result.release=NULL;
+ } else if(q.result.output_data){
+  q.result.release=free_output;
+ }
+ return q.result;
+}
 static Tx context(H*h){return h->tx;}
 static W blockhash(H*h,int64_t n){ Query q={.op=BLOCKHASH,.n=n}; query(h,&q);return q.v; }
 static void emit(H*h,const A*a,const uint8_t*d,size_t n,const W*t,size_t l){Query q={.op=LOG,.a=*a,.data=(uint8_t*)d,.len=n,.topics=(W*)t,.n=l};query(h,&q);}
@@ -85,7 +100,7 @@ static void init_host(void){
  }
  if(!wb_bind||!wb_stats||!lib||!(factory=dlsym(lib,"evmc_create_guillotine"))||pthread_key_create(&key,drop))abort();
 }
-static Res invoke(uintptr_t id,Tx *tx,Msg *m,uint8_t *code,size_t len,uint8_t *input,size_t n,W *hashes,int rev){
+static Res invoke(uintptr_t id,ExecArg *arg,uint8_t *code,size_t len,uint8_t *input,size_t n,W *hashes,int rev){
  pthread_once(&once,init_host);
  if(osaka_only ? (rev!=14) : (rev<12||rev>14))abort();
  struct evmc_vm *vm=pthread_getspecific(key);
@@ -100,10 +115,29 @@ static Res invoke(uintptr_t id,Tx *tx,Msg *m,uint8_t *code,size_t len,uint8_t *i
   register_wb(vm);
   if(!check_guillotine_worker(approved_dso,vm))abort();
  }
- H h={id,*tx}; h.tx.hashes=hashes;
- Msg msg=*m; msg.input_data=input;msg.input_size=n;
+ H h;
+ h.id=id;
+ h.tx=arg->tx;
+ h.tx.hashes=hashes;
+ h.failed=0;
+ Msg msg=arg->msg;
+ msg.input_data=input;
+ msg.input_size=n;
  Res result=vm->execute(vm,&callbacks,&h,rev,&msg,code,len);
- if(h.failed){if(result.release)result.release(&result);return (Res){.status_code=-1};}
+ if(h.failed){
+  if(result.release)result.release(&result);
+  arg->copied=0;
+  return (Res){.status_code=-1};
+ }
+ if(result.output_size>0 && result.output_size<=HOST_INLINE_OUT && result.output_data!=NULL){
+  memcpy(arg->out,result.output_data,result.output_size);
+  if(result.release)result.release(&result);
+  result.output_data=NULL;
+  result.release=NULL;
+  arg->copied=1;
+ } else {
+  arg->copied=0;
+ }
  return result;
 }
 void release_host(Res*r){if(r->release)r->release(r);}
@@ -128,7 +162,7 @@ int start_deep_worker(uintptr_t id){
  if(pthread_attr_destroy(&attr))abort();
  return err;
 }
-Res execute_host(uintptr_t id,Tx *tx,Msg *m,uint8_t *code,size_t len,uint8_t *input,size_t n,W *hashes,int rev){
- if(m->depth>=3 && !on_deep_stack)abort();
- return invoke(id,tx,m,code,len,input,n,hashes,rev);
+Res execute_host(uintptr_t id,ExecArg *arg,uint8_t *code,size_t len,uint8_t *input,size_t n,W *hashes,int rev){
+ if(arg->msg.depth>=3 && !on_deep_stack)abort();
+ return invoke(id,arg,code,len,input,n,hashes,rev);
 }

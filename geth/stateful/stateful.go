@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"math/big"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -12,12 +13,18 @@ import (
 	"github.com/holiman/uint256"
 )
 
+var (
+	zeroUint256      = new(uint256.Int)
+	errEvmcUndefined = errors.New("EVMC undefined instruction")
+	errEvmcHalt      = errors.New("EVMC exceptional halt")
+)
+
 type stateHost struct {
 	e *EVM
 	c *Contract
 }
 
-func (h stateHost) Query(op int, a, b s.Address, k, v s.Word, n uint64, data []byte, topics []s.Word) (out s.Word, num uint64) {
+func (h *stateHost) Query(op int, a, b s.Address, k, v s.Word, n uint64, data []byte, topics []s.Word) (out s.Word, num uint64) {
 	e := h.e
 	d := e.StateDB
 	switch op {
@@ -50,13 +57,14 @@ func (h stateHost) Query(op int, a, b s.Address, k, v s.Word, n uint64, data []b
 		}
 	case s.Destroy:
 		num = s.Bool(!d.HasSelfDestructed(a))
-		bal := new(uint256.Int).Set(d.GetBalance(a))
+		var bal uint256.Int
+		bal.Set(d.GetBalance(a))
 		fresh := d.IsNewContract(a)
 		if a != b || fresh {
-			d.SubBalance(a, bal, tracing.BalanceDecreaseSelfdestruct)
+			d.SubBalance(a, &bal, tracing.BalanceDecreaseSelfdestruct)
 		}
 		if a != b {
-			d.AddBalance(b, bal, tracing.BalanceIncreaseSelfdestruct)
+			d.AddBalance(b, &bal, tracing.BalanceIncreaseSelfdestruct)
 		}
 		if fresh {
 			d.SelfDestruct(a)
@@ -66,11 +74,19 @@ func (h stateHost) Query(op int, a, b s.Address, k, v s.Word, n uint64, data []b
 			out = e.Context.GetHash(n)
 		}
 	case s.Log:
-		log := &types.Log{Address: a, Data: common.CopyBytes(data), BlockNumber: e.Context.BlockNumber.Uint64()}
-		for _, t := range topics {
-			log.Topics = append(log.Topics, t)
+		var topicSlice []common.Hash
+		if len(topics) > 0 {
+			topicSlice = make([]common.Hash, len(topics))
+			for i, t := range topics {
+				topicSlice[i] = t
+			}
 		}
-		d.AddLog(log)
+		d.AddLog(&types.Log{
+			Address:     a,
+			Topics:      topicSlice,
+			Data:        common.CopyBytes(data),
+			BlockNumber: e.Context.BlockNumber.Uint64(),
+		})
 	case s.Warm:
 		num = s.Bool(d.AddressInAccessList(a))
 		if num == 0 {
@@ -95,21 +111,31 @@ func (h stateHost) Query(op int, a, b s.Address, k, v s.Word, n uint64, data []b
 	return
 }
 
-func (h stateHost) Call(m s.Message) (r s.Result) {
+func (h *stateHost) Call(m s.Message) (r s.Result) {
 	e, c := h.e, h.c
 	budget := NewGasBudget(m.Gas, 0)
-	value := new(uint256.Int).SetBytes(m.Value[:])
+	value := zeroUint256
+	if m.Value != (s.Word{}) {
+		var val uint256.Int
+		val.SetBytes(m.Value[:])
+		value = &val
+	}
 	var err error
 	var created common.Address
 	save := e.frameRefund
 	e.frameRefund = 0
 	defer func() { e.frameRefund = save }()
 	oldDelegate := e.evmcDelegate
+	oldDelegateVal := e.evmcDelegateVal
 	e.evmcDelegate = nil
 	if m.Delegated {
-		e.evmcDelegate = &m.CodeAddress
+		e.evmcDelegateVal = m.CodeAddress
+		e.evmcDelegate = &e.evmcDelegateVal
 	}
-	defer func() { e.evmcDelegate = oldDelegate }()
+	defer func() {
+		e.evmcDelegateVal = oldDelegateVal
+		e.evmcDelegate = oldDelegate
+	}()
 	switch m.Kind {
 	case 0:
 		if m.Static {
@@ -124,7 +150,9 @@ func (h stateHost) Call(m s.Message) (r s.Result) {
 	case 3:
 		r.Output, created, budget, err = e.Create(c.Address(), m.Input, budget, value)
 	case 4:
-		r.Output, created, budget, err = e.Create2(c.Address(), m.Input, budget, value, new(uint256.Int).SetBytes(m.Salt[:]))
+		var salt uint256.Int
+		salt.SetBytes(m.Salt[:])
+		r.Output, created, budget, err = e.Create2(c.Address(), m.Input, budget, value, &salt)
 	default:
 		panic("unsupported child message")
 	}
@@ -149,6 +177,16 @@ func bigWord(x *big.Int) (w s.Word) {
 		x.FillBytes(w[:])
 	}
 	return
+}
+
+func blobHashView(hashes []common.Hash) []s.Word {
+	if len(hashes) == 0 {
+		return nil
+	}
+	if unsafe.Sizeof(common.Hash{}) != unsafe.Sizeof(s.Word{}) {
+		panic("hash size mismatch")
+	}
+	return unsafe.Slice((*s.Word)(unsafe.Pointer(unsafe.SliceData(hashes))), len(hashes))
 }
 
 func (e *EVM) Run(c *Contract, input []byte, readOnly bool) (out []byte, err error) {
@@ -185,17 +223,37 @@ func (e *EVM) Run(c *Contract, input []byte, readOnly bool) (out []byte, err err
 		e.readOnly = prev || readOnly
 		e.returnData = nil
 		e.depth++
-		defer func() { e.depth--; e.readOnly = prev }()
-		x := e.Context
-		t := s.Tx{Origin: e.Origin, Miner: x.Coinbase, Number: x.BlockNumber.Uint64(), Time: x.Time, Limit: x.GasLimit, Base: bigWord(x.BaseFee), Blob: bigWord(x.BlobBaseFee), Chain: bigWord(e.chainConfig.ChainID)}
-		if x.Random != nil {
-			t.Random = *x.Random
-		}
-		if e.GasPrice != nil {
-			t.Price = e.GasPrice.Bytes32()
-		}
-		for _, v := range e.BlobHashes {
-			t.Hashes = append(t.Hashes, v)
+		h := &e.host
+		prevC := h.c
+		h.e = e
+		h.c = c
+		defer func() {
+			h.c = prevC
+			e.depth--
+			e.readOnly = prev
+		}()
+		var t s.Tx
+		if depth > 0 {
+			t.Reuse = true
+		} else {
+			x := e.Context
+			t = s.Tx{
+				Origin: e.Origin,
+				Miner:  x.Coinbase,
+				Number: x.BlockNumber.Uint64(),
+				Time:   x.Time,
+				Limit:  x.GasLimit,
+				Base:   bigWord(x.BaseFee),
+				Blob:   bigWord(x.BlobBaseFee),
+				Chain:  bigWord(e.chainConfig.ChainID),
+				Hashes: blobHashView(e.BlobHashes),
+			}
+			if x.Random != nil {
+				t.Random = *x.Random
+			}
+			if e.GasPrice != nil {
+				t.Price = e.GasPrice.Bytes32()
+			}
 		}
 		m := s.Message{Stack: &e.workerHosts, From: c.Caller(), To: c.Address(), Gas: gas, Depth: depth, Static: e.readOnly, Input: input}
 		if c.Value() != nil {
@@ -212,7 +270,7 @@ func (e *EVM) Run(c *Contract, input []byte, readOnly bool) (out []byte, err err
 		if e.evmcDelegate != nil {
 			m.CodeAddress = *e.evmcDelegate
 		}
-		r = s.Execute(stateHost{e, c}, t, m, c.Code)
+		r = s.Execute(h, t, m, c.Code)
 		if !c.Gas.ChargeExecutionOnly(gas - r.Left) {
 			panic("invalid gas")
 		}
@@ -242,7 +300,7 @@ func frameError(status int) error {
 	case 4:
 		return &ErrInvalidOpCode{opcode: INVALID}
 	case 5:
-		return errors.New("EVMC undefined instruction")
+		return errEvmcUndefined
 	case 6:
 		return &ErrStackOverflow{}
 	case 7:
@@ -260,20 +318,20 @@ func frameError(status int) error {
 	case 17:
 		return ErrInsufficientBalance
 	case 1, 12, 14:
-		return errors.New("EVMC exceptional halt")
+		return errEvmcHalt
 	default:
 		panic("unhandled EVMC status")
 	}
 }
 
-func (h stateHost) ReadSlot(a s.Address, k s.Word) (orig, cur s.Word, warm, ok bool) {
+func (h *stateHost) ReadSlot(a s.Address, k s.Word) (orig, cur s.Word, warm, ok bool) {
 	db := h.e.StateDB.(*state.StateDB)
 	warm = db.GuillotineWarmSlot(a, k)
 	cur, orig = db.GetStateAndCommittedState(a, k)
 	return orig, cur, warm, db.Error() == nil
 }
 
-func (h stateHost) Publish(a s.Address, changes []s.Change) bool {
+func (h *stateHost) Publish(a s.Address, changes []s.Change) bool {
 	if h.e.readOnly {
 		return false
 	}

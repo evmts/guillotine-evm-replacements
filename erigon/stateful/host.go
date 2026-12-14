@@ -19,12 +19,89 @@ import (
 type Address = [20]byte
 type Word = [32]byte
 
+// Lock-free generational slot table replacing global cgo.Handle sync.Map on the
+// hot path. Overflow falls back to cgo.Handle tagged with bit 63.
+const (
+	handleBits     = 10
+	handleSlots    = 1 << handleBits
+	handleMask     = handleSlots - 1
+	handleGenMask  = (uint64(1) << (63 - handleBits)) - 1
+	handleFallback = uintptr(1) << 63
+)
+
+type handleEntry struct {
+	stack atomic.Pointer[HostStack]
+	_     [56]byte
+}
+
+var (
+	handleTable  [handleSlots]handleEntry
+	handleCursor atomic.Uint64
+	handleGen    atomic.Uint64
+)
+
+func acquireHandle(st *HostStack) uintptr {
+	gen := handleGen.Add(1) & handleGenMask
+	if gen == 0 {
+		gen = handleGen.Add(1) & handleGenMask
+		if gen == 0 {
+			gen = 1
+		}
+	}
+	st.slotGen = gen
+	start := handleCursor.Add(1)
+	for probe := uint64(0); probe < 32; probe++ {
+		idx := (start + probe*17) & handleMask
+		if handleTable[idx].stack.CompareAndSwap(nil, st) {
+			return uintptr((gen << handleBits) | idx)
+		}
+	}
+	return handleFallback | uintptr(cgo.NewHandle(st))
+}
+
+func lookupHandle(id uintptr) *HostStack {
+	if id == 0 {
+		panic("zero EVMC handle")
+	}
+	if id&handleFallback != 0 {
+		return cgo.Handle(id &^ handleFallback).Value().(*HostStack)
+	}
+	idx := id & handleMask
+	gen := uint64(id) >> handleBits
+	st := handleTable[idx].stack.Load()
+	if st == nil || st.slotGen != gen {
+		panic("stale EVMC handle")
+	}
+	return st
+}
+
+func releaseHandle(id uintptr) {
+	if id == 0 {
+		return
+	}
+	if id&handleFallback != 0 {
+		cgo.Handle(id &^ handleFallback).Delete()
+		return
+	}
+	idx := id & handleMask
+	handleTable[idx].stack.Store(nil)
+}
+
+type activeEntry struct {
+	h Host
+	w writer
+}
+
 // One handle spans the synchronous invocation tree. The caller is blocked
 // during each child, including when the deep worker runs on another thread.
 type HostStack struct {
-	id     cgo.Handle
-	active []Host
-	deep   bool
+	id           uintptr
+	slotGen      uint64
+	active       []activeEntry
+	inlineActive [16]activeEntry
+	arg          C.ExecArg
+	hashes       []Word
+	deep         bool
 	// The active native call is synchronous. No sibling can run concurrently.
 	// A panic (including a versioned state conflict) poisons the complete tree.
 	// Re-raise it in Go on each return, after native cleanup and synchronous return.
@@ -33,22 +110,26 @@ type HostStack struct {
 	turn      cancellation
 }
 
-func (stack *HostStack) push(h Host) cgo.Handle {
+func (stack *HostStack) push(h Host) uintptr {
 	if len(stack.active) == 0 {
-		stack.id = cgo.NewHandle(stack)
+		stack.active = stack.inlineActive[:0]
+		stack.id = acquireHandle(stack)
 	}
-	stack.active = append(stack.active, h)
+	w, _ := h.(writer)
+	stack.active = append(stack.active, activeEntry{h: h, w: w})
 	return stack.id
 }
 
 func (stack *HostStack) pop() {
 	n := len(stack.active) - 1
-	stack.active[n] = nil
+	stack.active[n] = activeEntry{}
 	stack.active = stack.active[:n]
 	if n == 0 {
 		stack.fault = nil
-		stack.id.Delete()
+		stack.hashes = nil
+		id := stack.id
 		stack.id = 0
+		releaseHandle(id)
 	}
 }
 
@@ -68,6 +149,7 @@ type Tx struct {
 	Origin, Miner                    Address
 	Number, Time, Limit              uint64
 	Hashes                           []Word
+	Reuse                            bool
 }
 
 type Result struct {
@@ -137,19 +219,23 @@ func Storage(original, current, next Word) uint64 {
 	return 0
 }
 
+var emptyBytes = []byte{}
+
 func a(v Address) C.A         { return *(*C.A)(unsafe.Pointer(&v)) }
 func w(v Word) C.W            { return *(*C.W)(unsafe.Pointer(&v)) }
 func address(v C.A) Address   { return *(*Address)(unsafe.Pointer(&v)) }
 func word(v C.W) Word         { return *(*Word)(unsafe.Pointer(&v)) }
 func ptr(b []byte) *C.uint8_t { return (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(b))) }
-func bytes(p *C.uint8_t, n C.size_t) []byte {
+func copyCBytes(p *C.uint8_t, n C.size_t) []byte {
 	if n > 0x7fffffff {
 		panic("oversize EVMC output")
 	}
 	if n == 0 {
-		return []byte{}
+		return emptyBytes
 	}
-	return C.GoBytes(unsafe.Pointer(p), C.int(n))
+	out := make([]byte, int(n))
+	copy(out, unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n)))
+	return out
 }
 
 var poisonedTrees, poisonedFrames, poisonedStorage, cancelledInternal, cancelledOther uint64
@@ -217,31 +303,50 @@ func (st *HostStack) guardQuery(q *C.Query) {
 		q.v = C.W{}
 		if q.op == C.CALL {
 			q.result.status_code = -1
+			q.result.output_size = 0
+			q.call_out_inline = 0
 		}
 	}
 }
 
 //export goState
 func goState(id C.uintptr_t, q *C.Query) {
-	stack := cgo.Handle(id).Value().(*HostStack)
+	stack := lookupHandle(uintptr(id))
 	defer stack.guardQuery(q)
 	if stack.fault != nil {
 		return
 	}
-	h := stack.active[len(stack.active)-1]
+	h := stack.active[len(stack.active)-1].h
 	if q.op == C.CALL {
 		m := q.msg
 		if m.gas < 0 {
 			panic("negative child gas")
 		}
-		r := h.Call(Message{From: address(m.sender), To: address(m.recipient), CodeAddress: address(m.code_address), Value: word(m.value), Salt: word(m.create2_salt), Gas: uint64(m.gas), Kind: int(m.kind), Depth: int(m.depth), Static: m.flags&1 != 0, Delegated: m.flags&2 != 0, Input: bytes(m.input_data, m.input_size)})
+		r := h.Call(Message{
+			From:        address(m.sender),
+			To:          address(m.recipient),
+			CodeAddress: address(m.code_address),
+			Value:       word(m.value),
+			Salt:        word(m.create2_salt),
+			Gas:         uint64(m.gas),
+			Kind:        int(m.kind),
+			Depth:       int(m.depth),
+			Static:      m.flags&1 != 0,
+			Delegated:   m.flags&2 != 0,
+			Input:       copyCBytes(m.input_data, m.input_size),
+		})
 		q.result.status_code = C.enum_evmc_status_code(r.Status)
 		q.result.gas_left = C.int64_t(r.Left)
 		q.result.gas_refund = C.int64_t(r.Refund)
 		q.result.create_address = a(r.Created)
-		if len(r.Output) > 0 {
-			q.result.output_data = (*C.uint8_t)(C.CBytes(r.Output))
-			q.result.output_size = C.size_t(len(r.Output))
+		if n := len(r.Output); n > 0 {
+			q.result.output_size = C.size_t(n)
+			if n <= int(q.call_out_cap) && q.call_out != nil {
+				copy(unsafe.Slice((*byte)(unsafe.Pointer(q.call_out)), n), r.Output)
+				q.call_out_inline = 1
+			} else {
+				q.result.output_data = (*C.uint8_t)(C.CBytes(r.Output))
+			}
 		}
 		return
 	}
@@ -306,7 +411,7 @@ func executeDeep(j deepJob) Result {
 	select {
 	case w = <-idleDeep:
 	default:
-		w = &deepWorker{make(chan deepJob), make(chan deepReply)}
+		w = &deepWorker{make(chan deepJob), make(chan deepReply, 1)}
 		id := cgo.NewHandle(w)
 		if rc := C.start_deep_worker(C.uintptr_t(id)); rc != 0 {
 			id.Delete()
@@ -327,6 +432,19 @@ func executeDeep(j deepJob) Result {
 	return answer.result
 }
 
+//go:noinline
+func releaseOnly(r C.Res) {
+	C.release_host(&r)
+}
+
+//go:noinline
+func takeBigOutput(r C.Res) []byte {
+	if r.release != nil {
+		defer C.release_host(&r)
+	}
+	return copyCBytes(r.output_data, r.output_size)
+}
+
 func Execute(h Host, t Tx, m Message, code []byte) Result {
 	if m.Depth >= 3 {
 		if m.Stack == nil {
@@ -340,9 +458,6 @@ func Execute(h Host, t Tx, m Message, code []byte) Result {
 }
 
 func executeNative(h Host, t Tx, m Message, code []byte) Result {
-	if t.Number > 1<<63-1 || t.Time > 1<<63-1 || t.Limit > 1<<63-1 {
-		panic("EVMC block context exceeds int64")
-	}
 	if m.Revision < 12 || m.Revision > 14 {
 		panic("unsupported EVMC revision")
 	}
@@ -355,14 +470,42 @@ func executeNative(h Host, t Tx, m Message, code []byte) Result {
 	if m.Gas > 1<<63-1 || m.Depth < 0 || m.Depth > 1024 {
 		panic("unrepresentable message")
 	}
-	tx := C.Tx{price: w(t.Price), origin: a(t.Origin), miner: a(t.Miner), number: C.int64_t(t.Number), time: C.int64_t(t.Time), limit: C.int64_t(t.Limit), random: w(t.Random), chain: w(t.Chain), base: w(t.Base), blob: w(t.Blob), count: C.size_t(len(t.Hashes))}
-	// Client creation owns code deposit. Execute initcode as a funded frame.
-	msg := C.Msg{code_address: a(m.CodeAddress), sender: a(m.From), recipient: a(m.To), value: w(m.Value), gas: C.int64_t(m.Gas), depth: C.int32_t(m.Depth), flags: C.uint32_t(Bool(m.Static))}
-	r := C.execute_host(C.uintptr_t(id), &tx, &msg, ptr(code), C.size_t(len(code)), ptr(m.Input), C.size_t(len(m.Input)), (*C.W)(unsafe.Pointer(unsafe.SliceData(t.Hashes))), C.int(m.Revision))
-	if r.release != nil {
-		defer C.release_host(&r)
+	if !t.Reuse || len(stack.active) == 1 {
+		if t.Number > 1<<63-1 || t.Time > 1<<63-1 || t.Limit > 1<<63-1 {
+			panic("EVMC block context exceeds int64")
+		}
+		stack.arg.tx = C.Tx{
+			price:  w(t.Price),
+			origin: a(t.Origin),
+			miner:  a(t.Miner),
+			number: C.int64_t(t.Number),
+			time:   C.int64_t(t.Time),
+			limit:  C.int64_t(t.Limit),
+			random: w(t.Random),
+			chain:  w(t.Chain),
+			base:   w(t.Base),
+			blob:   w(t.Blob),
+			count:  C.size_t(len(t.Hashes)),
+		}
+		stack.hashes = t.Hashes
 	}
+	// Client creation owns code deposit. Execute initcode as a funded frame.
+	stack.arg.msg = C.Msg{
+		code_address: a(m.CodeAddress),
+		sender:       a(m.From),
+		recipient:    a(m.To),
+		value:        w(m.Value),
+		gas:          C.int64_t(m.Gas),
+		depth:        C.int32_t(m.Depth),
+		flags:        C.uint32_t(Bool(m.Static)),
+	}
+	stack.arg.copied = 0
+	r := C.execute_host(C.uintptr_t(id), &stack.arg, ptr(code), C.size_t(len(code)), ptr(m.Input), C.size_t(len(m.Input)), (*C.W)(unsafe.Pointer(unsafe.SliceData(stack.hashes))), C.int(m.Revision))
+	copied := stack.arg.copied != 0
 	if stack.fault != nil {
+		if r.release != nil {
+			releaseOnly(r)
+		}
 		stack.turn.Frames = append(stack.turn.Frames, abortedFrame{len(code), m.Gas, m.Depth + 1, int(r.status_code), location()})
 		atomic.AddUint64(&poisonedFrames, 1)
 		if r.status_code == -1 {
@@ -372,10 +515,31 @@ func executeNative(h Host, t Tx, m Message, code []byte) Result {
 		}
 		panic(stack.fault)
 	}
-	if r.status_code < 0 || r.status_code > 17 || r.status_code == 15 || r.status_code == 16 || (r.output_size != 0 && r.output_data == nil) || r.gas_left < 0 || uint64(r.gas_left) > m.Gas || (r.status_code != 0 && r.gas_refund != 0) || (r.status_code != 0 && r.status_code != 2 && (r.gas_left != 0 || r.output_size != 0)) {
+	if r.status_code < 0 || r.status_code > 17 || r.status_code == 15 || r.status_code == 16 ||
+		(!copied && r.output_size != 0 && r.output_data == nil) ||
+		(copied && (r.output_size == 0 || r.output_size > C.HOST_INLINE_OUT)) ||
+		r.gas_left < 0 || uint64(r.gas_left) > m.Gas ||
+		(r.status_code != 0 && r.gas_refund != 0) ||
+		(r.status_code != 0 && r.status_code != 2 && (r.gas_left != 0 || r.output_size != 0)) {
+		if r.release != nil {
+			releaseOnly(r)
+		}
 		panic(fmt.Sprintf("invalid EVMC result %d gas %d", r.status_code, r.gas_left))
 	}
-	return Result{Status: int(r.status_code), Left: uint64(r.gas_left), Refund: int64(r.gas_refund), Output: bytes(r.output_data, r.output_size)}
+	var out []byte
+	if r.output_size == 0 {
+		if r.release != nil {
+			releaseOnly(r)
+		}
+		out = emptyBytes
+	} else if copied {
+		n := int(r.output_size)
+		out = make([]byte, n)
+		copy(out, unsafe.Slice((*byte)(unsafe.Pointer(&stack.arg.out[0])), n))
+	} else {
+		out = takeBigOutput(r)
+	}
+	return Result{Status: int(r.status_code), Left: uint64(r.gas_left), Refund: int64(r.gas_refund), Output: out}
 }
 
 var Replacement = func() bool {
@@ -397,7 +561,7 @@ type writer interface {
 
 //export goWBLoad
 func goWBLoad(id C.uintptr_t, addr, key, original, current *C.uint8_t) (status C.int) {
-	stack := cgo.Handle(id).Value().(*HostStack)
+	stack := lookupHandle(uintptr(id))
 	defer func() {
 		if x := recover(); x != nil {
 			stack.poison(x, "load")
@@ -413,7 +577,7 @@ func goWBLoad(id C.uintptr_t, addr, key, original, current *C.uint8_t) (status C
 	if addr == nil || key == nil || original == nil || current == nil {
 		return -1
 	}
-	o, c, warm, ok := stack.active[len(stack.active)-1].(writer).ReadSlot(*(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
+	o, c, warm, ok := stack.active[len(stack.active)-1].w.ReadSlot(*(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
 	if !ok {
 		return -1
 	}
@@ -424,7 +588,7 @@ func goWBLoad(id C.uintptr_t, addr, key, original, current *C.uint8_t) (status C
 
 //export goWBApply
 func goWBApply(id C.uintptr_t, addr, data *C.uint8_t, count C.size_t) (status C.int) {
-	stack := cgo.Handle(id).Value().(*HostStack)
+	stack := lookupHandle(uintptr(id))
 	defer func() {
 		if x := recover(); x != nil {
 			stack.poison(x, "apply")
@@ -441,7 +605,7 @@ func goWBApply(id C.uintptr_t, addr, data *C.uint8_t, count C.size_t) (status C.
 		return 0
 	}
 	records := unsafe.Slice((*Change)(unsafe.Pointer(data)), int(count))
-	return C.int(Bool(stack.active[len(stack.active)-1].(writer).Publish(*(*Address)(unsafe.Pointer(addr)), records)))
+	return C.int(Bool(stack.active[len(stack.active)-1].w.Publish(*(*Address)(unsafe.Pointer(addr)), records)))
 }
 
 // Two banks of three groups (primary, speculative, system), each with

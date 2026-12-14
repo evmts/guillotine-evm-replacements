@@ -18,14 +18,16 @@
  	p, ok := evm.precompiles[addr]
  	return p, ok
  }
-@@ -54,6 +58,10 @@
+@@ -54,6 +58,12 @@
  //
  // The EVM should never be reused and is not thread safe.
  type EVM struct {
-+	frameRefund  int64
-+	evmcDelegate *[20]byte
-+	frameTrace   fulltrace.Trace
-+	workerHosts  fulltrace.HostStack
++	frameRefund     int64
++	evmcDelegate    *[20]byte
++	evmcDelegateVal [20]byte
++	frameTrace      fulltrace.Trace
++	workerHosts     fulltrace.HostStack
++	host            stateHost
  	// Context provides auxiliary blockchain related information
  	Context evmtypes.BlockContext
  	evmtypes.TxContext
