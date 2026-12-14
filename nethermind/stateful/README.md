@@ -69,3 +69,7 @@ allocates space for its new program headers separately. The build checks
 the input and both outputs for exactly one read/write, non-executable stack
 header. Run `python3 -B tests/native/test_verify_stack.py` from this
 directory to test the check without a node or mainnet data.
+
+Run `python3 -B tests/native/test_pgo_checks.py` to exercise the PGO section
+and runtime dependency checks with large and interrupted ELF tool output.
+Both checks wait for a successful tool exit before accepting the result.

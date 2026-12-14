@@ -30,8 +30,8 @@ test "$(zig version)" = "0.17.1" || { echo "Requires Zig 0.17.1" >&2; exit 2; }
 for tool in clang llvm-dis llvm-profdata llvm-bolt merge-fdata llvm-readelf; do
     test -x "$LLVM_BIN/$tool" || { echo "Missing $LLVM_BIN/$tool" >&2; exit 1; }
 done
-"$LLVM_BIN/clang" --version | grep -qF 'clang version 23.' || { echo "Expected LLVM/clang 23" >&2; exit 1; }
-"$LLVM_BIN/llvm-bolt" --version | grep -qE 'LLVM version 23\.' || { echo "Expected llvm-bolt 23" >&2; exit 1; }
+"$LLVM_BIN/clang" --version | grep -F 'clang version 23.' >/dev/null || { echo "Expected LLVM/clang 23" >&2; exit 1; }
+"$LLVM_BIN/llvm-bolt" --version | grep -E 'LLVM version 23\.' >/dev/null || { echo "Expected llvm-bolt 23" >&2; exit 1; }
 
 rt="$("$LLVM_BIN/clang" --print-file-name=libclang_rt.profile-x86_64.a)"
 if [ ! -s "$rt" ]; then
@@ -83,7 +83,9 @@ PY
             "$work/direct.bc" -o "$work/gen.o"
         STATEFUL_OBJECT="$work/gen.o" STATEFUL_RUNTIME="$rt" BUILD_JOBS="$jobs" \
             "$here/build-native.sh" --out "$work/pgo-train"
-        "$LLVM_BIN/llvm-readelf" -SW "$work/pgo-train/lib/libguillotine_stateful.so" | grep -qF '__llvm_prf_cnts'
+        # Drain readelf before matching. With pipefail an early grep exit can kill it with SIGPIPE.
+        sections=$("$LLVM_BIN/llvm-readelf" -SW "$work/pgo-train/lib/libguillotine_stateful.so")
+        grep -qF '__llvm_prf_cnts' <<<"$sections"
         echo "Stage 1 complete:"
         echo "  Control DSO:    $work/control/lib/libguillotine_stateful.so"
         echo "  PGO-train DSO:  $work/pgo-train/lib/libguillotine_stateful.so"
@@ -126,7 +128,8 @@ PY
             -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions -split-all-cold \
             -icf=1 --use-gnu-stack=false -dyno-stats > "$work/bolt-optimize.log" 2>&1
         python3 -B "$here/tests/native/verify_stack.py" "$work/final/lib/libguillotine_stateful.so"
-        if "$LLVM_BIN/llvm-readelf" -d "$work/final/lib/libguillotine_stateful.so" | grep -iq llvm; then
+        dynamic=$("$LLVM_BIN/llvm-readelf" -d "$work/final/lib/libguillotine_stateful.so")
+        if grep -iq llvm <<<"$dynamic"; then
             echo "ERROR: final DSO links runtime LLVM!" >&2
             exit 1
         fi
