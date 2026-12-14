@@ -5,7 +5,7 @@ Guillotine revision. It is a build input for clients loading the stateful
 library. Building it does not switch any running node. The separate managed
 Nethermind integration and Guillotine-native ZEVM have their own entry points.
 
-The two variants use the same stateful writeback, adaptive execution, fusion,
+The control and reuse variants use the same stateful writeback, adaptive execution, fusion,
 Keccak opcode cache, limits and counters. The control computes a fresh Keccak
 digest per hosted frame. The default variant reuses a digest only after checking
 the full executable byte sequence. Both variants are built from the same base
@@ -54,6 +54,24 @@ with verified loaded-library hashes, zero fallback, matching canonical roots,
 gas and receipts, and identical workload, resource and timing rules. Train
 PGO and BOLT only on disjoint preceding blocks. Keep the time to populate the
 cache in the measured run. Report cold and single-use cases alongside hits.
+
+### Optional workspace reuse
+
+Pass `workspace` as the third argument to `prepare.sh` to apply
+`workspace.patch` on top of `reuse`. Run `zig test evmc_workspace.zig`
+from this directory. Build the library with the same options and compare
+it against `reuse` to isolate this change. Record the exact variant and
+library hash for each run.
+
+This experiment retains up to eight idle scratch allocations per worker.
+Each allocation has space for a VM, host database and two root stacks.
+The VM and database are initialized and destroyed on every use. Only
+the backing memory is recycled. The outer call holds the existing cache
+lock until cleanup. Synchronous reentry checks out a distinct region.
+Contention and fork or fusion mismatches use private allocations. A worker
+releases retained memory on cache replacement or destruction. The storage
+test exercises deeper recursion than the retained capacity and alternates
+successful and reverting child frames across Prague and Osaka.
 
 ## Ownership and limits
 

@@ -1,0 +1,104 @@
+--- a/src/evmc_c_api.zig
++++ b/src/evmc_c_api.zig
+@@ -236,6 +236,18 @@
+     return out;
+ }
+
++fn Scratch(comptime Vm: type) type {
++    return struct {
++        db: EvmcHostDb,
++        vm: Vm,
++        roots: [2]struct { words: [Vm.Frame.Stack.buffer_len]Vm.Frame.WordType align(64) },
++    };
++}
++
++fn ScratchPool(comptime Vm: type) type {
++    return @import("evmc_workspace.zig").Pool(Scratch(Vm), 8);
++}
++
+ const GuillotineEvmcInstance = struct {
+     counters: ?*CounterSlot = null,
+     started: bool = false,
+@@ -256,6 +268,7 @@
+         data: *anyopaque,
+         bridge: *anyopaque,
+         digests: *CodeDigests,
++        pool: *anyopaque,
+         destroy: *const fn (*anyopaque) void,
+     };
+
+@@ -270,15 +283,17 @@
+             cached.destroy(cached.data);
+             self.cache = null;
+         }
+-        const Saved = struct { dispatch: Vm.DispatchCache, bridge: Vm.JitBridge, digests: CodeDigests };
++        const Saved = struct { dispatch: Vm.DispatchCache, bridge: Vm.JitBridge, digests: CodeDigests, pool: ScratchPool(Vm) };
+         const saved = try c_alloc.create(Saved);
+         saved.digests.reset();
++        saved.pool = .{};
+         saved.dispatch.initInPlace(c_alloc);
+         saved.bridge = .{ .evmc_eager = @atomicLoad(bool, &self.eager, .monotonic) };
+-        self.cache = .{ .fork = fork, .fusion = fusion, .data = &saved.dispatch, .bridge = &saved.bridge, .digests = &saved.digests, .destroy = struct {
++        self.cache = .{ .fork = fork, .fusion = fusion, .data = &saved.dispatch, .bridge = &saved.bridge, .digests = &saved.digests, .pool = &saved.pool, .destroy = struct {
+             fn destroy(data: *anyopaque) void {
+                 const cache: *Vm.DispatchCache = @ptrCast(@alignCast(data));
+                 const allocation: *Saved = @fieldParentPtr("dispatch", cache);
++                allocation.pool.deinit(c_alloc);
+                 allocation.bridge.deinit();
+                 cache.deinit();
+                 c_alloc.destroy(allocation);
+@@ -454,15 +469,22 @@
+     if (comptime !EvmType.Frame.config.enable_keccak_cache)
+         @compileError("Stateful EVMC requires Keccak caching on every fork");
+
+-    // Avoid a large native stack frame for every synchronous host re-entry.
+-    // A single aligned allocation is private to this call and all its callbacks.
+-    const Scratch = struct {
+-        db: EvmcHostDb,
+-        vm: EvmType,
+-        roots: [2]struct { words: [EvmType.Frame.Stack.buffer_len]EvmType.Frame.WordType align(64) },
+-    };
+-    const scratch = c_alloc.create(Scratch) catch return emptyResult(.out_of_memory, 0);
+-    defer c_alloc.destroy(scratch);
++    // Acquire before the first host callback. Only the owning thread
++    // can borrow scratch memory, including during synchronous reentry.
++    // Another fork, fusion mode or contending thread gets private memory.
++    const locked = inst.lock.tryLock();
++    defer if (locked) inst.lock.unlock();
++    const dispatch = if (locked) inst.acquire(EvmType, hardfork, enable_fusion) catch return emptyResult(.out_of_memory, 0) else null;
++    const prior_owner = owner;
++    if (locked) owner = inst;
++    defer if (locked) {
++        owner = prior_owner;
++    };
++    const reusable = owner == inst and inst.cache != null and inst.cache.?.fork == hardfork and inst.cache.?.fusion == enable_fusion;
++    const pool: ?*ScratchPool(EvmType) = if (reusable) @ptrCast(@alignCast(inst.cache.?.pool)) else null;
++    const scratch = (if (pool) |p| p.take(c_alloc) else c_alloc.create(Scratch(EvmType))) catch return emptyResult(.out_of_memory, 0);
++    // Return only raw memory after both deinitializers and all callbacks.
++    defer if (pool) |p| p.put(c_alloc, scratch) else c_alloc.destroy(scratch);
+     const db = &scratch.db;
+     db.* = EvmcHostDb.init(c_alloc, host, ctx);
+     defer db.deinit();
+@@ -494,21 +516,8 @@
+     };
+     defer vm.deinit();
+     vm.frame_stacks.roots = .{ &scratch.roots[0].words, &scratch.roots[1].words };
+-    // Host callbacks may reenter this instance. Contending executions use
+-    // their own bounded cache and never wait on an outer message.
+-    const locked = inst.lock.tryLock();
+-    defer if (locked) inst.lock.unlock();
+-    if (locked) vm.borrowed_dispatch = inst.acquire(EvmType, hardfork, enable_fusion) catch return emptyResult(.out_of_memory, 0);
+-
+-    // A pinned synchronous program may reenter on this same thread. No
+-    // other thread or different fork can touch its mutable cache.
+-    const prior_owner = owner;
+-    if (locked) owner = inst;
+-    defer if (locked) {
+-        owner = prior_owner;
+-    };
++    if (dispatch) |cache| vm.borrowed_dispatch = cache;
+     const enabled = @atomicLoad(bool, &inst.enable_jit, .monotonic);
+-    const reusable = owner == inst and inst.cache != null and inst.cache.?.fork == hardfork and inst.cache.?.fusion == enable_fusion;
+     // JitContext.chainid is u64. Preserve the full word on larger chains.
+     // Only touch Saved under the worker's existing lock or synchronous
+     // reentry by its owning thread. No callback during lookup or insertion.
