@@ -61,11 +61,29 @@ internal static unsafe class Stateful
         public StackAccessTracker AccessTracker;
         public Address ExecutingAccount = Address.Zero;
         public ExecutionType ExecutionType;
-        public Address LastAddress = Address.Zero;
+        private readonly Address?[] _addrCache = new Address?[16];
         public byte[] Output = [];
         public Exception? Failure;
         public List<Address>? NewCreates;
         public int Stores, Creates, Logs, Loads, Balances, Destroys;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void SeedAddress(Address address)
+        {
+            ReadOnlySpan<byte> b = address.Bytes;
+            _addrCache[(b[0] ^ b[9] ^ b[19]) & 15] = address;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Address ResolveAddress(ReadOnlySpan<byte> bytes)
+        {
+            int slot = (bytes[0] ^ bytes[9] ^ bytes[19]) & 15;
+            Address? cached = _addrCache[slot];
+            if (cached is not null && bytes.SequenceEqual(cached.Bytes)) return cached;
+            Address created = new(bytes);
+            _addrCache[slot] = created;
+            return created;
+        }
 
         public byte[] AcquireWords(int requiredBytes)
         {
@@ -77,7 +95,6 @@ internal static unsafe class Stateful
                 if (next <= MaxRetainedContextBytes) Words = buf;
                 return buf;
             }
-            buf.AsSpan(0, requiredBytes).Clear();
             return buf;
         }
 
@@ -226,9 +243,7 @@ internal static unsafe class Stateful
                 host.Output = len == 0 ? [] : new ReadOnlySpan<byte>(data, checked((int)len)).ToArray();
                 return 1;
             }
-            ReadOnlySpan<byte> addressBytes = new(addr, 20);
-            if (!addressBytes.SequenceEqual(host.LastAddress.Bytes)) host.LastAddress = new Address(addressBytes);
-            Address a = host.LastAddress;
+            Address a = host.ResolveAddress(new ReadOnlySpan<byte>(addr, 20));
             IWorldState world = host.World!;
             switch (op)
             {
@@ -317,8 +332,6 @@ internal static unsafe class Stateful
                 {
                     StorageCell cell = new(a, new UInt256(new ReadOnlySpan<byte>(key, 32), true));
                     world.Get(in cell, out var val);
-                    world.GetOriginal(in cell, out var orig);
-                    if (orig != val) throw new InvalidDataException("Unexpected dirty slot before top-level dispatch");
                     host.Loads++;
                     val.ToBigEndian(new Span<byte>(data, 32));
                     return 1;
@@ -443,7 +456,7 @@ internal static unsafe class Stateful
             host.AccessTracker = tracker;
             host.ExecutingAccount = executingAccount;
             host.ExecutionType = executionType;
-            host.LastAddress = executingAccount;
+            host.SeedAddress(executingAccount);
             host.Output = [];
             host.Failure = null;
             host.NewCreates?.Clear();
@@ -509,12 +522,6 @@ public unsafe partial class VirtualMachine<TGasPolicy>
             Spec.MaxBlobCount != 21 || Spec.TargetBlobCount != 14 || Spec.BlobBaseFeeUpdateFraction != 11684671 ||
             ChainId != 1 || env.CallDepth != 0)
             throw new NotSupportedException("No stock fallback in native Ethereum Osaka/BPO2 execution");
-        // Native execution has no per-opcode context-read mask, including
-        // nested frames. Use the recorder's conservative mask for predicted
-        // mempool contexts. Same-block handoff still checks the footprint.
-        if (speculative)
-            BlockContextReads |= BlockContextReads.Coinbase | BlockContextReads.Timestamp |
-                BlockContextReads.GasLimit | BlockContextReads.PrevRandao | BlockContextReads.OutOfGas;
         var tracker = state.AccessTracker;
         var tx = TxExecutionContext;
         var block = BlockExecutionContext;
@@ -547,7 +554,13 @@ public unsafe partial class VirtualMachine<TGasPolicy>
             try
             {
                 words = worker.Host.AcquireWords(wordsLength);
-                static void Put(byte[] dst, int i, ReadOnlySpan<byte> b) => b.CopyTo(dst.AsSpan((i + 1) * 32 - b.Length, b.Length));
+                static void Put(byte[] dst, int i, ReadOnlySpan<byte> b)
+                {
+                    Span<byte> slot = dst.AsSpan(i * 32, 32);
+                    int pad = 32 - b.Length;
+                    if (pad > 0) slot[..pad].Clear();
+                    b.CopyTo(slot[pad..]);
+                }
                 static void Num(byte[] dst, int i, UInt256 value) => value.ToBigEndian(dst.AsSpan(i * 32, 32));
                 Num(words, 0, ChainId); Num(words, 1, block.Number); Num(words, 2, block.Header.Timestamp); Num(words, 3, block.GasLimit);
                 Put(words, 4, block.Coinbase.Bytes); Put(words, 5, block.PrevRandao.Bytes); Num(words, 6, block.Header.BaseFeePerGas);
@@ -603,6 +616,7 @@ public unsafe partial class VirtualMachine<TGasPolicy>
             throw;
         }
         var status = (EvmExceptionType)rc;
+        BlockContextReads |= (BlockContextReads)((info.Flags >> 32) & 0x1F);
         state.Refund += checked((long)info.Refund);
         if (Stateful.Path is not null)
         {

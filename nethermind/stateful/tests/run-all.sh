@@ -33,7 +33,7 @@ test -s "$lib"
 echo "=== [Native 1/4] ABI v3+v4 & Keccak TLS ==="
 python3 -B "$here/native/abi.py" "$lib"
 
-echo "=== [Native 2/4] Adversarial v3+v4 (12 suites) ==="
+echo "=== [Native 2/4] Adversarial v3+v4 (13 suites) ==="
 adv_args=("$lib")
 if [ -n "${BASELINE_LIB:-}" ]; then
     adv_args+=("--baseline" "$BASELINE_LIB")

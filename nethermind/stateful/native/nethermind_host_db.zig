@@ -528,7 +528,15 @@ pub const NethermindHostDb = struct {
         data: HostAccountCache,
     };
 
+    pub const ctx_coinbase: u8 = 1;
+    pub const ctx_timestamp: u8 = 2;
+    pub const ctx_gas_limit: u8 = 4;
+    pub const ctx_prev_randao: u8 = 8;
+    pub const ctx_out_of_gas: u8 = 16;
+
     proof: u64 = 0,
+    /// Bitmask of Nethermind `BlockContextReads` observed during the active root transaction.
+    context_reads: u8 = 0,
     chain_id_word: ?u256 = null,
     host_extra: ?*const fn (?*anyopaque, u32, ?*const [20]u8, ?*const [32]u8, ?[*]u8, usize) callconv(.c) isize = null,
     /// True while executing an exclusive Nethermind direct root (host state is a read-only snapshot).

@@ -304,6 +304,7 @@ def run_one(
         "gas_used": gas - info[1],
         "refund": info[2],
         "frames": info[3],
+        "ctx_reads": (info[4] >> 32) & 0x1F,
         "output": [o.hex() for o in outputs],
         "effects": sorted(effects),
         "native": info[11],
@@ -710,7 +711,46 @@ def main():
             assert rc4["counts"].get("op19", 0) == 0 and rc4["counts"].get("op21", 0) == 0, rc4["counts"]
     print("PASS 12: Lazy v4 value transfer (op21/22), EXTCODEHASH/BALANCE, prefunded CREATE2, & SELFDESTRUCT matrix")
 
-    print("ALL 12 ADVERSARIAL SUITES PASSED!")
+    # 13. Exact 5-bit BlockContextReads tracking across Tier 0, Tier 1, Tier 2 JIT, and nested OutOfGas
+    w_ctx = cand.nm_new()
+    try:
+        for label, prog_hex, exp_mask in [
+            ("none", "602a5f5260205ff3", 0),
+            ("coinbase", "415f5260205ff3", 1),
+            ("timestamp", "425f5260205ff3", 2),
+            ("gaslimit", "455f5260205ff3", 4),
+            ("prevrandao", "445f5260205ff3", 8),
+            ("number-only", "435f5260205ff3", 0),
+            ("all4", "414244455050505000", 15),
+        ]:
+            p_ctx = x(prog_hex)
+            r = run_one(cand, w_ctx, p_ctx, {0x1001: {"bal": 10, "nonce": 1, "code": p_ctx}}, use_v4=True)
+            assert r["rc"] == 0 and r["ctx_reads"] == exp_mask, (label, exp_mask, r)
+        # Nested child OutOfGas caught by succeeding parent -> OutOfGas bit (16) set!
+        p_child_oog = x("5b5f56")
+        p_parent_catch = x("5f5f5f5f5f6044610100f15f5260205ff3")
+        r_oog = run_one(
+            cand,
+            w_ctx,
+            p_parent_catch,
+            {
+                0x1001: {"bal": 10, "nonce": 1, "code": p_parent_catch},
+                0x44: {"bal": 10, "nonce": 1, "code": p_child_oog},
+            },
+            use_v4=True,
+        )
+        assert r_oog["rc"] == 0 and r_oog["output"] == [w(0).hex()] and r_oog["ctx_reads"] == 16, r_oog
+        # Tier 2 JIT compiled contract reading TIMESTAMP (2nd call executes native=1) -> still reports bit 2!
+        jit_ts = x("61ffff5b600190038060035750" + "600150" * 82 + "425f5260205ff3")
+        for i in range(3):
+            r_j = run_one(cand, w_ctx, jit_ts, {0x1001: {"bal": 10, "nonce": 1, "code": jit_ts}}, use_v4=True)
+            assert r_j["rc"] == 0 and r_j["ctx_reads"] == 2, (i, r_j)
+        assert r_j["native"] == 1, f"Expected Tier 2 JIT execution on jit_ts: {r_j}"
+        print("PASS 13: Exact 5-bit BlockContextReads across Tier 0, Tier 1, Tier 2 JIT, and nested OutOfGas")
+    finally:
+        cand.nm_free(w_ctx)
+
+    print("ALL 13 ADVERSARIAL SUITES PASSED!")
 
 
 if __name__ == "__main__":

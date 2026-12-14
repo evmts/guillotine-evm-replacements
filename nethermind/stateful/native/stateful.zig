@@ -442,6 +442,7 @@ fn execute(
     defer db.cancelled = false;
     db.cancel_counter = 0;
     db.proof = 0;
+    db.context_reads = 0;
 
     try db.begin_ephemeral_view();
     defer db.discard_ephemeral_view();
@@ -555,6 +556,11 @@ fn execute(
 
     if (Machine.KeccakCache.status() < 0 or db.failure != null or vm.host_failure != null or r.gas_left > info.gas or db.proof == 0)
         return error.Execution;
+
+    if (r.halt_reason == .out_of_gas) db.context_reads |= Db.ctx_out_of_gas;
+    if (allow_v4_flags) {
+        info.flags = (info.flags & 0xFFFF_FFFF) | (@as(u64, db.context_reads) << 32);
+    }
 
     info.left = r.gas_left;
     info.refund = 0;

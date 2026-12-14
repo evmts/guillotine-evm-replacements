@@ -586,7 +586,132 @@ static void RunFootprintChecks()
     // 8. EIP-6780 SELFDESTRUCT(1002): prior tx credits sender 1001 (+10) -> Matches=false (swept amount changed)!
     VerifyHandoff("selfdestruct", "sender-credit-invalidates", w => w.AddToBalance(a1001, 10, BPO2.Instance), expectMatch: false);
 
-    Console.WriteLine($"ALL {footprintCases.Length} REAL FootprintRecorder NON-OPAQUE + 8 HANDOFF CHECKS PASSED!");
+    // End-to-end MempoolFootprints (BlockContextReads) handoff verification
+    Type mempoolType = typeof(IBlockProcessor).Assembly.GetType("Nethermind.Consensus.Processing.MempoolFootprints", throwOnError: true)!;
+    Type blockFpType = typeof(IBlockProcessor).Assembly.GetType("Nethermind.Consensus.Processing.BlockFootprints", throwOnError: true)!;
+    PropertyInfo mpCoinbaseProp = mempoolType.GetProperty("Coinbase", BindingFlags.Instance | BindingFlags.Public)!;
+    MethodInfo mpRecordMethod = mempoolType.GetMethod("Record", BindingFlags.Instance | BindingFlags.Public)!;
+    MethodInfo mpSeedMethod = mempoolType.GetMethod("SeedWhereEmpty", BindingFlags.Instance | BindingFlags.Public)!;
+    MethodInfo bfGetMethod = blockFpType.GetMethod("Get", BindingFlags.Instance | BindingFlags.Public)!;
+
+    void VerifyMempoolHandoff(string label, string rawHex, string calleeHex, ulong blockTimestamp, ulong blockGasLimit, int expectedSeeded, int warmupRuns = 1)
+    {
+        Hash256 parentHash = new(Enumerable.Repeat((byte)0xAB, 32).ToArray());
+        BlockHeader head = new(Keccak.Zero, Keccak.Zero, Address.Zero, UInt256.Zero, 26_607_929, 30_000_000, 1_799_999_988, []) { Hash = parentHash };
+        object mempool = Activator.CreateInstance(mempoolType, head)!;
+        Address predictedCoinbase = (Address)mpCoinbaseProp.GetValue(mempool)!;
+        Address realCoinbase = new("000000000000000000000000000000000000c01b");
+        Address caller = new("0000000000000000000000000000000000001000");
+        Address target = new("0000000000000000000000000000000000001001");
+        byte[] code = Convert.FromHexString(rawHex);
+
+        BlockHeader predicted = new(parentHash, Keccak.Zero, predictedCoinbase, UInt256.Zero, 26_607_930, 30_000_000, 1_800_000_000, [])
+        {
+            BaseFeePerGas = 0,
+            ExcessBlobGas = 0,
+        };
+        Transaction tx = new()
+        {
+            SenderAddress = caller,
+            To = target,
+            Nonce = 1,
+            GasLimit = 5_000_000,
+            Hash = new Hash256(ValueKeccak.Compute(System.Text.Encoding.UTF8.GetBytes(label)).Bytes.ToArray()),
+        };
+
+        object? recordedFp = null;
+        for (int run = 0; run < warmupRuns; run++)
+        {
+            var (baseWorld, scope, sdb, cdb, trie) = CreateFixtureWorld(label, rawHex, calleeHex);
+            try
+            {
+                IWorldState recorder = (IWorldState)Activator.CreateInstance(recorderType, baseWorld)!;
+                using EthereumVirtualMachine vm = new(new FixtureBlockhashProvider(), MainnetSpecProvider.Instance, NullLogManager.Instance);
+                machineProp.SetValue(recorder, vm);
+                startMethod.Invoke(recorder, [null, 0, CancellationToken.None]);
+                ITxTracer outcomeTracer = (ITxTracer)outcomeProp.GetValue(recorder)!;
+                _ = recorder.GetNonce(caller);
+                vm.SetBlockExecutionContext(new BlockExecutionContext(predicted, BPO2.Instance));
+                vm.SetTxExecutionContext(new TxExecutionContext(caller, new EthereumCodeInfoRepository(recorder), null, 0));
+                using ExecutionEnvironment env = ExecutionEnvironment.Rent(new CodeInfo(code), target, caller, target, 0, UInt256.Zero, ReadOnlyMemory<byte>.Empty);
+                using StackAccessTracker tracker = new();
+                tracker.WarmUp(caller);
+                tracker.WarmUp(target);
+                tracker.WarmUp(predictedCoinbase);
+                using VmState<EthereumGasPolicy> state = VmState<EthereumGasPolicy>.RentTopLevel(
+                    EthereumGasPolicy.FromULong(5_000_000), ExecutionType.TRANSACTION, env, tracker, recorder.TakeSnapshot());
+                TransactionSubstate sub = vm.ExecuteTransaction<OffFlag>(state, recorder, outcomeTracer);
+                if (sub.ShouldRevert) recorder.Restore(state.Snapshot);
+                // Pay priority fee to predicted coinbase just like TransactionProcessor
+                recorder.AddToBalanceAndCreateIfNotExists(predictedCoinbase, 1_000, BPO2.Instance);
+                outcomeTracer.MarkAsSuccess(target, default, sub.Output.ToArray(), sub.Logs?.ToArray() ?? []);
+                stopMethod.Invoke(recorder, null);
+                recordedFp = finishMethod.Invoke(recorder, [tx, TransactionResult.Ok, false]);
+                if (recordedFp is null)
+                    throw new InvalidOperationException($"Mempool [{label}]: Finish returned null!");
+            }
+            finally
+            {
+                scope.Dispose(); trie.Dispose(); sdb.Dispose(); cdb.Dispose();
+            }
+        }
+
+        mpRecordMethod.Invoke(mempool, [recordedFp!, predicted, BPO2.Instance]);
+        BlockHeader actualHeader = new(parentHash, Keccak.Zero, realCoinbase, UInt256.Zero, 26_607_930, blockGasLimit, blockTimestamp, [])
+        {
+            BaseFeePerGas = 0,
+            ExcessBlobGas = 0,
+            Hash = new Hash256(Enumerable.Repeat((byte)0xCD, 32).ToArray()),
+        };
+        Block actualBlock = new(actualHeader, [tx], []);
+        object blockFootprints = Activator.CreateInstance(blockFpType, actualBlock)!;
+        int seeded = (int)mpSeedMethod.Invoke(mempool, [actualBlock, BPO2.Instance, blockFootprints, CancellationToken.None])!;
+        if (seeded != expectedSeeded)
+            throw new InvalidOperationException($"Mempool [{label}]: expected SeedWhereEmpty={expectedSeeded}, got {seeded}!");
+
+        if (expectedSeeded == 1)
+        {
+            object seededFp = bfGetMethod.Invoke(blockFootprints, [0])
+                ?? throw new InvalidOperationException($"Mempool [{label}]: BlockFootprints.Get(0) was null!");
+            Type fpType = seededFp.GetType();
+            MethodInfo matchesMethod = fpType.GetMethod("Matches", BindingFlags.Instance | BindingFlags.Public)!;
+            MethodInfo replayMethod = fpType.GetMethod("Replay", BindingFlags.Instance | BindingFlags.Public)!;
+            var (replayWorld, scope, sdb, cdb, trie) = CreateFixtureWorld(label, rawHex, calleeHex);
+            try
+            {
+                if (!(bool)matchesMethod.Invoke(seededFp, [replayWorld])!)
+                    throw new InvalidOperationException($"Mempool [{label}]: seeded footprint did not match!");
+                replayMethod.Invoke(seededFp, [replayWorld, BPO2.Instance]);
+                if (replayWorld.GetBalance(realCoinbase) != 1_000)
+                    throw new InvalidOperationException($"Mempool [{label}]: fee was not remapped to realCoinbase!");
+            }
+            finally
+            {
+                scope.Dispose(); trie.Dispose(); sdb.Dispose(); cdb.Dispose();
+            }
+        }
+        Console.WriteLine($"PASS mempool [{label}]: seeded={seeded} (expected={expectedSeeded})");
+    }
+
+    // Non-context tx (token-transfer) -> seeded even when Timestamp, GasLimit, and Coinbase change!
+    VerifyMempoolHandoff("token-transfer-diff-ts", allCases["token-transfer"].Raw, "", 1_800_000_012, 36_000_000, expectedSeeded: 1);
+    // Value-call -> seeded even when Timestamp, GasLimit, and Coinbase change!
+    VerifyMempoolHandoff("value-call-diff-ts", allCases["value-call"].Raw, allCases["value-call"].Callee, 1_800_000_012, 36_000_000, expectedSeeded: 1);
+    // TIMESTAMP read -> accepted on matching timestamp, rejected on mismatched timestamp!
+    VerifyMempoolHandoff("timestamp-match", "425f5260205ff3", "", 1_800_000_000, 36_000_000, expectedSeeded: 1);
+    VerifyMempoolHandoff("timestamp-mismatch", "425f5260205ff3", "", 1_800_000_012, 30_000_000, expectedSeeded: 0);
+    // COINBASE, PREVRANDAO, GASLIMIT mismatch -> soundly rejected!
+    VerifyMempoolHandoff("coinbase-reject", "415f5260205ff3", "", 1_800_000_000, 30_000_000, expectedSeeded: 0);
+    VerifyMempoolHandoff("prevrandao-reject", "445f5260205ff3", "", 1_800_000_000, 30_000_000, expectedSeeded: 0);
+    VerifyMempoolHandoff("gaslimit-mismatch", "455f5260205ff3", "", 1_800_000_000, 36_000_000, expectedSeeded: 0);
+    // Nested child OutOfGas caught by succeeding parent -> OutOfGas bit set -> rejected!
+    VerifyMempoolHandoff("nested-oog-reject", "5f5f5f5f5f611002610100f15f5260205ff3", "5b5f56", 1_800_000_000, 30_000_000, expectedSeeded: 0);
+    // Tier 2 JIT compiled contract reading TIMESTAMP (3 runs to trigger JIT compilation) -> still rejected on timestamp mismatch!
+    string jitTsHex = "61ffff5b600190038060035750" + string.Concat(Enumerable.Repeat("600150", 82)) + "425f5260205ff3";
+    VerifyMempoolHandoff("jit-timestamp-mismatch", jitTsHex, "", 1_800_000_012, 30_000_000, expectedSeeded: 0, warmupRuns: 3);
+    VerifyMempoolHandoff("jit-timestamp-match", jitTsHex, "", 1_800_000_000, 36_000_000, expectedSeeded: 1, warmupRuns: 3);
+
+    Console.WriteLine($"ALL {footprintCases.Length} REAL FootprintRecorder NON-OPAQUE + 8 HANDOFF + 10 MEMPOOL CHECKS PASSED!");
 }
 
 static void RunCancellationChecks()

@@ -88,7 +88,7 @@ index 293f6f8..d3bf840 100644
 +    return module;
 +}
 diff --git a/src/evm.zig b/src/evm.zig
-index 92d3725..aedac53 100644
+index 92d3725..e13a426 100644
 --- a/src/evm.zig
 +++ b/src/evm.zig
 @@ -329,6 +329,7 @@ pub fn Evm(config: EvmConfig) type {
@@ -277,7 +277,31 @@ index 92d3725..aedac53 100644
  
              const result = self.execute_frame(
                  code,
-@@ -4528,6 +4592,8 @@ pub fn Evm(config: EvmConfig) type {
+@@ -4000,6 +4064,7 @@ pub fn Evm(config: EvmConfig) type {
+             // An opcode CREATE that cannot pay them fails before the sender nonce moves.
+             const create_overhead = if (is_transaction) 0 else GasConstants.CreateGas + initcode_word_cost_c;
+             if (params.gas < create_overhead) {
++                self.noteOutOfGas();
+                 return CallResult.failed(0);
+             }
+             const remaining_gas: u64 = params.gas - create_overhead;
+@@ -4088,6 +4153,7 @@ pub fn Evm(config: EvmConfig) type {
+             // An opcode CREATE2 that cannot pay its charge fails before the sender nonce moves.
+             if (params.gas < total_overhead) {
+                 log.debug("CREATE2: insufficient gas for overhead: need={}, have={}", .{ total_overhead, params.gas });
++                self.noteOutOfGas();
+                 return CallResult.failed(0);
+             }
+             const remaining_gas: u64 = params.gas - total_overhead;
+@@ -4299,6 +4365,7 @@ pub fn Evm(config: EvmConfig) type {
+                     );
+                     contract_account.code_hash = stored_hash;
+                 } else if (comptime config.eips.is_eip_active(2)) {
++                    self.noteOutOfGas();
+                     self.journal.revert_to_snapshot(args.snapshot_id);
+                     try self.database.revert_to_snapshot(args.db_snapshot_id);
+                     return failedWithTrace(result.trace);
+@@ -4528,6 +4595,8 @@ pub fn Evm(config: EvmConfig) type {
          /// each entry just before its next call, and every call misses. With random
          /// victims most of the cycle stays cached. The generator has a fixed seed:
          /// the cache changes how fast a call runs, never its result.
@@ -286,7 +310,28 @@ index 92d3725..aedac53 100644
          pub const DispatchCache = struct {
              pub const max_entries = config.dispatch_cache_entries;
  
-@@ -5145,11 +5211,11 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5116,10 +5185,19 @@ pub fn Evm(config: EvmConfig) type {
+             return result;
+         }
+ 
++        inline fn noteOutOfGas(self: *Self) void {
++            if (comptime @hasField(Db, "context_reads")) {
++                self.database.context_reads |= 16;
++            }
++        }
++
+         fn handleFrameHalt(self: *Self, err: anyerror, code_len: usize, gas: u64) !CallResult {
+             @branchHint(.cold);
+             const reason: call_result_module.HaltReason = switch (err) {
+-                error.OutOfGas => .out_of_gas,
++                error.OutOfGas => blk: {
++                    self.noteOutOfGas();
++                    break :blk .out_of_gas;
++                },
+                 error.InvalidOpcode => .invalid_instruction,
+                 error.UndefinedOpcode => .undefined_instruction,
+                 error.InvalidJump => .bad_jump_destination,
+@@ -5145,11 +5223,11 @@ pub fn Evm(config: EvmConfig) type {
                      .{ @errorName(err), code_len, gas, self.depth },
                  ),
                  else => {
@@ -300,7 +345,7 @@ index 92d3725..aedac53 100644
                      if (is_speculative_abort) {
                          log.debug(
                              "Frame execution aborted speculatively: {s} (code_len={}, gas={}, depth={})",
-@@ -5220,6 +5286,10 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5220,6 +5298,10 @@ pub fn Evm(config: EvmConfig) type {
              initial_depth: u11,
          ) CallResult {
              if (initial_depth > config.max_call_depth) return CallResult.failed(gas);
@@ -311,7 +356,7 @@ index 92d3725..aedac53 100644
              const saved_depth = self.depth;
              self.depth = initial_depth;
              defer self.depth = saved_depth;
-@@ -5387,9 +5457,16 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5387,9 +5469,16 @@ pub fn Evm(config: EvmConfig) type {
              defer self.current_snapshot_id = prev_snapshot;
  
              self.depth += 1;
@@ -328,7 +373,7 @@ index 92d3725..aedac53 100644
              try self.setCallStackAt(
                  self.depth - 1,
                  CallStackEntry{ .caller = caller, .value = value, .is_static = is_static },
-@@ -5552,6 +5629,7 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5552,6 +5641,7 @@ pub fn Evm(config: EvmConfig) type {
                  if (cached) |entry| {
                      if (entry.blocks.start) |head| {
                          @branchHint(.likely);
@@ -336,7 +381,7 @@ index 92d3725..aedac53 100644
                          frame.database = @ptrCast(self.database);
                          frame.code = code.bytes;
                          frame.blocks = @ptrCast(&entry.blocks);
-@@ -5757,6 +5835,12 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5757,6 +5847,12 @@ pub fn Evm(config: EvmConfig) type {
              gas: u64,
              out_buf: []u8,
          ) NestedCallOutcome {
@@ -349,7 +394,7 @@ index 92d3725..aedac53 100644
              if (self.native_stack_limit != 0 and @frameAddress() < self.native_stack_limit) {
                  @branchHint(.cold);
                  return self.nestedStaticFallback(caller, to, input, gas, out_buf, false);
-@@ -5823,6 +5907,7 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5823,6 +5919,7 @@ pub fn Evm(config: EvmConfig) type {
              const access_mark = self.access_list.checkpoint();
              const touched_mark = self.consensus_touched.items.len;
              self.depth += 1;
@@ -357,7 +402,15 @@ index 92d3725..aedac53 100644
              defer if (self.depth > 0) {
                  self.depth -= 1;
              };
-@@ -6036,6 +6121,12 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5952,6 +6049,7 @@ pub fn Evm(config: EvmConfig) type {
+                 else => {
+                     @branchHint(.cold);
+                     const err = handler_abi.errorFromExit(Frame.Error, exit_code);
++                    if (err == error.OutOfGas) self.noteOutOfGas();
+                     if (isHostFailure(err)) {
+                         self.failHost(if (err == error.AllocationError) error.OutOfMemory else err);
+                     }
+@@ -6036,6 +6134,12 @@ pub fn Evm(config: EvmConfig) type {
              gas: u64,
              out_buf: []u8,
          ) NestedCallOutcome {
@@ -370,7 +423,7 @@ index 92d3725..aedac53 100644
              if (self.native_stack_limit != 0 and @frameAddress() < self.native_stack_limit) {
                  @branchHint(.cold);
                  return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf, false);
-@@ -6115,6 +6206,7 @@ pub fn Evm(config: EvmConfig) type {
+@@ -6115,6 +6219,7 @@ pub fn Evm(config: EvmConfig) type {
                  const access_mark = self.access_list.checkpoint();
                  const touched_mark = self.consensus_touched.items.len;
                  self.depth += 1;
@@ -378,7 +431,7 @@ index 92d3725..aedac53 100644
                  defer if (self.depth > 0) {
                      self.depth -= 1;
                  };
-@@ -6243,6 +6335,7 @@ pub fn Evm(config: EvmConfig) type {
+@@ -6243,6 +6348,7 @@ pub fn Evm(config: EvmConfig) type {
              defer self.current_snapshot_id = prev_snapshot;
  
              self.depth += 1;
@@ -386,7 +439,51 @@ index 92d3725..aedac53 100644
              defer if (self.depth > 0) {
                  self.depth -= 1;
              };
-@@ -6622,6 +6715,13 @@ pub fn Evm(config: EvmConfig) type {
+@@ -6375,6 +6481,7 @@ pub fn Evm(config: EvmConfig) type {
+                 else => {
+                     @branchHint(.cold);
+                     const err = handler_abi.errorFromExit(Frame.Error, exit_code);
++                    if (err == error.OutOfGas) self.noteOutOfGas();
+                     if (isHostFailure(err)) {
+                         self.failHost(if (err == error.AllocationError) error.OutOfMemory else err);
+                     }
+@@ -6563,7 +6670,10 @@ pub fn Evm(config: EvmConfig) type {
+             if (address.equals(precompiles.SHA256_ADDRESS)) {
+                 const words: u64 = @as(u64, input.len / 32) + @intFromBool(input.len % 32 != 0);
+                 const gas_cost = precompiles.sha256.BASE_GAS + precompiles.sha256.PER_WORD_GAS * words;
+-                if (gas < gas_cost) return CallResult.failed(0);
++                if (gas < gas_cost) {
++                    self.noteOutOfGas();
++                    return CallResult.failed(0);
++                }
+                 const buf = self.simulation_return orelse &self.inline_return;
+                 precompiles.sha256.hash(input, buf[0..32]);
+                 return CallResult{
+@@ -6576,7 +6686,10 @@ pub fn Evm(config: EvmConfig) type {
+             if (address.equals(precompiles.IDENTITY_ADDRESS)) {
+                 const words: u64 = (@as(u64, input.len) + 31) >> 5;
+                 const gas_cost = precompiles.identity.BASE_GAS + precompiles.identity.PER_WORD_GAS * words;
+-                if (gas < gas_cost) return CallResult.failed(0);
++                if (gas < gas_cost) {
++                    self.noteOutOfGas();
++                    return CallResult.failed(0);
++                }
+                 if (input.len == 0) {
+                     return CallResult{
+                         .success = true,
+@@ -6596,7 +6709,10 @@ pub fn Evm(config: EvmConfig) type {
+             if (comptime config.eips.hardfork.isAtLeast(.OSAKA)) {
+                 if (address.equals(precompiles.P256VERIFY_ADDRESS)) {
+                     const gas_cost = precompiles.p256verify.GAS_COST_EIP7951;
+-                    if (gas < gas_cost) return CallResult.failed(0);
++                    if (gas < gas_cost) {
++                        self.noteOutOfGas();
++                        return CallResult.failed(0);
++                    }
+                     const valid = input.len == precompiles.p256verify.INPUT_LENGTH and precompiles.p256verify.verify(
+                         input[0..32],
+                         input[32..64],
+@@ -6622,6 +6738,13 @@ pub fn Evm(config: EvmConfig) type {
                  }
              }
  
@@ -400,7 +497,26 @@ index 92d3725..aedac53 100644
              const result = precompiles.execute(
                  self.getCallArenaAllocator(),
                  address,
-@@ -6654,6 +6754,12 @@ pub fn Evm(config: EvmConfig) type {
+@@ -6630,13 +6753,17 @@ pub fn Evm(config: EvmConfig) type {
+                 config.eips.hardfork,
+             ) catch |err| {
+                 if (precompileHostFailure(err)) |failure| return failure;
++                if (err == error.OutOfGas) self.noteOutOfGas();
+                 // Every other error is the precompile rejecting its input or its
+                 // gas: the call fails and consumes all of its gas.
+                 return CallResult.failed(0);
+             };
+ 
+             // A precompile that reports using more gas than it was given has failed.
+-            if (result.gas_used > gas) return CallResult.failed(0);
++            if (result.gas_used > gas) {
++                self.noteOutOfGas();
++                return CallResult.failed(0);
++            }
+ 
+             // Convert PrecompileResult to CallResult
+             // Success is indicated by execute() not returning an error
+@@ -6654,6 +6781,12 @@ pub fn Evm(config: EvmConfig) type {
          /// Get account balance
          pub fn get_balance(self: *Self, address: primitives.Address) u256 {
              if (config.disable_balance_checks) return 0;
@@ -413,7 +529,7 @@ index 92d3725..aedac53 100644
              if (comptime @hasDecl(Db, "defer_code_on_balance") and Db.defer_code_on_balance) {
                  return self.database.get_balance(address.bytes) catch |err| {
                      self.failHost(err);
-@@ -6685,6 +6791,17 @@ pub fn Evm(config: EvmConfig) type {
+@@ -6685,6 +6818,17 @@ pub fn Evm(config: EvmConfig) type {
          /// (EIP-7702) has the designator `0xef0100 || delegate` as its code. An account
          /// that does not exist has empty code: calling it succeeds and EXTCODE* see nothing.
          fn codeAt(self: *Self, address: primitives.Address) !Code {
@@ -431,7 +547,7 @@ index 92d3725..aedac53 100644
              const maybe_account = self.database.get_account(address.bytes) catch |err| {
                  self.failHost(err);
                  return err;
-@@ -7069,16 +7186,30 @@ pub fn Evm(config: EvmConfig) type {
+@@ -7069,16 +7213,30 @@ pub fn Evm(config: EvmConfig) type {
              }
              // EIP-6780, through `is_eip_active` so that `Eips.overrides` decides it.
              if (created_in_tx or (comptime !config.eips.is_eip_active(6780))) {
@@ -465,7 +581,7 @@ index 92d3725..aedac53 100644
              try config.eips.handle_selfdestruct(
                  created_in_tx,
                  contract_address,
-@@ -7389,7 +7520,10 @@ pub fn Evm(config: EvmConfig) type {
+@@ -7389,7 +7547,10 @@ pub fn Evm(config: EvmConfig) type {
          }
  
          /// Get chain ID
@@ -478,7 +594,7 @@ index 92d3725..aedac53 100644
          }
          /// BLOCKHASH: the hash of one of the 256 blocks before the current block, read
 diff --git a/src/frame/tco_tier0.zig b/src/frame/tco_tier0.zig
-index 71b7f8f..5dce3a3 100644
+index 71b7f8f..79db9f3 100644
 --- a/src/frame/tco_tier0.zig
 +++ b/src/frame/tco_tier0.zig
 @@ -44,10 +44,20 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
@@ -503,7 +619,47 @@ index 71b7f8f..5dce3a3 100644
              @hasDecl(FrameType.Evm, "getOrCreateWarmSlots");
          const jumpdest_gas: Gas = @intCast(op_table[0x5B].gas);
  
-@@ -1456,6 +1466,12 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+@@ -1063,6 +1073,9 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                 return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+             }
+             handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
++            if (comptime @hasField(@TypeOf(ctx.evm.database.*), "context_reads")) {
++                ctx.evm.database.context_reads |= 1;
++            }
+             return next(ctx, pc + 1, sp - 1, gas, loadU160BigEndian(&ctx.evm.get_block_info().coinbase.bytes));
+         }
+ 
+@@ -1086,6 +1099,9 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                 return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+             }
+             handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
++            if (comptime @hasField(@TypeOf(ctx.evm.database.*), "context_reads")) {
++                ctx.evm.database.context_reads |= 8;
++            }
+             const block_info = ctx.evm.get_block_info();
+             const val: Word = if (comptime hardfork.isAtLeast(.MERGE))
+                 std.mem.readInt(u256, &block_info.prev_randao, .big)
+@@ -1114,6 +1130,9 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                 return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+             }
+             handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
++            if (comptime @hasField(@TypeOf(ctx.evm.database.*), "context_reads")) {
++                ctx.evm.database.context_reads |= 4;
++            }
+             return nextLimbs(ctx, pc + 1, sp - 1, gas, ctx.evm.get_block_info().gas_limit, 0, 0, 0);
+         }
+ 
+@@ -1137,6 +1156,9 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                 return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+             }
+             handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
++            if (comptime @hasField(@TypeOf(ctx.evm.database.*), "context_reads")) {
++                ctx.evm.database.context_reads |= 2;
++            }
+             return nextLimbs(ctx, pc + 1, sp - 1, gas, ctx.evm.get_block_info().timestamp, 0, 0, 0);
+         }
+ 
+@@ -1456,6 +1478,12 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                      };
                  }
                  const read_entry = database.read_storage_entry_hashed(contract_addr.bytes, slot, hash);
@@ -516,7 +672,7 @@ index 71b7f8f..5dce3a3 100644
                  if (read_entry.slot_ptr != null or read_entry.value == 0) {
                      const known_original = (surcharge > 0) or !evm.journal.original_storage_dirty;
                      const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
-@@ -1464,7 +1480,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+@@ -1464,7 +1492,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                          if (known_original) read_entry.value else 0,
                          evm.journal.version,
                          evm.access_list.version,
@@ -525,7 +681,7 @@ index 71b7f8f..5dce3a3 100644
                          0,
                          read_entry.slot_ptr,
                          contract_addr.bytes,
-@@ -1510,7 +1526,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+@@ -1510,7 +1538,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                          const contract_addr = ctx.frame.contract_address;
                          const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
                          if (entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
@@ -534,7 +690,7 @@ index 71b7f8f..5dce3a3 100644
                              slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes))
                          {
                              @branchHint(.likely);
-@@ -1540,12 +1556,23 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+@@ -1540,12 +1568,23 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
              const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
              const value = sp[1];
              const new_sp = sp + 2;
@@ -561,7 +717,7 @@ index 71b7f8f..5dce3a3 100644
                  const loaded = db.read_storage_hashed(addr.bytes, slot, hash);
                  const cur = if (comptime Baseline.read_can_fail) loaded catch {
                      flush(ctx, new_sp, gas_in, new_sp[0]);
-@@ -1577,10 +1604,6 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+@@ -1577,10 +1616,6 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                      return .out_of_gas;
                  }
              }
@@ -572,7 +728,7 @@ index 71b7f8f..5dce3a3 100644
              if (original_opt == null) {
                  ctx.evm.record_storage_change_hashed(addr, slot, hash, original) catch {
                      flush(ctx, new_sp, gas_after, new_sp[0]);
-@@ -1627,8 +1650,8 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+@@ -1627,8 +1662,8 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                          original,
                          ctx.evm.journal.version,
                          ctx.evm.access_list.version,
@@ -583,7 +739,7 @@ index 71b7f8f..5dce3a3 100644
                          final_slot_ptr,
                          addr.bytes,
                          true,
-@@ -1685,16 +1708,17 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+@@ -1685,16 +1720,17 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                              const value = sp[1];
                              const contract_addr = ctx.frame.contract_address;
                              const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
@@ -603,7 +759,7 @@ index 71b7f8f..5dce3a3 100644
                                          (current_value == 0) == (value == 0));
                                  if (can_inplace) {
                                      @branchHint(.likely);
-@@ -1835,7 +1859,15 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+@@ -1835,7 +1871,15 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                              flush(ctx, new_sp, gas, new_tos);
                              return .invalid_jump;
                          }
@@ -620,7 +776,7 @@ index 71b7f8f..5dce3a3 100644
                      } else {
                          switch (ctx.cold_jumps.validate(
                              ctx.code_ptr[0..ctx.code_len],
-@@ -1915,6 +1947,12 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+@@ -1915,6 +1959,12 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                              }
                              var looping = false;
                              const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
@@ -633,7 +789,7 @@ index 71b7f8f..5dce3a3 100644
                              ctx.cold_jumps.noteBackJump(cur_pc, target, ctx.code_len, &looping);
                              if (!looping or !ctx.allow_promote) {
                                  return next(ctx, target_ptr + 1, new_sp, gas_after_jd, new_sp[0]);
-@@ -2147,6 +2185,9 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+@@ -2147,6 +2197,9 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
              if (@intFromPtr(target_ptr) > @intFromPtr(jump_pc)) return target_ptr;
              var looping = false;
              const cur_pc = @intFromPtr(jump_pc) - @intFromPtr(ctx.code_ptr);
@@ -644,7 +800,7 @@ index 71b7f8f..5dce3a3 100644
              if (looping and ctx.allow_promote) return null;
              return target_ptr;
 diff --git a/src/instructions/handlers_context.zig b/src/instructions/handlers_context.zig
-index 8153ad1..3cc5caf 100644
+index 8153ad1..a7d206f 100644
 --- a/src/instructions/handlers_context.zig
 +++ b/src/instructions/handlers_context.zig
 @@ -639,6 +639,15 @@ pub fn Handlers(FrameType: type) type {
@@ -663,6 +819,46 @@ index 8153ad1..3cc5caf 100644
  
              const account = self.getDatabase().get_account(addr.bytes) catch |err| switch (err) {
                  else => {
+@@ -867,6 +876,9 @@ pub fn Handlers(FrameType: type) type {
+             const s = N.StackView.init(sp, t0, t1, t2, t3);
+             N.before(self, .COINBASE, cursor, s, gas_left);
+             // COINBASE's 2 gas is static and charged with the basic block.
++            if (comptime @hasField(@TypeOf(self.getEvm().database.*), "context_reads")) {
++                self.getEvm().database.context_reads |= 1;
++            }
+             const block_info = self.getEvm().get_block_info();
+             return pushWord(
+                 self,
+@@ -893,6 +905,9 @@ pub fn Handlers(FrameType: type) type {
+         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+             const s = N.StackView.init(sp, t0, t1, t2, t3);
+             N.before(self, .TIMESTAMP, cursor, s, gas_left);
++            if (comptime @hasField(@TypeOf(self.getEvm().database.*), "context_reads")) {
++                self.getEvm().database.context_reads |= 2;
++            }
+             const block_info = self.getEvm().get_block_info();
+             return pushWord(
+                 self,
+@@ -945,6 +960,9 @@ pub fn Handlers(FrameType: type) type {
+         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+             const s = N.StackView.init(sp, t0, t1, t2, t3);
+             N.before(self, .PREVRANDAO, cursor, s, gas_left);
++            if (comptime @hasField(@TypeOf(self.getEvm().database.*), "context_reads")) {
++                self.getEvm().database.context_reads |= 8;
++            }
+             const block_info = self.getEvm().get_block_info();
+             const value = if (comptime FrameType.config.hardfork.isAtLeast(.MERGE))
+                 std.mem.readInt(u256, &block_info.prev_randao, .big)
+@@ -979,6 +997,9 @@ pub fn Handlers(FrameType: type) type {
+         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+             const s = N.StackView.init(sp, t0, t1, t2, t3);
+             N.before(self, .GASLIMIT, cursor, s, gas_left);
++            if (comptime @hasField(@TypeOf(self.getEvm().database.*), "context_reads")) {
++                self.getEvm().database.context_reads |= 4;
++            }
+             const block_info = self.getEvm().get_block_info();
+             return pushWord(
+                 self,
 diff --git a/src/instructions/handlers_jump.zig b/src/instructions/handlers_jump.zig
 index f82dc39..de37950 100644
 --- a/src/instructions/handlers_jump.zig
@@ -1103,7 +1299,7 @@ index c4c417b..7501832 100644
      }
      return fillMiss(entry, h, input);
 diff --git a/src/jit/evm_bridge.zig b/src/jit/evm_bridge.zig
-index eb40a01..cf1614f 100644
+index eb40a01..0941c2c 100644
 --- a/src/jit/evm_bridge.zig
 +++ b/src/jit/evm_bridge.zig
 @@ -81,10 +81,22 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
@@ -1379,7 +1575,20 @@ index eb40a01..cf1614f 100644
                  ctx.stack_ptr = new_sp;
                  return 0;
              }
-@@ -1639,6 +1710,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+@@ -1598,6 +1669,12 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             if (mask.caller) ctx.caller = handler_abi.toLimbs(u256, std.mem.readInt(u160, &caller.bytes, .big));
+             if (mask.callvalue) ctx.callvalue = handler_abi.toLimbs(u256, value);
+             if (!mask.anyTx()) return;
++            if (comptime @hasField(@TypeOf(evm.database.*), "context_reads")) {
++                if (mask.coinbase) evm.database.context_reads |= 1;
++                if (mask.timestamp) evm.database.context_reads |= 2;
++                if (mask.gaslimit) evm.database.context_reads |= 4;
++                if (mask.prevrandao) evm.database.context_reads |= 8;
++            }
+             const block_info = evm.get_block_info();
+             if (mask.timestamp) ctx.timestamp = @intCast(block_info.timestamp);
+             if (mask.number) ctx.number = @intCast(block_info.number);
+@@ -1639,6 +1716,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
              out_buf: []u8,
          ) ?EvmType.NestedCallOutcome {
              if (comptime !supported or EvmType.jit_audit_enabled) return null;
@@ -1387,7 +1596,7 @@ index eb40a01..cf1614f 100644
              if (evm.depth >= EvmType.max_call_depth_const or code_bytes.len == 0) return null;
              const gas_i64 = std.math.cast(i64, forwarded) orelse return null;
              const cache = if (evm.jit_bridge.cache) |*c| c else return null;
-@@ -1676,6 +1748,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+@@ -1676,6 +1754,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
              const rc = prog.entry(&child_ctx);
              if (rc == exitCode(.fallback)) return null;
              evm.jit_bridge.stats.native_frames += 1;
@@ -1395,7 +1604,19 @@ index eb40a01..cf1614f 100644
  
              if (rc == exitCode(.return_ok) or rc == exitCode(.revert)) {
                  const off = child_ctx.output_offset;
-@@ -1796,6 +1869,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+@@ -1694,6 +1773,11 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             if (rc == exitCode(.stop)) {
+                 return .{ .gas_left = @intCast(@max(child_ctx.gas_remaining, 0)), .success = true };
+             }
++            if (rc == exitCode(.out_of_gas)) {
++                if (comptime @hasField(@TypeOf(evm.database.*), "context_reads")) {
++                    evm.database.context_reads |= 16;
++                }
++            }
+             return .{ .gas_left = 0, .success = false };
+         }
+ 
+@@ -1796,6 +1880,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                      out_buf,
                  );
                  syncReturnDataToCtx(evm, ctx);
@@ -1409,7 +1630,7 @@ index eb40a01..cf1614f 100644
                  ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
                  sp[5] = @intFromBool(outcome.success);
                  ctx.stack_ptr = sp + 5;
-@@ -1891,6 +1971,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+@@ -1891,6 +1982,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                      out_buf,
                  );
                  syncReturnDataToCtx(evm, ctx);
@@ -1423,7 +1644,7 @@ index eb40a01..cf1614f 100644
                  ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
                  sp[6] = @intFromBool(outcome.success);
                  ctx.stack_ptr = sp + 6;
-@@ -1987,6 +2074,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+@@ -1987,6 +2085,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                      out_buf,
                  );
                  syncReturnDataToCtx(evm, ctx);
@@ -1437,7 +1658,7 @@ index eb40a01..cf1614f 100644
                  ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
                  sp[5] = @intFromBool(outcome.success);
                  ctx.stack_ptr = sp + 5;
-@@ -2079,6 +2173,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+@@ -2079,6 +2184,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
              code_hash: ?[32]u8,
          ) ?*const root.Program {
              if (comptime !supported) return null;
@@ -1445,7 +1666,20 @@ index eb40a01..cf1614f 100644
              if (comptime EvmType.jit_audit_enabled) {
                  self.last_compile_event = .{};
              }
-@@ -2211,6 +2306,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+@@ -2179,6 +2285,12 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             }
+             if (!mask.anyTx()) return;
+             const evm = frame.getEvm();
++            if (comptime @hasField(@TypeOf(evm.database.*), "context_reads")) {
++                if (mask.coinbase) evm.database.context_reads |= 1;
++                if (mask.timestamp) evm.database.context_reads |= 2;
++                if (mask.gaslimit) evm.database.context_reads |= 4;
++                if (mask.prevrandao) evm.database.context_reads |= 8;
++            }
+             const block_info = evm.get_block_info();
+             if (mask.timestamp) ctx.timestamp = @intCast(block_info.timestamp);
+             if (mask.number) ctx.number = @intCast(block_info.number);
+@@ -2211,6 +2323,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
              }
              const evm = frame.getEvm();
              const db = frame.getDatabase();
@@ -1453,7 +1687,7 @@ index eb40a01..cf1614f 100644
              const addr = frame.contract_address.bytes;
              const a0 = std.mem.readInt(u64, addr[0..8], .little);
              const a1 = std.mem.readInt(u64, addr[8..16], .little);
-@@ -2221,10 +2317,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+@@ -2221,10 +2334,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
              ctx.warm_addr_xor = a0 ^ a1 ^ a2;
              ctx.storage_flags = @intFromBool(evm.is_static_context());
              ctx._storage_pad = 0;
@@ -1468,7 +1702,7 @@ index eb40a01..cf1614f 100644
              ctx.warm_slots = if (!partition) blk: {
                  if (evm.warm_slots) |ws| {
                      if (evm.warm_slots_db_ptr == @intFromPtr(db)) break :blk @ptrCast(&ws[0]);
-@@ -2233,7 +2329,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+@@ -2233,7 +2346,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
              } else null;
              ctx.journal_ver_ptr = &evm.journal.version;
              ctx.access_ver_ptr = &evm.access_list.version;
