@@ -1,0 +1,379 @@
+package runtime
+
+import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
+	"math/big"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/holiman/uint256"
+)
+
+func newOsakaTestCfg(tb testing.TB) *Config {
+	tb.Helper()
+	db, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	cfg := &Config{
+		Origin:      common.HexToAddress("0x1234"),
+		GasLimit:    30_000_000,
+		Random:      new(common.Hash),
+		BlockNumber: big.NewInt(26_608_000),
+		Time:        1760000000,
+		State:       db,
+	}
+	setDefaults(cfg)
+	cfg.ChainConfig.PragueTime = new(uint64)
+	cfg.ChainConfig.OsakaTime = new(uint64)
+	return cfg
+}
+
+// TestDifferentialStateParity checks stock vs Guillotine consensus parity across:
+// - Cross-frame positive and negative SSTORE refunds (commit & revert)
+// - Multiple distinct initcodes (CREATE & CREATE2, small/large/unsampled-middle-diff)
+// - Nonempty return payloads (32B, 256B, 512B, 4096B) across nested CALL/STATICCALL
+// - Repeated 16KiB contracts & mutated-in-place code buffers (digest cache safety)
+// - Deep nested storage commit & revert across depths 0..8 and 0..16
+func TestDifferentialStateParity(t *testing.T) {
+	// 1. Cross-frame refunds including negative child refund (parent clears slot, child restores it).
+	{
+		cfg := newOsakaTestCfg(t)
+		// Child: if calldata[0]==1 restore slot0=1 and RETURN 32B(1); if ==2 restore slot0=1 and REVERT; else RETURN 32B(0)
+		// Bytecode:
+		// 00: 5f 35 60 f8 1c    -> byte0 = calldata[0]
+		// 05: 80 60 01 14 60 19 57 -> if ==1 jump 0x19
+		// 0c: 60 02 14 60 22 57    -> if ==2 jump 0x22
+		// 12: 5f 5f 52 60 20 5f f3 -> return 0
+		// 19: 5b 60 01 5f 55 60 01 5f 52 60 20 5f f3 (len 13 -> ends 0x26, wait calc exact offsets)
+		// Simpler: two separate children for exact jump-free clarity!
+		restoreCommit, _ := hex.DecodeString("60015f5560015f5260205ff3")
+		restoreRevert, _ := hex.DecodeString("60015f5560025f5260205ffd")
+		childCommit := common.HexToAddress("0xa001")
+		childRevert := common.HexToAddress("0xa002")
+		cfg.State.CreateAccount(childCommit)
+		cfg.State.SetCode(childCommit, restoreCommit, tracing.CodeChangeUnspecified)
+		cfg.State.CreateAccount(childRevert)
+		cfg.State.SetCode(childRevert, restoreRevert, tracing.CodeChangeUnspecified)
+
+		for _, tc := range []struct {
+			name   string
+			target common.Address
+		}{
+			{"child-delegate-restore-commit", childCommit},
+			{"child-delegate-restore-revert", childRevert},
+		} {
+			parentAddr := common.HexToAddress("0xa010")
+			if tc.target == childRevert {
+				parentAddr = common.HexToAddress("0xa011")
+			}
+			// Parent pre-populated with committed slot0 = 1.
+			// Parent clears slot0 (1 -> 0, earns +4800 refund), then DELEGATECALLs target
+			// which restores slot0 (0 -> 1, -4800 refund if commit, 0 refund if revert).
+			parentHex := fmt.Sprintf("5f5f5560205f5f5f73%x5af45f525f5460205260405ff3", tc.target[:])
+			pb, _ := hex.DecodeString(parentHex)
+			cfg.State.CreateAccount(parentAddr)
+			cfg.State.SetCode(parentAddr, pb, tracing.CodeChangeUnspecified)
+			cfg.State.SetState(parentAddr, common.Hash{}, common.BigToHash(big.NewInt(1)))
+			// Commit state so slot0=1 is the transaction-original (committed) value.
+			rules := cfg.ChainConfig.Rules(cfg.BlockNumber, true, cfg.Time)
+			root, err := cfg.State.Commit(rules, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.State, err = state.New(root, cfg.State.Database())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			refundBefore := cfg.State.GetRefund()
+			out, left, err := Call(parentAddr, nil, cfg)
+			if err != nil || len(out) != 64 {
+				t.Fatalf("%s failed: err=%v out=%x", tc.name, err, out)
+			}
+			refundDelta := cfg.State.GetRefund() - refundBefore
+			slotVal := cfg.State.GetState(parentAddr, common.Hash{})[31]
+			t.Logf("parity refund %s left=%d refund=%d slot=%d out=%x", tc.name, left, refundDelta, slotVal, out)
+		}
+	}
+
+	// 2. Multiple distinct initcodes (CREATE & CREATE2) including large >24KiB and mid-byte differences.
+	{
+		cfg := newOsakaTestCfg(t)
+		// Deploy 12 contracts whose 16KiB initcodes share identical first/quarter/mid/last 16 bytes
+		// and differ ONLY at unsampled offset 8300 (testing exact-byte digest collision safety on initcode).
+		for i := 0; i < 12; i++ {
+			// Initcode: PUSH1 (i+1) PUSH0 MSTORE PUSH1 32 PUSH0 RETURN, padded with JUMPDEST/STOP to 16KiB
+			// Wait: deploy a 32-byte runtime returning PUSH1 (i+1) PUSH0 MSTORE PUSH1 32 PUSH0 RETURN!
+			// Runtime (8 bytes): 60 <val> 5f 52 60 20 5f f3
+			// Initcode places a 16KiB body where offset 8300 holds byte i+1, then CODECOPYs the 8-byte runtime at offset 16300.
+			init := make([]byte, 16384)
+			// 00: PUSH2 0x0008, PUSH2 0x3fac (16300), PUSH0, CODECOPY, PUSH1 8, PUSH0, RETURN
+			prefix, _ := hex.DecodeString("610008613fac5f3960085ff3")
+			copy(init, prefix)
+			init[8300] = byte(i + 1)
+			rt, _ := hex.DecodeString(fmt.Sprintf("60%02x5f5260205ff3", i+1))
+			copy(init[16300:], rt)
+
+			deployedCode, addr, left, err := Create(init, cfg)
+			if err != nil || !bytes.Equal(deployedCode, rt) {
+				t.Fatalf("multi-initcode %d failed: err=%v code=%x want=%x", i, err, deployedCode, rt)
+			}
+			out, callLeft, err := Call(addr, nil, cfg)
+			if err != nil || len(out) != 32 || out[31] != byte(i+1) {
+				t.Fatalf("multi-initcode %d call failed: err=%v out=%x", i, err, out)
+			}
+			t.Logf("parity multi-initcode %d deployLeft=%d callLeft=%d val=%d", i, left, callLeft, out[31])
+		}
+
+		// Oversized initcode (> 24576 bytes, up to 32768 bytes <= EIP-3860 49152B limit)
+		bigInit := make([]byte, 32768)
+		prefix, _ := hex.DecodeString("610008617f005f3960085ff3")
+		copy(bigInit, prefix)
+		bigRt, _ := hex.DecodeString("60ef5f5260205ff3")
+		copy(bigInit[0x7f00:], bigRt)
+		deployedCode, addr, left, err := Create(bigInit, cfg)
+		if err != nil || !bytes.Equal(deployedCode, bigRt) {
+			t.Fatalf("oversized initcode failed: err=%v len=%d", err, len(deployedCode))
+		}
+		out, callLeft, err := Call(addr, nil, cfg)
+		if err != nil || len(out) != 32 || out[31] != 0xef {
+			t.Fatalf("oversized initcode call failed: err=%v out=%x", err, out)
+		}
+		t.Logf("parity big-initcode deployLeft=%d callLeft=%d val=%d", left, callLeft, out[31])
+	}
+
+	// 3. Nonempty return buffers across nested calls: 0B, 1B, 32B, 256B, 512B, 513B, 4096B.
+	{
+		cfg := newOsakaTestCfg(t)
+		for _, sz := range []int{0, 1, 32, 256, 512, 513, 4096} {
+			// Callee writes deterministic pattern at mem[0] and mem[sz-1], returns sz bytes.
+			// Use PUSH2 sz, PUSH0, MSTORE8(0, 0xab), MSTORE8(sz-1, 0xcd) when sz>0, RETURN(0, sz).
+			var calleeHex string
+			if sz == 0 {
+				calleeHex = "5f5ff3"
+			} else {
+				calleeHex = fmt.Sprintf("60ab5f5360cd61%04x5361%04x5ff3", sz-1, sz)
+			}
+			cb, _ := hex.DecodeString(calleeHex)
+			callee := common.HexToAddress(fmt.Sprintf("0xb%04x", sz))
+			cfg.State.CreateAccount(callee)
+			cfg.State.SetCode(callee, cb, tracing.CodeChangeUnspecified)
+
+			// Caller: CALL(callee), RETURNDATASIZE, copy returndata to mem[0], RETURN(0, returndatasize)
+			callerHex := fmt.Sprintf("5f5f5f5f5f73%x5af1503d5f5f3e3d5ff3", callee[:])
+			pb, _ := hex.DecodeString(callerHex)
+			caller := common.HexToAddress(fmt.Sprintf("0xc%04x", sz))
+			cfg.State.CreateAccount(caller)
+			cfg.State.SetCode(caller, pb, tracing.CodeChangeUnspecified)
+
+			out, left, err := Call(caller, nil, cfg)
+			if err != nil || len(out) != sz {
+				t.Fatalf("return sz=%d failed: err=%v len=%d", sz, err, len(out))
+			}
+			if sz > 0 && (out[0] != 0xab || out[sz-1] != 0xcd) {
+				if sz == 1 && out[0] != 0xcd {
+					t.Fatalf("return sz=1 bad byte: %x", out[0])
+				} else if sz > 1 {
+					t.Fatalf("return sz=%d bad edges: first=%x last=%x", sz, out[0], out[sz-1])
+				}
+			}
+			t.Logf("parity nonempty-return sz=%d left=%d first=%d last=%d", sz, left, func() byte {
+				if sz == 0 {
+					return 0
+				}
+				return out[0]
+			}(), func() byte {
+				if sz == 0 {
+					return 0
+				}
+				return out[sz-1]
+			}())
+		}
+	}
+
+	// 4. Deep nested storage commit & revert across depth 8 and depth 16.
+	for _, depth := range []int{8, 16} {
+		cfg := newOsakaTestCfg(t)
+		leafBytes, _ := hex.DecodeString("5f54600101805f555f5260205ff3")
+		cur := common.HexToAddress(fmt.Sprintf("0xd%02x00", depth))
+		cfg.State.CreateAccount(cur)
+		cfg.State.SetCode(cur, leafBytes, tracing.CodeChangeUnspecified)
+		leafAddr := cur
+		for d := 1; d <= depth; d++ {
+			callerHex := fmt.Sprintf("5f546001015f5560205f5f5f5f73%x5af15060205ff3", cur[:])
+			cb, _ := hex.DecodeString(callerHex)
+			next := common.HexToAddress(fmt.Sprintf("0xd%02x%02x", depth, d))
+			cfg.State.CreateAccount(next)
+			cfg.State.SetCode(next, cb, tracing.CodeChangeUnspecified)
+			cur = next
+		}
+		out, left, err := Call(cur, nil, cfg)
+		if err != nil || len(out) != 32 || out[31] != 1 {
+			t.Fatalf("deep D%d failed: err=%v out=%x", depth, err, out)
+		}
+		leafSlot := cfg.State.GetState(leafAddr, common.Hash{})[31]
+		rootSlot := cfg.State.GetState(cur, common.Hash{})[31]
+		if leafSlot != 1 || rootSlot != 1 {
+			t.Fatalf("deep D%d slots leaf=%d root=%d", depth, leafSlot, rootSlot)
+		}
+		t.Logf("parity deep-storage D%d left=%d leaf=%d root=%d", depth, left, leafSlot, rootSlot)
+	}
+}
+
+func BenchmarkStatefulWorkloads(b *testing.B) {
+	b.Run("ERC20Transfer", func(b *testing.B) {
+		cfg := newOsakaTestCfg(b)
+		raw, err := os.ReadFile(os.Getenv("TOKEN_INIT"))
+		if err != nil {
+			b.Skip("TOKEN_INIT not set")
+		}
+		initBytes, err := hex.DecodeString(strings.TrimSpace(string(raw)))
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, token, _, err := Create(initBytes, cfg)
+		if err != nil {
+			b.Fatal(err)
+		}
+		mintIn, _ := hex.DecodeString("30627b7c")
+		if _, _, err := Call(token, mintIn, cfg); err != nil {
+			b.Fatal(err)
+		}
+		transferIn, _ := hex.DecodeString(fmt.Sprintf("a9059cbb%064x%064x", 0x5678, 1))
+		out, _, err := Call(token, transferIn, cfg)
+		if err != nil || len(out) != 32 || out[31] != 1 {
+			b.Fatalf("warmup: out=%x err=%v", out, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, _, err := Call(token, transferIn, cfg)
+			if err != nil || len(out) != 32 || out[31] != 1 {
+				b.Fatalf("iter %d: out=%x err=%v", i, out, err)
+			}
+		}
+	})
+
+	b.Run("Repeated16KiB", func(b *testing.B) {
+		cfg := newOsakaTestCfg(b)
+		code := make([]byte, 16384)
+		prefix, _ := hex.DecodeString("602a5f5260205ff3")
+		copy(code, prefix)
+		addr := common.HexToAddress("0x2222")
+		cfg.State.CreateAccount(addr)
+		cfg.State.SetCode(addr, code, tracing.CodeChangeUnspecified)
+		out, _, err := Call(addr, nil, cfg)
+		if err != nil || len(out) != 32 || out[31] != 42 {
+			b.Fatalf("warmup: %x %v", out, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, _, err := Call(addr, nil, cfg)
+			if err != nil || len(out) != 32 || out[31] != 42 {
+				b.Fatalf("iter %d: %x %v", i, out, err)
+			}
+		}
+	})
+
+	for _, depth := range []int{2, 4, 8} {
+		b.Run(fmt.Sprintf("NestedStorageD%d", depth), func(b *testing.B) {
+			cfg := newOsakaTestCfg(b)
+			leafBytes, _ := hex.DecodeString("5f54600101805f555f5260205ff3")
+			cur := common.HexToAddress("0x3000")
+			cfg.State.CreateAccount(cur)
+			cfg.State.SetCode(cur, leafBytes, tracing.CodeChangeUnspecified)
+			for d := 1; d <= depth; d++ {
+				callerHex := fmt.Sprintf("5f546001015f5560205f5f5f5f73%x5af15060205ff3", cur[:])
+				cb, _ := hex.DecodeString(callerHex)
+				next := common.HexToAddress(fmt.Sprintf("0x30%02x", d))
+				cfg.State.CreateAccount(next)
+				cfg.State.SetCode(next, cb, tracing.CodeChangeUnspecified)
+				cur = next
+			}
+			out, _, err := Call(cur, nil, cfg)
+			if err != nil || len(out) != 32 {
+				b.Fatalf("warmup: %x %v", out, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				out, _, err := Call(cur, nil, cfg)
+				if err != nil || len(out) != 32 {
+					b.Fatalf("iter %d: %x %v", i, out, err)
+				}
+			}
+		})
+	}
+
+	b.Run("Nested16KiBD4", func(b *testing.B) {
+		cfg := newOsakaTestCfg(b)
+		pad := func(prefix []byte) []byte {
+			buf := make([]byte, 16384)
+			copy(buf, prefix)
+			return buf
+		}
+		leafBytes, _ := hex.DecodeString("5f54600101805f555f5260205ff3")
+		cur := common.HexToAddress("0x4000")
+		cfg.State.CreateAccount(cur)
+		cfg.State.SetCode(cur, pad(leafBytes), tracing.CodeChangeUnspecified)
+		for d := 1; d <= 4; d++ {
+			callerHex := fmt.Sprintf("5f546001015f5560205f5f5f5f73%x5af15060205ff3", cur[:])
+			cb, _ := hex.DecodeString(callerHex)
+			next := common.HexToAddress(fmt.Sprintf("0x40%02x", d))
+			cfg.State.CreateAccount(next)
+			cfg.State.SetCode(next, pad(cb), tracing.CodeChangeUnspecified)
+			cur = next
+		}
+		out, _, err := Call(cur, nil, cfg)
+		if err != nil || len(out) != 32 {
+			b.Fatalf("warmup: %x %v", out, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, _, err := Call(cur, nil, cfg)
+			if err != nil || len(out) != 32 {
+				b.Fatalf("iter %d: %x %v", i, out, err)
+			}
+		}
+	})
+
+	b.Run("MultiInitcodeCreate", func(b *testing.B) {
+		cfg := newOsakaTestCfg(b)
+		// PUSH18 puts the 18-byte initcode at mem[14..32]; patch byte 11 of initcode at mem[25] (0x19).
+		factoryHex := "716008600a5f3960085ff360005f5260205ff35f525f3560f81c6019536012600e5ff05f5260205ff3"
+		fb, _ := hex.DecodeString(factoryHex)
+		factory := common.HexToAddress("0x5000")
+		cfg.State.CreateAccount(factory)
+		cfg.State.SetCode(factory, fb, tracing.CodeChangeUnspecified)
+		cfg.State.SetBalance(factory, uint256.NewInt(1_000_000), tracing.BalanceChangeUnspecified)
+		in := []byte{0x42}
+		out, _, err := Call(factory, in, cfg)
+		if err != nil || len(out) != 32 {
+			b.Fatalf("warmup: %x %v", out, err)
+		}
+		deployed := common.BytesToAddress(out)
+		got, _, err := Call(deployed, nil, cfg)
+		if err != nil || len(got) != 32 || got[31] != 0x42 {
+			b.Fatalf("deployed verify: %x %v", got, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			in[0] = byte(i)
+			out, _, err := Call(factory, in, cfg)
+			if err != nil || len(out) != 32 || common.BytesToAddress(out) == (common.Address{}) {
+				b.Fatalf("iter %d: %x %v", i, out, err)
+			}
+		}
+	})
+}

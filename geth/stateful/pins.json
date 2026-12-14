@@ -1,0 +1,24 @@
+{
+  "guillotine": {
+    "repository": "https://github.com/evmts/guillotine.git",
+    "branch": "main",
+    "commit": "d2462d8c634f966bce325cf2b49dcff12a3a80f7",
+    "evmc_builder": "../../evmc/stateful/prepare.sh"
+  },
+  "geth": {
+    "repository": "https://github.com/ethereum/go-ethereum.git",
+    "tarball": "https://codeload.github.com/ethereum/go-ethereum/tar.gz/8f1cb1550562e2066276b9b815af025758e03926",
+    "version": "1.17.11",
+    "commit": "8f1cb1550562e2066276b9b815af025758e03926",
+    "license": "LGPL-3.0-or-later"
+  },
+  "toolchains": {
+    "go": "1.27.4",
+    "zig": "0.17.1",
+    "llvm_pgo_bolt": "23"
+  },
+  "expb_windows": {
+    "prior_only_training": [26607930, 26608029],
+    "scored_benchmark": [26608030, 26609029]
+  }
+}

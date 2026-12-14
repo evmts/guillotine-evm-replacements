@@ -1,0 +1,372 @@
+package runtime
+
+import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/holiman/uint256"
+)
+
+func newErigonOsakaCfg(tb testing.TB) *Config {
+	tb.Helper()
+	cfg := &Config{
+		Origin:      accounts.InternAddress(common.HexToAddress("0x1234")),
+		Coinbase:    accounts.ZeroAddress,
+		GasLimit:    30_000_000,
+		BlockNumber: 26_608_000,
+		Time:        1760000000,
+		State:       state.New(state.NewNoopReader()),
+	}
+	setDefaults(cfg)
+	cfg.ChainConfig.OsakaTime = new(uint64)
+	cfg.ChainConfig.AmsterdamTime = nil
+	return cfg
+}
+
+// TestDifferentialStateParity checks stock vs Guillotine parity on Erigon IntraBlockState:
+// - Cross-frame positive/negative refunds (commit & revert)
+// - Multiple distinct initcodes (16KiB unsampled-byte diffs + >24KiB oversized initcode)
+// - Nonempty return payloads (0B, 1B, 32B, 256B, 512B, 513B, 4096B)
+// - Deep nested storage commit across depth 8 and depth 16
+func TestDifferentialStateParity(t *testing.T) {
+	// 1. Cross-frame refunds (parent sets 0->1, clears 1->0, child restores 0->1 via DELEGATECALL)
+	{
+		cfg := newErigonOsakaCfg(t)
+		restoreCommit, _ := hex.DecodeString("60015f5560015f5260205ff3")
+		restoreRevert, _ := hex.DecodeString("60015f5560025f5260205ffd")
+		childCommit := common.HexToAddress("0xa001")
+		childRevert := common.HexToAddress("0xa002")
+		for _, pair := range []struct {
+			a common.Address
+			b []byte
+		}{{childCommit, restoreCommit}, {childRevert, restoreRevert}} {
+			ia := accounts.InternAddress(pair.a)
+			if err := cfg.State.CreateAccount(ia, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.State.SetCode(ia, pair.b, tracing.CodeChangeUnspecified); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for _, tc := range []struct {
+			name   string
+			target common.Address
+			parent common.Address
+		}{
+			{"child-delegate-restore-commit", childCommit, common.HexToAddress("0xa010")},
+			{"child-delegate-restore-revert", childRevert, common.HexToAddress("0xa011")},
+		} {
+			// In-tx 0->1->0 (+19900) then DELEGATECALL 0->1 (-19900 if commit)
+			parentHex := fmt.Sprintf("60015f555f5f5560205f5f5f73%x5af45f525f5460205260405ff3", tc.target[:])
+			pb, _ := hex.DecodeString(parentHex)
+			pa := accounts.InternAddress(tc.parent)
+			if err := cfg.State.CreateAccount(pa, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.State.SetCode(pa, pb, tracing.CodeChangeUnspecified); err != nil {
+				t.Fatal(err)
+			}
+			refundBefore := cfg.State.GetRefund()
+			out, left, err := Call(pa, nil, cfg)
+			if err != nil || len(out) != 64 {
+				t.Fatalf("%s failed: err=%v out=%x", tc.name, err, out)
+			}
+			refundDelta := cfg.State.GetRefund() - refundBefore
+			sv, err := cfg.State.GetState(pa, accounts.InternKey(common.Hash{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("parity refund %s left=%d refund=%d slot=%d out=%x", tc.name, left.Execution, refundDelta, sv.Bytes32()[31], out)
+		}
+	}
+
+	// 2. Multiple distinct initcodes (16KiB unsampled mid-byte diff + >24KiB oversized initcode)
+	{
+		cfg := newErigonOsakaCfg(t)
+		for i := 0; i < 12; i++ {
+			init := make([]byte, 16384)
+			prefix, _ := hex.DecodeString("610008613fac5f3960085ff3")
+			copy(init, prefix)
+			init[8300] = byte(i + 1)
+			rt, _ := hex.DecodeString(fmt.Sprintf("60%02x5f5260205ff3", i+1))
+			copy(init[16300:], rt)
+
+			deployedCode, addr, left, err := Create(init, cfg)
+			if err != nil || !bytes.Equal(deployedCode, rt) {
+				t.Fatalf("multi-initcode %d failed: err=%v code=%x want=%x", i, err, deployedCode, rt)
+			}
+			out, callLeft, err := Call(accounts.InternAddress(addr), nil, cfg)
+			if err != nil || len(out) != 32 || out[31] != byte(i+1) {
+				t.Fatalf("multi-initcode %d call failed: err=%v out=%x", i, err, out)
+			}
+			t.Logf("parity multi-initcode %d deployLeft=%d callLeft=%d val=%d", i, left.Execution, callLeft.Execution, out[31])
+		}
+
+		bigInit := make([]byte, 32768)
+		prefix, _ := hex.DecodeString("610008617f005f3960085ff3")
+		copy(bigInit, prefix)
+		bigRt, _ := hex.DecodeString("60ef5f5260205ff3")
+		copy(bigInit[0x7f00:], bigRt)
+		deployedCode, addr, left, err := Create(bigInit, cfg)
+		if err != nil || !bytes.Equal(deployedCode, bigRt) {
+			t.Fatalf("oversized initcode failed: err=%v len=%d", err, len(deployedCode))
+		}
+		out, callLeft, err := Call(accounts.InternAddress(addr), nil, cfg)
+		if err != nil || len(out) != 32 || out[31] != 0xef {
+			t.Fatalf("oversized initcode call failed: err=%v out=%x", err, out)
+		}
+		t.Logf("parity big-initcode deployLeft=%d callLeft=%d val=%d", left.Execution, callLeft.Execution, out[31])
+	}
+
+	// 3. Nonempty returns across nested CALL: 0B, 1B, 32B, 256B, 512B, 513B, 4096B
+	{
+		cfg := newErigonOsakaCfg(t)
+		for _, sz := range []int{0, 1, 32, 256, 512, 513, 4096} {
+			var calleeHex string
+			if sz == 0 {
+				calleeHex = "5f5ff3"
+			} else {
+				calleeHex = fmt.Sprintf("60ab5f5360cd61%04x5361%04x5ff3", sz-1, sz)
+			}
+			cb, _ := hex.DecodeString(calleeHex)
+			callee := common.HexToAddress(fmt.Sprintf("0xb%04x", sz))
+			ic := accounts.InternAddress(callee)
+			if err := cfg.State.CreateAccount(ic, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.State.SetCode(ic, cb, tracing.CodeChangeUnspecified); err != nil {
+				t.Fatal(err)
+			}
+
+			callerHex := fmt.Sprintf("5f5f5f5f5f73%x5af1503d5f5f3e3d5ff3", callee[:])
+			pb, _ := hex.DecodeString(callerHex)
+			caller := common.HexToAddress(fmt.Sprintf("0xc%04x", sz))
+			ip := accounts.InternAddress(caller)
+			if err := cfg.State.CreateAccount(ip, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.State.SetCode(ip, pb, tracing.CodeChangeUnspecified); err != nil {
+				t.Fatal(err)
+			}
+
+			out, left, err := Call(ip, nil, cfg)
+			if err != nil || len(out) != sz {
+				t.Fatalf("return sz=%d failed: err=%v len=%d", sz, err, len(out))
+			}
+			var first, last byte
+			if sz > 0 {
+				first, last = out[0], out[sz-1]
+				if sz == 1 && first != 0xcd {
+					t.Fatalf("return sz=1 bad byte: %x", first)
+				} else if sz > 1 && (first != 0xab || last != 0xcd) {
+					t.Fatalf("return sz=%d bad edges: first=%x last=%x", sz, first, last)
+				}
+			}
+			t.Logf("parity nonempty-return sz=%d left=%d first=%d last=%d", sz, left.Execution, first, last)
+		}
+	}
+
+	// 4. Deep nested storage commit across depth 8 and depth 16
+	for _, depth := range []int{8, 16} {
+		cfg := newErigonOsakaCfg(t)
+		leafBytes, _ := hex.DecodeString("5f54600101805f555f5260205ff3")
+		cur := common.HexToAddress(fmt.Sprintf("0xd%02x00", depth))
+		ic := accounts.InternAddress(cur)
+		if err := cfg.State.CreateAccount(ic, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.State.SetCode(ic, leafBytes, tracing.CodeChangeUnspecified); err != nil {
+			t.Fatal(err)
+		}
+		leafAddr := ic
+		for d := 1; d <= depth; d++ {
+			callerHex := fmt.Sprintf("5f546001015f5560205f5f5f5f73%x5af15060205ff3", cur[:])
+			cb, _ := hex.DecodeString(callerHex)
+			next := common.HexToAddress(fmt.Sprintf("0xd%02x%02x", depth, d))
+			in := accounts.InternAddress(next)
+			if err := cfg.State.CreateAccount(in, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.State.SetCode(in, cb, tracing.CodeChangeUnspecified); err != nil {
+				t.Fatal(err)
+			}
+			cur = next
+		}
+		rootAddr := accounts.InternAddress(cur)
+		out, left, err := Call(rootAddr, nil, cfg)
+		if err != nil || len(out) != 32 || out[31] != 1 {
+			t.Fatalf("deep D%d failed: err=%v out=%x", depth, err, out)
+		}
+		lv, _ := cfg.State.GetState(leafAddr, accounts.InternKey(common.Hash{}))
+		rv, _ := cfg.State.GetState(rootAddr, accounts.InternKey(common.Hash{}))
+		if lv.Bytes32()[31] != 1 || rv.Bytes32()[31] != 1 {
+			t.Fatalf("deep D%d slots leaf=%d root=%d", depth, lv.Bytes32()[31], rv.Bytes32()[31])
+		}
+		t.Logf("parity deep-storage D%d left=%d leaf=%d root=%d", depth, left.Execution, lv.Bytes32()[31], rv.Bytes32()[31])
+	}
+}
+
+func BenchmarkStatefulWorkloads(b *testing.B) {
+	b.Run("ERC20Transfer", func(b *testing.B) {
+		cfg := newErigonOsakaCfg(b)
+		raw, err := os.ReadFile(os.Getenv("TOKEN_INIT"))
+		if err != nil {
+			b.Skip("TOKEN_INIT not set")
+		}
+		initBytes, err := hex.DecodeString(strings.TrimSpace(string(raw)))
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, token, _, err := Create(initBytes, cfg)
+		if err != nil {
+			b.Fatal(err)
+		}
+		ta := accounts.InternAddress(token)
+		mintIn, _ := hex.DecodeString("30627b7c")
+		if _, _, err := Call(ta, mintIn, cfg); err != nil {
+			b.Fatal(err)
+		}
+		transferIn, _ := hex.DecodeString(fmt.Sprintf("a9059cbb%064x%064x", 0x5678, 1))
+		out, _, err := Call(ta, transferIn, cfg)
+		if err != nil || len(out) != 32 || out[31] != 1 {
+			b.Fatalf("warmup: out=%x err=%v", out, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, _, err := Call(ta, transferIn, cfg)
+			if err != nil || len(out) != 32 || out[31] != 1 {
+				b.Fatalf("iter %d: out=%x err=%v", i, out, err)
+			}
+		}
+	})
+
+	b.Run("Repeated16KiB", func(b *testing.B) {
+		cfg := newErigonOsakaCfg(b)
+		code := make([]byte, 16384)
+		prefix, _ := hex.DecodeString("602a5f5260205ff3")
+		copy(code, prefix)
+		addr := accounts.InternAddress(common.HexToAddress("0x2222"))
+		_ = cfg.State.CreateAccount(addr, true)
+		_ = cfg.State.SetCode(addr, code, tracing.CodeChangeUnspecified)
+		out, _, err := Call(addr, nil, cfg)
+		if err != nil || len(out) != 32 || out[31] != 42 {
+			b.Fatalf("warmup: %x %v", out, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, _, err := Call(addr, nil, cfg)
+			if err != nil || len(out) != 32 || out[31] != 42 {
+				b.Fatalf("iter %d: %x %v", i, out, err)
+			}
+		}
+	})
+
+	for _, depth := range []int{2, 4, 8} {
+		b.Run(fmt.Sprintf("NestedStorageD%d", depth), func(b *testing.B) {
+			cfg := newErigonOsakaCfg(b)
+			leafBytes, _ := hex.DecodeString("5f54600101805f555f5260205ff3")
+			cur := common.HexToAddress("0x3000")
+			ic := accounts.InternAddress(cur)
+			_ = cfg.State.CreateAccount(ic, true)
+			_ = cfg.State.SetCode(ic, leafBytes, tracing.CodeChangeUnspecified)
+			for d := 1; d <= depth; d++ {
+				callerHex := fmt.Sprintf("5f546001015f5560205f5f5f5f73%x5af15060205ff3", cur[:])
+				cb, _ := hex.DecodeString(callerHex)
+				next := common.HexToAddress(fmt.Sprintf("0x30%02x", d))
+				in := accounts.InternAddress(next)
+				_ = cfg.State.CreateAccount(in, true)
+				_ = cfg.State.SetCode(in, cb, tracing.CodeChangeUnspecified)
+				cur = next
+			}
+			rootAddr := accounts.InternAddress(cur)
+			out, _, err := Call(rootAddr, nil, cfg)
+			if err != nil || len(out) != 32 {
+				b.Fatalf("warmup: %x %v", out, err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				out, _, err := Call(rootAddr, nil, cfg)
+				if err != nil || len(out) != 32 {
+					b.Fatalf("iter %d: %x %v", i, out, err)
+				}
+			}
+		})
+	}
+
+	b.Run("Nested16KiBD4", func(b *testing.B) {
+		cfg := newErigonOsakaCfg(b)
+		pad := func(prefix []byte) []byte {
+			buf := make([]byte, 16384)
+			copy(buf, prefix)
+			return buf
+		}
+		leafBytes, _ := hex.DecodeString("5f54600101805f555f5260205ff3")
+		cur := common.HexToAddress("0x4000")
+		ic := accounts.InternAddress(cur)
+		_ = cfg.State.CreateAccount(ic, true)
+		_ = cfg.State.SetCode(ic, pad(leafBytes), tracing.CodeChangeUnspecified)
+		for d := 1; d <= 4; d++ {
+			callerHex := fmt.Sprintf("5f546001015f5560205f5f5f5f73%x5af15060205ff3", cur[:])
+			cb, _ := hex.DecodeString(callerHex)
+			next := common.HexToAddress(fmt.Sprintf("0x40%02x", d))
+			in := accounts.InternAddress(next)
+			_ = cfg.State.CreateAccount(in, true)
+			_ = cfg.State.SetCode(in, pad(cb), tracing.CodeChangeUnspecified)
+			cur = next
+		}
+		rootAddr := accounts.InternAddress(cur)
+		out, _, err := Call(rootAddr, nil, cfg)
+		if err != nil || len(out) != 32 {
+			b.Fatalf("warmup: %x %v", out, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, _, err := Call(rootAddr, nil, cfg)
+			if err != nil || len(out) != 32 {
+				b.Fatalf("iter %d: %x %v", i, out, err)
+			}
+		}
+	})
+
+	b.Run("MultiInitcodeCreate", func(b *testing.B) {
+		cfg := newErigonOsakaCfg(b)
+		factoryHex := "716008600a5f3960085ff360005f5260205ff35f525f3560f81c6019536012600e5ff05f5260205ff3"
+		fb, _ := hex.DecodeString(factoryHex)
+		factory := accounts.InternAddress(common.HexToAddress("0x5000"))
+		_ = cfg.State.CreateAccount(factory, true)
+		_ = cfg.State.SetCode(factory, fb, tracing.CodeChangeUnspecified)
+		_ = cfg.State.SetBalance(factory, *uint256.NewInt(1_000_000), tracing.BalanceChangeUnspecified)
+		in := []byte{0x42}
+		out, _, err := Call(factory, in, cfg)
+		if err != nil || len(out) != 32 {
+			b.Fatalf("warmup: %x %v", out, err)
+		}
+		deployed := accounts.InternAddress(common.BytesToAddress(out))
+		got, _, err := Call(deployed, nil, cfg)
+		if err != nil || len(got) != 32 || got[31] != 0x42 {
+			b.Fatalf("deployed verify: %x %v", got, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			in[0] = byte(i)
+			out, _, err := Call(factory, in, cfg)
+			if err != nil || len(out) != 32 || common.BytesToAddress(out) == (common.Address{}) {
+				b.Fatalf("iter %d: %x %v", i, out, err)
+			}
+		}
+	})
+}

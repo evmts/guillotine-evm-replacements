@@ -1,0 +1,80 @@
+--- a/core/vm/evm.go
++++ b/core/vm/evm.go
+@@ -22,6 +22,7 @@
+ 
+ 	"github.com/ethereum/go-ethereum/common"
+ 	"github.com/ethereum/go-ethereum/core/state"
+ 	"github.com/ethereum/go-ethereum/core/tracing"
+ 	"github.com/ethereum/go-ethereum/core/types"
++	fulltrace "github.com/ethereum/go-ethereum/core/vm/stateful"
+ 	"github.com/ethereum/go-ethereum/crypto"
+@@ -42,6 +43,9 @@
+ )
+ 
+ func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, bool) {
++	if evm.evmcDelegate != nil {
++		return nil, false
++	}
+ 	p, ok := evm.precompiles[addr]
+ 	return p, ok
+ }
+@@ -90,6 +94,10 @@
+ //
+ // The EVM should never be reused and is not thread safe.
+ type EVM struct {
++	frameRefund  int64
++	evmcDelegate *[20]byte
++	frameTrace   fulltrace.Trace
++	workerHosts  fulltrace.HostStack
+ 	// Context provides auxiliary blockchain related information
+ 	Context BlockContext
+ 	TxContext
+@@ -710,6 +718,9 @@
+ // resolveCode returns the code associated with the provided account. After
+ // Prague, it can also resolve code pointed to by a delegation designator.
+ func (evm *EVM) resolveCode(addr common.Address) []byte {
++	if evm.evmcDelegate != nil {
++		return evm.StateDB.GetCode(*evm.evmcDelegate)
++	}
+ 	code := evm.StateDB.GetCode(addr)
+ 	if !evm.chainRules.IsPrague {
+ 		return code
+@@ -726,6 +737,9 @@
+ // delegation designator. Although this is not accessible in the EVM it is used
+ // internally to associate jumpdest analysis to code.
+ func (evm *EVM) resolveCodeHash(addr common.Address) common.Hash {
++	if evm.evmcDelegate != nil {
++		return evm.StateDB.GetCodeHash(*evm.evmcDelegate)
++	}
+ 	if evm.chainRules.IsPrague {
+ 		code := evm.StateDB.GetCode(addr)
+ 		if target, ok := types.ParseDelegation(code); ok {
+--- a/core/vm/interpreter.go
++++ b/core/vm/interpreter.go
+@@ -27,6 +27,7 @@
+ 
+ // Config are the configuration options for the Interpreter
+ type Config struct {
++	BenchmarkPrefetch bool
+ 	Tracer *tracing.Hooks
+ 
+ 	NoBaseFee                bool  // Forces the EIP-1559 baseFee to 0 (needed for 0 price calls)
+@@ -93,7 +94,7 @@
+ // It's important to note that any errors returned by the interpreter should be
+ // considered a revert-and-consume-all-gas operation except for
+ // ErrExecutionReverted which means revert-and-keep-gas-left.
+-func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte, err error) {
++func (evm *EVM) runStock(contract *Contract, input []byte, readOnly bool) (ret []byte, err error) {
+ 	// Increment the call depth which is restricted to 1024
+ 	evm.depth++
+ 	defer func() { evm.depth-- }()
+--- a/core/blockchain.go
++++ b/core/blockchain.go
+@@ -2310,6 +2310,7 @@
+ 				// Disable tracing for prefetcher executions.
+ 				vmCfg := vmConfig
+ 				vmCfg.Tracer = nil
++				vmCfg.BenchmarkPrefetch = true
+ 				bc.prefetcher.Prefetch(block, throwaway, bc.jumpDestCache, bc.precompileCache.PrefetchView(), vmCfg, interrupt, execIndex)
+ 
+ 				blockPrefetchExecuteTimer.Update(time.Since(start))

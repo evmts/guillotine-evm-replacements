@@ -1,0 +1,28 @@
+# Erigon Stateful Guillotine Integration (v3.8.3)
+
+Reproducible, full-node stateful integration of Guillotine (`evmts/guillotine` pinned at `d2462d8c634f966bce325cf2b49dcff12a3a80f7`) into upstream `erigontech/erigon` v3.8.3 (`0c8ba465bd6377e548dc7ab573adb43c1d6f0cd0`) via EVMC v12 + batched write-back (`writeback_v1`), preserving Cold Tier 0, fused Tier 1, adaptive non-LLVM Tier 2 JIT, `131,072`-entry Keccak TLS cache, `IntraBlockState` journaling, pooled 128 MiB deep-call workers, OCC speculative `state.ErrDependency` cancellation attribution, and strict consensus parity (zero stock fallback).
+
+## Layout
+
+- `pins.json`: Upstream Erigon v3.8.3 and Guillotine commit pins, toolchain versions, and disjoint EXPB block windows (`26,607,930..26,608,029` prior-only vs `26,608,030..26,609,029` scored).
+- `erigon.patch`: Minimal unified diff against pristine `erigon@0c8ba465bd6377e548dc7ab573adb43c1d6f0cd0` (`execution/vm/evm.go`, `execution/vm/interpreter.go`, `execution/state/intra_block_state.go`, `execution/stagedsync/exec3_parallel.go`, `execution/protocol/txn_executor.go`).
+- `stateful.go`: `(*EVM).Run` replacement, EVMC host callbacks (`Query`, `Call`), batched write-back (`ReadSlot`, `Publish`), and OCC attempt/cancellation hooks (`BeginFrameCount`, `EndFrameCount`, `PublishFrameCount`, `RecordDependencyAbort`).
+- `guillotine_wb.go`: `IntraBlockState.GuillotineObservesStorage` guard preserving Erigon's LGPL-3.0 license.
+- `host.go` & `receipt_linux.go`: Go CGO bridge, pooled 128 MiB deep-call workers, OCC poison/cancellation ledger, frame coverage tracking, and Linux `SIGUSR2` `RTLD_NOLOAD` stats receipt. Shared C/ABI headers and `host.c` live in [`../../go-stateful/`](../../go-stateful/README.md).
+- `prepare.sh`: Exports a clean patched Erigon tree from an upstream checkout or tarball without mutating the source tree.
+- `verify.sh` & `tests/`: Standalone CGO `-race` tests (`bridge_test.go`, `occ_test.go`, `lifecycle_test.go`) and full `execution/vm/runtime` differential parity & benchmark suites (`guillotine_host_test.go`, `deep_runtime_test.go`, `parity_test.go`).
+
+## Build & Verify
+
+Build the shared EVMC library (`control`, `reuse`, or `workspace`) using [`../../evmc/stateful/prepare.sh`](../../evmc/stateful/README.md), then prepare and verify Erigon:
+
+```bash
+out=$(mktemp -d)
+erigon/stateful/prepare.sh /path/to/erigon "$out/erigon" --with-tests
+erigon/stateful/verify.sh "$out/erigon" /path/to/libguillotine_evmc.so
+
+# Build the full erigon node binary:
+(cd "$out/erigon" && CGO_ENABLED=1 go build -p 2 -mod=readonly -trimpath -o "$out/erigon.bin" ./cmd/erigon)
+```
+
+Runtime environment variables are documented in [`../../go-stateful/README.md`](../../go-stateful/README.md). Set `GUILLOTINE_OSAKA_ONLY=1` for strict Osaka-only mainnet replay, and retain synchronous EXPB commit flags (`--exec.serial --sync.parallel-state-flushing=false --fcu.background.prune=false --fcu.timeout=0`) identically on both stock and Guillotine arms.

@@ -55,3 +55,8 @@ python3 geth/measure.py erigon erigon/upstream --suite frames \
 ```
 
 Add `--cpu <logical-cpu>` on Linux to pin both backends to the same core. The script runs the Go parity example before collecting samples.
+
+## Stateful node integration
+
+The reproducible full-node stateful integration for upstream `erigontech/erigon` v3.8.3 (`0c8ba465bd6377e548dc7ab573adb43c1d6f0cd0`) lives under [stateful/](stateful/README.md) with shared C/ABI runtime files in [../go-stateful/](../go-stateful/README.md). It embeds the shared stateful EVMC v12 library ([../evmc/stateful/](../evmc/stateful/README.md)) with batched write-back, pooled 128 MiB deep-call workers, `IntraBlockState` journaling, and OCC `state.ErrDependency` cancellation attribution.
+

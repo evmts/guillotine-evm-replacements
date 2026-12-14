@@ -1,0 +1,144 @@
+--- a/execution/vm/evm.go
++++ b/execution/vm/evm.go
+@@ -22,6 +22,7 @@
+ import (
+ 	"errors"
+ 	"fmt"
++	fulltrace "github.com/erigontech/erigon/execution/vm/stateful"
+ 	"slices"
+ 	"sync/atomic"
+ 
+@@ -40,6 +41,9 @@
+ )
+ 
+ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
++	if evm.evmcDelegate != nil {
++		return nil, false
++	}
+ 	p, ok := evm.precompiles[addr]
+ 	return p, ok
+ }
+@@ -54,6 +58,10 @@
+ //
+ // The EVM should never be reused and is not thread safe.
+ type EVM struct {
++	frameRefund  int64
++	evmcDelegate *[20]byte
++	frameTrace   fulltrace.Trace
++	workerHosts  fulltrace.HostStack
+ 	// Context provides auxiliary blockchain related information
+ 	Context evmtypes.BlockContext
+ 	evmtypes.TxContext
+@@ -387,7 +395,11 @@
+ 	p, isPrecompile := evm.precompile(addr)
+ 	var code accounts.Code
+ 	if !isPrecompile {
+-		code, err = evm.intraBlockState.ResolveCode(addr)
++		if evm.evmcDelegate != nil {
++			code, err = evm.intraBlockState.EvmcRawCode(accounts.InternAddress(*evm.evmcDelegate))
++		} else {
++			code, err = evm.intraBlockState.ResolveCode(addr)
++		}
+ 		if err != nil {
+ 			gasTracing = false
+ 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+@@ -507,7 +519,11 @@
+ 	p, isPrecompile := evm.precompile(addr)
+ 	var code accounts.Code
+ 	if !isPrecompile {
+-		code, err = evm.intraBlockState.ResolveCode(addr)
++		if evm.evmcDelegate != nil {
++			code, err = evm.intraBlockState.EvmcRawCode(accounts.InternAddress(*evm.evmcDelegate))
++		} else {
++			code, err = evm.intraBlockState.ResolveCode(addr)
++		}
+ 		if err != nil {
+ 			gasTracing = false
+ 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+@@ -575,7 +591,11 @@
+ 	p, isPrecompile := evm.precompile(addr)
+ 	var code accounts.Code
+ 	if !isPrecompile {
+-		code, err = evm.intraBlockState.ResolveCode(addr)
++		if evm.evmcDelegate != nil {
++			code, err = evm.intraBlockState.EvmcRawCode(accounts.InternAddress(*evm.evmcDelegate))
++		} else {
++			code, err = evm.intraBlockState.ResolveCode(addr)
++		}
+ 		if err != nil {
+ 			gasTracing = false
+ 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+@@ -633,7 +653,11 @@
+ 	p, isPrecompile := evm.precompile(addr)
+ 	var code accounts.Code
+ 	if !isPrecompile {
+-		code, err = evm.intraBlockState.ResolveCode(addr)
++		if evm.evmcDelegate != nil {
++			code, err = evm.intraBlockState.EvmcRawCode(accounts.InternAddress(*evm.evmcDelegate))
++		} else {
++			code, err = evm.intraBlockState.ResolveCode(addr)
++		}
+ 		if err != nil {
+ 			gasTracing = false
+ 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+--- a/execution/vm/interpreter.go
++++ b/execution/vm/interpreter.go
+@@ -472,7 +472,7 @@
+ // It's important to note that any errors returned by the interpreter should be
+ // considered a revert-and-consume-all-gas operation except for
+ // ErrExecutionReverted which means revert-and-keep-gas-left.
+-func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
++func (evm *EVM) runStock(contract Contract, gas mdgas.MdGas, input []byte, readOnly bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+ 	// Don't bother with the execution if there's no code.
+ 	if len(contract.Code) == 0 {
+ 		return nil, gas, mdgas.MdGasUsage{}, nil
+--- a/execution/state/intra_block_state.go
++++ b/execution/state/intra_block_state.go
+@@ -3759,4 +3759,8 @@
+ 		}
+ 	}
+ 	return nil
++}
++
++func (ibs *IntraBlockState) EvmcRawCode(addr accounts.Address) (accounts.Code, error) {
++	return ibs.getCode(addr)
+ }
+--- a/execution/stagedsync/exec3_parallel.go
++++ b/execution/stagedsync/exec3_parallel.go
+@@ -2423,6 +2423,7 @@
+ }
+ 
+ type taskVersion struct {
++	benchFrames [3]uint64
+ 	*execTask
+ 	version    state.Version
+ 	versionMap *state.VersionMap
+@@ -2455,6 +2456,10 @@
+ 	evm.Context.PostApplyMessage = nil
+ 	defer func() { evm.Context.PostApplyMessage = postApplyMessage }()
+ 
++	if ev.version.TxIndex >= 0 && !ev.Task.(*exec.TxTask).IsBlockEnd() {
++		evm.BeginFrameCount()
++		defer func() { ev.benchFrames = evm.EndFrameCount() }()
++	}
+ 	result = ev.execTask.Execute(evm, engine, genesis, ibs, stateWriter,
+ 		chainConfig, chainReader, dirs, !ev.shouldDelayFeeCalc)
+ 
+@@ -3346,6 +3351,7 @@
+ 				// progress / uncommittedGas tracking; receipt gas is fine here.
+ 				applyResult.blockGasUsed = int64(result.Receipt.GasUsed)
+ 
++				vm.PublishFrameCount(result.Task.(*taskVersion).benchFrames)
+ 				applyResult.receipt = result.Receipt
+ 				applyResult.logs = result.Receipt.Logs
+ 				pe.executedGas.Add(int64(applyResult.blockGasUsed))
+--- a/execution/protocol/txn_executor.go
++++ b/execution/protocol/txn_executor.go
+@@ -565,6 +565,7 @@
+ 			if r := recover(); r != nil {
+ 				panicErr, isError := r.(error)
+ 				if isError && errors.Is(panicErr, state.ErrDependency) {
++					st.evm.RecordDependencyAbort()
+ 					err = ErrExecAbortError{DependencyTxIndex: st.evm.IntraBlockState().DepTxIndex()}
+ 					return
+ 				}

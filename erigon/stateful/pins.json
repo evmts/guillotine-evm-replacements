@@ -1,0 +1,24 @@
+{
+  "guillotine": {
+    "repository": "https://github.com/evmts/guillotine.git",
+    "branch": "main",
+    "commit": "d2462d8c634f966bce325cf2b49dcff12a3a80f7",
+    "evmc_builder": "../../evmc/stateful/prepare.sh"
+  },
+  "erigon": {
+    "repository": "https://github.com/erigontech/erigon.git",
+    "tarball": "https://codeload.github.com/erigontech/erigon/tar.gz/0c8ba465bd6377e548dc7ab573adb43c1d6f0cd0",
+    "version": "3.8.3",
+    "commit": "0c8ba465bd6377e548dc7ab573adb43c1d6f0cd0",
+    "license": "LGPL-3.0-or-later"
+  },
+  "toolchains": {
+    "go": "1.27.4",
+    "zig": "0.17.1",
+    "llvm_pgo_bolt": "23"
+  },
+  "expb_windows": {
+    "prior_only_training": [26607930, 26608029],
+    "scored_benchmark": [26608030, 26609029]
+  }
+}

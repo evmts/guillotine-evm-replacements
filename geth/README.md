@@ -53,3 +53,8 @@ python3 geth/measure.py geth geth/upstream --suite frames \
 ```
 
 Add `--cpu <logical-cpu>` on Linux to pin both backends to the same core. The script runs the Go parity example before collecting samples.
+
+## Stateful node integration
+
+The reproducible full-node stateful integration for upstream `ethereum/go-ethereum` v1.17.11 (`8f1cb1550562e2066276b9b815af025758e03926`) lives under [stateful/](stateful/README.md) with shared C/ABI runtime files in [../go-stateful/](../go-stateful/README.md). It embeds the shared stateful EVMC v12 library ([../evmc/stateful/](../evmc/stateful/README.md)) with batched write-back, pooled 128 MiB deep-call workers, full `StateDB` journaling, rollback, and EIP-7702 delegation.
+
