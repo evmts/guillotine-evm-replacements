@@ -253,6 +253,58 @@ internal static unsafe class Stateful
                 }
                 case 19:
                     return world.IsDeadAccount(a) ? 1 : 0;
+                case 21:
+                {
+                    if (len != 41) return -1;
+                    ReadOnlySpan<byte> buf = new(data, 41);
+                    byte flags = buf[0];
+                    if ((flags & 0xC0) != 0) return -1;
+                    bool balAdd = (flags & 0x01) != 0;
+                    bool balSub = (flags & 0x02) != 0;
+                    bool nonceSet = (flags & 0x04) != 0;
+                    bool nonceInc = (flags & 0x08) != 0;
+                    bool createIfAbsent = (flags & 0x10) != 0;
+                    bool origAbsent = (flags & 0x20) != 0;
+                    if ((balAdd && balSub) || (nonceSet && nonceInc)) return -1;
+
+                    UInt256 balDelta = new(buf[1..33], true);
+                    ulong nonceVal = BinaryPrimitives.ReadUInt64BigEndian(buf[33..41]);
+                    if (origAbsent)
+                    {
+                        if (balSub || nonceInc) return -1;
+                        if (!balDelta.IsZero || nonceVal != 0)
+                        {
+                            world.CreateAccount(a, in balDelta, nonceVal);
+                            if (!balDelta.IsZero) host.Balances++;
+                        }
+                        return 1;
+                    }
+                    if (nonceInc) world.IncrementNonce(a, nonceVal, out _);
+                    else if (nonceSet) world.SetNonce(a, nonceVal);
+                    if (balAdd && !balDelta.IsZero)
+                    {
+                        host.Balances++;
+                        if (createIfAbsent) world.AddToBalanceAndCreateIfNotExists(a, in balDelta, host.Spec!, out _);
+                        else world.AddToBalance(a, in balDelta, host.Spec!, out _);
+                    }
+                    else if (balSub && !balDelta.IsZero)
+                    {
+                        host.Balances++;
+                        world.SubtractFromBalance(a, in balDelta, host.Spec!, out _);
+                    }
+                    return 1;
+                }
+                case 22:
+                {
+                    if (len < 32) return -1;
+                    Span<byte> buf = new(data, 32);
+                    UInt256 min = new(buf, true);
+                    UInt256 bal = world.GetBalance(a);
+                    bool ok = bal >= min;
+                    if (ok) world.NoteMinimumBalance(a, in min);
+                    bal.ToBigEndian(buf);
+                    return ok ? 1 : 0;
+                }
                 case 1:
                 {
                     if (!TryReadNativeAccount(world, a, out var readBalance, out var readNonce)) return 0;

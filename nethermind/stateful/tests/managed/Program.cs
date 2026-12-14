@@ -89,11 +89,19 @@ static (string Name, string Raw, string Callee)[] ParityCases()
         ("static-write", "60205f5f5f6110025afa" + report, "60095f5500"),
         ("value-call", "60205f5f5f60046110025af1" + report, "345f5260205ff3"),
         ("value-call-absent", "60205f5f5f60046110995af1" + report, ""),
+        ("value-call-insufficient", "60205f5f5f6103e76110025af1" + report, "345f5260205ff3"),
+        ("value-call-then-balance", "5f5f5f5f60046110025af150475f526110023160205260405ff3", "00"),
+        ("callcode-value", "60205f5f5f60046110025af2" + report, "345f5260205ff3"),
         ("precompile-identity", "602a5f5260205f60205f5f60045af1" + report, ""),
         ("create", "69600160005360016000f35f52600a60165ff05f5260205ff3", ""),
         ("create2", "69600160005360016000f35f526009600a60165ff55f5260205ff3", ""),
         ("transient", "602a5f5d5f5c5f5260205ff3", ""),
         ("selfdestruct", "611002ff", ""),
+        ("selfdestruct-absent", "611099ff", ""),
+        ("selfdestruct-self", "611001ff", ""),
+        ("create-selfdestruct", "63611002ff5f526004601c600af05f5260205ff3", "00"),
+        ("create-selfdestruct-self", "6130ff5f526002601e600af05f5260205ff3", ""),
+        ("create-selfdestruct-revert", invoke + report, "63611001ff5f526004601c600af0505f5ffd"),
         ("callcode", "60205f5f5f5f6110025af2" + report, "60095f5560095f5260205ff3"),
         ("delegate-code", invoke + report, "ef01000000000000000000000000000000000000001003"),
         ("delegate-code-warm", invoke + report, "ef01000000000000000000000000000000000000001003"),
@@ -218,6 +226,14 @@ static (string Json, string Root, ulong Gas, string Output) RunSingleCase(string
             world.TakeSnapshot(true));
         TransactionSubstate result = vm.ExecuteTransaction<OffFlag>(state, world, customTracer ?? NullTxTracer.Instance);
         if (result.ShouldRevert) world.Restore(state.Snapshot);
+        else if (!result.IsError && result.DestroyList is not null)
+        {
+            foreach (Address destroyed in result.DestroyList)
+            {
+                world.ClearStorage(destroyed);
+                world.DeleteAccount(destroyed);
+            }
+        }
 
         var logs = new List<string>();
         if (result.Logs is not null && !result.ShouldRevert && !result.IsError)
@@ -292,12 +308,15 @@ static void RunParityMatrix()
 
 static void RunFootprintChecks()
 {
-    // Verify REAL Nethermind FootprintRecorder does NOT mark _opaque = true on v4 operations.
+    // Verify REAL Nethermind FootprintRecorder does NOT mark _opaque = true on v4 operations,
+    // records minimal stock-equivalent preconditions, and passes end-to-end TransactionFootprint.Matches/Replay handoff.
     Type recorderType = typeof(IBlockProcessor).Assembly.GetType("Nethermind.Consensus.Processing.FootprintRecorder", throwOnError: true)!;
     FieldInfo opaqueField = recorderType.GetField("_opaque", BindingFlags.Instance | BindingFlags.NonPublic)!;
     FieldInfo accountCountField = recorderType.GetField("_accountCount", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    FieldInfo accountsArrField = recorderType.GetField("_accounts", BindingFlags.Instance | BindingFlags.NonPublic)!;
     MethodInfo startMethod = recorderType.GetMethod("Start", BindingFlags.Instance | BindingFlags.Public)!;
     MethodInfo stopMethod = recorderType.GetMethod("Stop", BindingFlags.Instance | BindingFlags.Public)!;
+    MethodInfo finishMethod = recorderType.GetMethod("Finish", BindingFlags.Instance | BindingFlags.Public)!;
     PropertyInfo outcomeProp = recorderType.GetProperty("Outcome", BindingFlags.Instance | BindingFlags.Public)!;
     PropertyInfo machineProp = recorderType.GetProperty("Machine", BindingFlags.Instance | BindingFlags.Public)!;
 
@@ -316,56 +335,64 @@ static void RunFootprintChecks()
         "create-and-call",
         "value-call",
         "value-call-absent",
+        "value-call-insufficient",
+        "value-call-then-balance",
+        "callcode-value",
+        "selfdestruct",
+        "selfdestruct-absent",
+        "selfdestruct-self",
+        "create-selfdestruct",
+        "create-selfdestruct-self",
+        "create-selfdestruct-revert",
         "token-transfer",
     ];
     var allCases = ParityCases().ToDictionary(x => x.Name);
 
-    foreach (string name in footprintCases)
+    static (WorldState World, IDisposable Scope, MemDb StateDb, MemDb CodeDb, ITrieStore Trie) CreateFixtureWorld(string name, string raw, string callee)
     {
-        var (_, raw, callee) = allCases[name];
-        using MemDb stateDb = new(), codeDb = new();
-        using ITrieStore trie = new OverlayTrieStore(stateDb, new RawTrieStore(stateDb));
-        WorldState baseWorld = new(
+        MemDb stateDb = new(), codeDb = new();
+        ITrieStore trie = new OverlayTrieStore(stateDb, new RawTrieStore(stateDb));
+        WorldState world = new(
             new TrieStoreScopeProvider(trie, codeDb, UnavailableStateHeaderProvider.Instance, NullLogManager.Instance),
             NullLogManager.Instance);
-        using IDisposable scope = baseWorld.BeginScope(IWorldState.PreGenesis);
+        IDisposable scope = world.BeginScope(IWorldState.PreGenesis);
 
         Address caller = new("0000000000000000000000000000000000001000");
         Address target = new("0000000000000000000000000000000000001001");
         Address child = new("0000000000000000000000000000000000001002");
         Address delegated = new("0000000000000000000000000000000000001003");
         byte[] code = Convert.FromHexString(raw);
-        baseWorld.CreateAccount(caller, 1_000_000, 1);
-        baseWorld.CreateAccount(target, 500, 1);
-        baseWorld.InsertCode(target, ValueKeccak.Compute(code), code, BPO2.Instance);
-        if (callee.Length > 0)
+        world.CreateAccount(caller, 1_000_000, 1);
+        world.CreateAccount(target, 500, 1);
+        world.InsertCode(target, ValueKeccak.Compute(code), code, BPO2.Instance);
+        if (callee.Length > 0 || name is "selfdestruct" or "selfdestruct-self")
         {
-            byte[] other = Convert.FromHexString(callee);
-            baseWorld.CreateAccount(child, 77, 1);
-            baseWorld.InsertCode(child, ValueKeccak.Compute(other), other, BPO2.Instance);
+            world.CreateAccount(child, 77, 1);
+            if (callee.Length > 0)
+            {
+                byte[] other = Convert.FromHexString(callee);
+                world.InsertCode(child, ValueKeccak.Compute(other), other, BPO2.Instance);
+            }
         }
         if (name.StartsWith("delegate-code") || name == "extcodehash-delegated")
         {
             byte[] impl = Convert.FromHexString("602a5f55305f5260205ff3");
-            baseWorld.CreateAccount(delegated, 0, 1);
-            baseWorld.InsertCode(delegated, ValueKeccak.Compute(impl), impl, BPO2.Instance);
+            world.CreateAccount(delegated, 0, 1);
+            world.InsertCode(delegated, ValueKeccak.Compute(impl), impl, BPO2.Instance);
         }
-        baseWorld.Set(new StorageCell(target, UInt256.Zero), 100);
-        baseWorld.Commit(BPO2.Instance);
-        baseWorld.RecalculateStateRoot();
+        world.Set(new StorageCell(target, UInt256.Zero), 100);
+        world.Commit(BPO2.Instance);
+        world.RecalculateStateRoot();
+        return (world, scope, stateDb, codeDb, trie);
+    }
 
-        IWorldState recorder = (IWorldState)Activator.CreateInstance(recorderType, baseWorld)!;
-        using EthereumVirtualMachine vm = new(new FixtureBlockhashProvider(), MainnetSpecProvider.Instance, NullLogManager.Instance);
-        machineProp.SetValue(recorder, vm);
-        startMethod.Invoke(recorder, [null, 0, CancellationToken.None]);
-        ITxTracer outcomeTracer = (ITxTracer)outcomeProp.GetValue(recorder)!;
-
-        // Touch sender nonce as Nethermind TransactionProcessor does before VM dispatch
-        _ = recorder.GetNonce(caller);
-
+    static TransactionSubstate ExecuteFixtureOnWorld(IWorldState world, byte[] code, ITxTracer tracer, EthereumVirtualMachine vm)
+    {
+        Address caller = new("0000000000000000000000000000000000001000");
+        Address target = new("0000000000000000000000000000000000001001");
         BlockHeader header = new(Keccak.Zero, Keccak.Zero, Address.Zero, UInt256.Zero, 26_607_930, 5_000_000, 1_800_000_000, []);
         vm.SetBlockExecutionContext(new BlockExecutionContext(header, BPO2.Instance));
-        vm.SetTxExecutionContext(new TxExecutionContext(caller, new EthereumCodeInfoRepository(recorder), null, 0));
+        vm.SetTxExecutionContext(new TxExecutionContext(caller, new EthereumCodeInfoRepository(world), null, 0));
         CodeInfo codeInfo = new(code);
         using ExecutionEnvironment env = ExecutionEnvironment.Rent(codeInfo, target, caller, target, 0, UInt256.Zero, ReadOnlyMemory<byte>.Empty);
         using StackAccessTracker tracker = new();
@@ -373,18 +400,193 @@ static void RunFootprintChecks()
         tracker.WarmUp(target);
         tracker.WarmUp(Address.Zero);
         using VmState<EthereumGasPolicy> state = VmState<EthereumGasPolicy>.RentTopLevel(
-            EthereumGasPolicy.FromULong(5_000_000), ExecutionType.TRANSACTION, env, tracker, recorder.TakeSnapshot());
-        TransactionSubstate sub = vm.ExecuteTransaction<OffFlag>(state, recorder, outcomeTracer);
-        if (sub.ShouldRevert) recorder.Restore(state.Snapshot);
-        stopMethod.Invoke(recorder, null);
-
-        bool opaque = (bool)opaqueField.GetValue(recorder)!;
-        int accCount = (int)accountCountField.GetValue(recorder)!;
-        if (opaque)
-            throw new InvalidOperationException($"FootprintRecorder became _opaque=true on case '{name}'!");
-        Console.WriteLine($"PASS footprint [{name}]: opaque=false, accounts={accCount}, revert={sub.ShouldRevert}, err={sub.IsError}");
+            EthereumGasPolicy.FromULong(5_000_000), ExecutionType.TRANSACTION, env, tracker, world.TakeSnapshot());
+        TransactionSubstate sub = vm.ExecuteTransaction<OffFlag>(state, world, tracer);
+        if (sub.ShouldRevert) world.Restore(state.Snapshot);
+        else if (!sub.IsError && sub.DestroyList is not null)
+        {
+            foreach (Address destroyed in sub.DestroyList)
+            {
+                world.ClearStorage(destroyed);
+                world.DeleteAccount(destroyed);
+            }
+        }
+        return sub;
     }
-    Console.WriteLine($"ALL {footprintCases.Length} REAL FootprintRecorder NON-OPAQUE CHECKS PASSED!");
+
+    foreach (string name in footprintCases)
+    {
+        var (_, raw, callee) = allCases[name];
+        var (baseWorld, scope, stateDb, codeDb, trie) = CreateFixtureWorld(name, raw, callee);
+        try
+        {
+            Address caller = new("0000000000000000000000000000000000001000");
+            byte[] code = Convert.FromHexString(raw);
+
+            IWorldState recorder = (IWorldState)Activator.CreateInstance(recorderType, baseWorld)!;
+            using EthereumVirtualMachine vm = new(new FixtureBlockhashProvider(), MainnetSpecProvider.Instance, NullLogManager.Instance);
+            machineProp.SetValue(recorder, vm);
+            startMethod.Invoke(recorder, [null, 0, CancellationToken.None]);
+            ITxTracer outcomeTracer = (ITxTracer)outcomeProp.GetValue(recorder)!;
+
+            // Touch sender nonce as Nethermind TransactionProcessor does before VM dispatch
+            _ = recorder.GetNonce(caller);
+            _ = ExecuteFixtureOnWorld(recorder, code, outcomeTracer, vm);
+            stopMethod.Invoke(recorder, null);
+
+            bool opaque = (bool)opaqueField.GetValue(recorder)!;
+            int accCount = (int)accountCountField.GetValue(recorder)!;
+            if (opaque)
+                throw new InvalidOperationException($"FootprintRecorder became _opaque=true on case '{name}'!");
+
+            Array accArr = (Array)accountsArrField.GetValue(recorder)!;
+            var byTail = new Dictionary<string, (string Fields, int Bvr, UInt256 MinBal)>();
+            var summary = new List<string>();
+            for (int i = 0; i < accCount; i++)
+            {
+                object entry = accArr.GetValue(i)!;
+                Type et = entry.GetType();
+                string tail = et.GetField("Address")!.GetValue(entry)!.ToString()![^4..];
+                string fields = et.GetField("Fields")!.GetValue(entry)!.ToString()!;
+                int bvr = (int)et.GetField("BalanceValueReads")!.GetValue(entry)!;
+                UInt256 minBal = (UInt256)et.GetField("MinimumBalance")!.GetValue(entry)!;
+                byTail[tail] = (fields, bvr, minBal);
+                summary.Add($"{tail}[{fields},bvr={bvr},min={minBal}]");
+            }
+            summary.Sort();
+
+            // Strict precondition checks matching stock Nethermind FootprintRecorder
+            if (name is "value-call" or "value-call-absent")
+            {
+                if (!byTail.TryGetValue("1001", out var s1) || s1.Bvr != 0 || s1.MinBal != 4 || s1.Fields.Contains("Nonce"))
+                    throw new InvalidOperationException($"[{name}] Expected 1001 bvr=0, min=4, no Nonce; got {s1}");
+                string recip = name == "value-call" ? "1002" : "1099";
+                if (!byTail.TryGetValue(recip, out var r1) || r1.Bvr != 0 || r1.Fields.Contains("Balance") || r1.Fields.Contains("Nonce") || r1.Fields.Contains("Existence"))
+                    throw new InvalidOperationException($"[{name}] Expected {recip} without Balance/Nonce/Existence; got {r1}");
+            }
+            if (name == "callcode-value")
+            {
+                if (!byTail.TryGetValue("1001", out var s1) || s1.Bvr != 0 || s1.MinBal != 4 || s1.Fields.Contains("Nonce"))
+                    throw new InvalidOperationException($"[{name}] Expected 1001 bvr=0, min=4, no Nonce; got {s1}");
+            }
+            if (name is "selfdestruct" or "selfdestruct-absent")
+            {
+                string recip = name == "selfdestruct" ? "1002" : "1099";
+                if (!byTail.TryGetValue(recip, out var r1) || r1.Bvr != 0 || r1.Fields.Contains("Balance") || r1.Fields.Contains("Nonce"))
+                    throw new InvalidOperationException($"[{name}] Expected {recip} without Balance/Nonce; got {r1}");
+            }
+            Console.WriteLine($"PASS footprint [{name}]: opaque=false, accounts={accCount} ({string.Join(" ", summary)})");
+        }
+        finally
+        {
+            scope.Dispose();
+            trie.Dispose();
+            stateDb.Dispose();
+            codeDb.Dispose();
+        }
+    }
+
+    // End-to-end TransactionFootprint.Matches + Replay handoff verification
+    object RecordFootprint(string caseName)
+    {
+        var (_, raw, callee) = allCases[caseName];
+        var (baseWorld, scope, stateDb, codeDb, trie) = CreateFixtureWorld(caseName, raw, callee);
+        try
+        {
+            Address caller = new("0000000000000000000000000000000000001000");
+            Address target = new("0000000000000000000000000000000000001001");
+            byte[] code = Convert.FromHexString(raw);
+            IWorldState recorder = (IWorldState)Activator.CreateInstance(recorderType, baseWorld)!;
+            using EthereumVirtualMachine vm = new(new FixtureBlockhashProvider(), MainnetSpecProvider.Instance, NullLogManager.Instance);
+            machineProp.SetValue(recorder, vm);
+            startMethod.Invoke(recorder, [null, 0, CancellationToken.None]);
+            ITxTracer outcomeTracer = (ITxTracer)outcomeProp.GetValue(recorder)!;
+            _ = recorder.GetNonce(caller);
+            TransactionSubstate sub = ExecuteFixtureOnWorld(recorder, code, outcomeTracer, vm);
+            outcomeTracer.MarkAsSuccess(target, default, sub.Output.ToArray(), sub.Logs?.ToArray() ?? []);
+            stopMethod.Invoke(recorder, null);
+            Transaction tx = new() { SenderAddress = caller, To = target, Nonce = 1, GasLimit = 5_000_000 };
+            object? fp = finishMethod.Invoke(recorder, [tx, TransactionResult.Ok, false]);
+            if (fp is null) throw new InvalidOperationException($"FootprintRecorder.Finish returned null for '{caseName}'!");
+            return fp;
+        }
+        finally
+        {
+            scope.Dispose();
+            trie.Dispose();
+            stateDb.Dispose();
+            codeDb.Dispose();
+        }
+    }
+
+    void VerifyHandoff(string caseName, string scenario, Action<WorldState> priorTxMutation, bool expectMatch)
+    {
+        var (_, raw, callee) = allCases[caseName];
+        object fp = RecordFootprint(caseName);
+        Type fpType = fp.GetType();
+        MethodInfo matchesMethod = fpType.GetMethod("Matches", BindingFlags.Instance | BindingFlags.Public)!;
+        MethodInfo replayMethod = fpType.GetMethod("Replay", BindingFlags.Instance | BindingFlags.Public)!;
+
+        var (replayWorld, scope1, sdb1, cdb1, trie1) = CreateFixtureWorld(caseName, raw, callee);
+        var (canonWorld, scope2, sdb2, cdb2, trie2) = CreateFixtureWorld(caseName, raw, callee);
+        try
+        {
+            priorTxMutation(replayWorld);
+            replayWorld.Commit(BPO2.Instance);
+            replayWorld.RecalculateStateRoot();
+
+            bool matched = (bool)matchesMethod.Invoke(fp, [replayWorld])!;
+            if (matched != expectMatch)
+                throw new InvalidOperationException($"Handoff [{caseName}/{scenario}]: expected Matches={expectMatch}, got {matched}!");
+
+            if (expectMatch)
+            {
+                replayMethod.Invoke(fp, [replayWorld, BPO2.Instance]);
+                replayWorld.Commit(BPO2.Instance);
+                replayWorld.RecalculateStateRoot();
+
+                priorTxMutation(canonWorld);
+                canonWorld.Commit(BPO2.Instance);
+                canonWorld.RecalculateStateRoot();
+                using EthereumVirtualMachine vm = new(new FixtureBlockhashProvider(), MainnetSpecProvider.Instance, NullLogManager.Instance);
+                _ = ExecuteFixtureOnWorld(canonWorld, Convert.FromHexString(raw), NullTxTracer.Instance, vm);
+                canonWorld.Commit(BPO2.Instance);
+                canonWorld.RecalculateStateRoot();
+
+                if (replayWorld.StateRoot != canonWorld.StateRoot)
+                    throw new InvalidOperationException($"Handoff [{caseName}/{scenario}]: Replay StateRoot {replayWorld.StateRoot} != canonical {canonWorld.StateRoot}!");
+            }
+            Console.WriteLine($"PASS handoff [{caseName} / {scenario}]: Matches={matched}" + (expectMatch ? " & Replay StateRoot == canonical" : " (soundly rejected)"));
+        }
+        finally
+        {
+            scope1.Dispose(); trie1.Dispose(); sdb1.Dispose(); cdb1.Dispose();
+            scope2.Dispose(); trie2.Dispose(); sdb2.Dispose(); cdb2.Dispose();
+        }
+    }
+
+    Address a1001 = new("0000000000000000000000000000000000001001");
+    Address a1002 = new("0000000000000000000000000000000000001002");
+    Address a1099 = new("0000000000000000000000000000000000001099");
+
+    // 1. Concurrent credits to BOTH sender (+50) and recipient (+100) -> Matches=true & Replay == canonical!
+    VerifyHandoff("value-call", "concurrent-sender+recipient-credits", w => { w.AddToBalance(a1001, 50, BPO2.Instance); w.AddToBalance(a1002, 100, BPO2.Instance); }, expectMatch: true);
+    // 2. Sender drained below MinimumBalance (500 - 497 = 3 < 4) -> Matches=false!
+    VerifyHandoff("value-call", "sender-drained-below-min", w => w.SubtractFromBalance(a1001, 497, BPO2.Instance), expectMatch: false);
+    // 3. Failed value call (500 < 999) when prior tx funds sender (+600 -> 1100 >= 999) -> Matches=false!
+    VerifyHandoff("value-call-insufficient", "sender-funded-above-value", w => w.AddToBalance(a1001, 600, BPO2.Instance), expectMatch: false);
+    // 4. Value call followed by SELFBALANCE/BALANCE read -> prior tx credit to sender invalidates exact Balance -> Matches=false!
+    VerifyHandoff("value-call-then-balance", "exact-balance-read-after-op22", w => w.AddToBalance(a1001, 50, BPO2.Instance), expectMatch: false);
+    // 5. Explicit BALANCE(1002) read -> prior tx credit to 1002 invalidates -> Matches=false!
+    VerifyHandoff("balance-read", "exact-balance-read", w => w.AddToBalance(a1002, 100, BPO2.Instance), expectMatch: false);
+    // 6. Value call to absent 1099 -> prior tx makes 1099 alive -> Matches=false (25k new-account gas changes)!
+    VerifyHandoff("value-call-absent", "absent-recipient-made-alive", w => w.CreateAccount(a1099, 10), expectMatch: false);
+    // 7. EIP-6780 SELFDESTRUCT(1002): prior tx credits recipient 1002 (+100) -> Matches=true & Replay == canonical!
+    VerifyHandoff("selfdestruct", "recipient-credit", w => w.AddToBalance(a1002, 100, BPO2.Instance), expectMatch: true);
+    // 8. EIP-6780 SELFDESTRUCT(1002): prior tx credits sender 1001 (+10) -> Matches=false (swept amount changed)!
+    VerifyHandoff("selfdestruct", "sender-credit-invalidates", w => w.AddToBalance(a1001, 10, BPO2.Instance), expectMatch: false);
+
+    Console.WriteLine($"ALL {footprintCases.Length} REAL FootprintRecorder NON-OPAQUE + 8 HANDOFF CHECKS PASSED!");
 }
 
 static void RunCancellationChecks()

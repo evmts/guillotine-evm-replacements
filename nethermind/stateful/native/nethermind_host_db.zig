@@ -394,11 +394,69 @@ pub const WorkerCodeStore = struct {
 /// Read-through caching database backed by a `GuillotineHostVTable` / direct host callback.
 pub const NethermindHostDb = struct {
     pub const Error = Database.Error;
+    pub const TransferError = Error || error{ InsufficientBalance, BalanceOverflow };
     /// Every bytecode slice served by `NethermindHostDb` (`WorkerCodeStore` or `inner`)
     /// carries `code_pad.len` trailing zero bytes so Tier 0 avoids per-frame copies.
     pub const code_has_stop_sentinel = true;
     pub const StorageBackend = Database;
     pub const CodeStore = WorkerCodeStore;
+
+    /// Signed 257-bit net balance delta for an account not yet hydrated in `loaded_accounts`.
+    /// Strict invariant: `loaded_accounts` and `pending_balances` are always disjoint.
+    pub const PendingBalance = struct {
+        magnitude: u256 = 0,
+        negative: bool = false,
+
+        pub inline fn isZero(self: PendingBalance) bool {
+            return self.magnitude == 0;
+        }
+
+        pub fn addCredit(self: PendingBalance, value: u256) error{BalanceOverflow}!PendingBalance {
+            if (value == 0) return self;
+            if (!self.negative) {
+                const sum = std.math.add(u256, self.magnitude, value) catch return error.BalanceOverflow;
+                return .{ .magnitude = sum, .negative = false };
+            }
+            if (value >= self.magnitude) {
+                return .{ .magnitude = value - self.magnitude, .negative = false };
+            }
+            return .{ .magnitude = self.magnitude - value, .negative = true };
+        }
+
+        pub fn addDebit(self: PendingBalance, value: u256) error{InsufficientBalance}!PendingBalance {
+            if (value == 0) return self;
+            if (self.negative) {
+                const sum = std.math.add(u256, self.magnitude, value) catch return error.InsufficientBalance;
+                return .{ .magnitude = sum, .negative = true };
+            }
+            if (self.magnitude >= value) {
+                return .{ .magnitude = self.magnitude - value, .negative = false };
+            }
+            return .{ .magnitude = value - self.magnitude, .negative = true };
+        }
+
+        pub fn minBaseNeededForDebit(self: PendingBalance, value: u256) error{InsufficientBalance}!u256 {
+            if (value == 0) return 0;
+            if (!self.negative) {
+                return if (self.magnitude >= value) 0 else value - self.magnitude;
+            }
+            return std.math.add(u256, self.magnitude, value) catch return error.InsufficientBalance;
+        }
+
+        pub fn applyToBase(self: PendingBalance, base: u256) error{ InsufficientBalance, BalanceOverflow }!u256 {
+            if (self.magnitude == 0) return base;
+            if (self.negative) {
+                if (base < self.magnitude) return error.InsufficientBalance;
+                return base - self.magnitude;
+            }
+            return std.math.add(u256, base, self.magnitude) catch return error.BalanceOverflow;
+        }
+    };
+
+    const PendingBalanceUndo = struct {
+        address: [20]u8,
+        prev: ?PendingBalance,
+    };
 
     pub inline fn storageBackend(self: *NethermindHostDb) *Database {
         return &self.inner;
@@ -420,15 +478,22 @@ pub const NethermindHostDb = struct {
 
     /// Immutable pre-tx host observations scoped to a single direct root view.
     /// Never mutated by local overlay writes; cleared completely on `discard_ephemeral_view`.
+    /// Note: `has_balance` is set ONLY when an exact balance precondition was recorded
+    /// (`op 1`, `op 18`, `op 19` dead, or failed `op 22`), whereas `has_min_balance` tracks
+    /// the host balance learned from `op 22` alongside `noted_min_balance` so subsequent
+    /// `BALANCE` reads still record exact `AccountFields.Balance` in `FootprintRecorder`.
     const HostAccountCache = struct {
         has_meta: bool = false,
         has_balance: bool = false,
+        has_min_balance: bool = false,
         has_dead: bool = false,
         has_code: bool = false,
         has_code_bytes: bool = false,
         exists: bool = false,
         is_dead: bool = false,
         balance: u256 = 0,
+        known_host_balance: u256 = 0,
+        noted_min_balance: u256 = 0,
         nonce: u64 = 0,
         code_hash: [32]u8 = ZERO_CODE_HASH,
         code_bytes: []const u8 = &.{},
@@ -483,6 +548,7 @@ pub const NethermindHostDb = struct {
 
     loaded_accounts: std.HashMap([20]u8, LoadedAccount, ArrayHashContext, std.hash_map.default_max_load_percentage),
     loaded_storage: std.AutoHashMap(SlotKey, LoadedSlot),
+    pending_balances: std.array_hash_map.Auto([20]u8, PendingBalance) = .empty,
     host_inline: [8]HostInlineEntry = undefined,
     host_inline_len: u8 = 0,
     host_cache: std.HashMap([20]u8, HostAccountCache, ArrayHashContext, std.hash_map.default_max_load_percentage),
@@ -491,6 +557,7 @@ pub const NethermindHostDb = struct {
     loaded_storage_log: std.ArrayList(struct { slot: SlotKey, original: u256 }) = .empty,
     dirty_account_log: std.ArrayList([20]u8) = .empty,
     dirty_storage_log: std.ArrayList(SlotKey) = .empty,
+    pending_balance_undo: std.ArrayList(PendingBalanceUndo) = .empty,
     storage_written: bool = false,
     storage_cleared: bool = false,
 
@@ -509,6 +576,7 @@ pub const NethermindHostDb = struct {
         stor_len: usize,
         dirty_acc_len: usize,
         dirty_stor_len: usize,
+        pending_undo_len: usize,
         storage_cleared: bool,
     };
 
@@ -516,10 +584,12 @@ pub const NethermindHostDb = struct {
         root_empty: bool,
         accounts: ?std.HashMap([20]u8, LoadedAccount, ArrayHashContext, std.hash_map.default_max_load_percentage),
         storage: ?std.AutoHashMap(SlotKey, LoadedSlot),
+        pending: ?std.array_hash_map.Auto([20]u8, PendingBalance),
         acc_log_len: usize,
         stor_log_len: usize,
         dirty_acc_len: usize,
         dirty_stor_len: usize,
+        pending_undo_len: usize,
         snap_len: usize,
         storage_written: bool,
         storage_cleared: bool,
@@ -534,6 +604,7 @@ pub const NethermindHostDb = struct {
             .code_store = WorkerCodeStore.init(allocator),
             .loaded_accounts = std.HashMap([20]u8, LoadedAccount, ArrayHashContext, load).init(allocator),
             .loaded_storage = std.AutoHashMap(SlotKey, LoadedSlot).init(allocator),
+            .pending_balances = .empty,
             .host_cache = std.HashMap([20]u8, HostAccountCache, ArrayHashContext, load).init(allocator),
         };
     }
@@ -546,8 +617,10 @@ pub const NethermindHostDb = struct {
         self.loaded_storage_log.deinit(self.inner.allocator);
         self.dirty_account_log.deinit(self.inner.allocator);
         self.dirty_storage_log.deinit(self.inner.allocator);
+        self.pending_balance_undo.deinit(self.inner.allocator);
         self.loaded_accounts.deinit();
         self.loaded_storage.deinit();
+        self.pending_balances.deinit(self.inner.allocator);
         self.host_cache.deinit();
         self.code_store.deinit();
         self.inner.deinit();
@@ -557,7 +630,8 @@ pub const NethermindHostDb = struct {
         try self.views.ensureUnusedCapacity(self.inner.allocator, 1);
         const is_root_empty = self.views.items.len == 0 and
             self.loaded_accounts.count() == 0 and
-            self.loaded_storage.count() == 0;
+            self.loaded_storage.count() == 0 and
+            self.pending_balances.count() == 0;
         if (is_root_empty) {
             try self.inner.begin_ephemeral_view();
             self.hot_code_valid = 0;
@@ -565,10 +639,12 @@ pub const NethermindHostDb = struct {
                 .root_empty = true,
                 .accounts = null,
                 .storage = null,
+                .pending = null,
                 .acc_log_len = 0,
                 .stor_log_len = 0,
                 .dirty_acc_len = 0,
                 .dirty_stor_len = 0,
+                .pending_undo_len = 0,
                 .snap_len = self.snap_marks.items.len,
                 .storage_written = false,
                 .storage_cleared = false,
@@ -579,16 +655,20 @@ pub const NethermindHostDb = struct {
         errdefer accounts.deinit();
         var storage = try self.loaded_storage.clone();
         errdefer storage.deinit();
+        var pending = try self.pending_balances.clone(self.inner.allocator);
+        errdefer pending.deinit(self.inner.allocator);
         try self.inner.begin_ephemeral_view();
         self.hot_code_valid = 0;
         self.views.appendAssumeCapacity(.{
             .root_empty = false,
             .accounts = accounts,
             .storage = storage,
+            .pending = pending,
             .acc_log_len = self.loaded_account_log.items.len,
             .stor_log_len = self.loaded_storage_log.items.len,
             .dirty_acc_len = self.dirty_account_log.items.len,
             .dirty_stor_len = self.dirty_storage_log.items.len,
+            .pending_undo_len = self.pending_balance_undo.items.len,
             .snap_len = self.snap_marks.items.len,
             .storage_written = self.storage_written,
             .storage_cleared = self.storage_cleared,
@@ -611,6 +691,11 @@ pub const NethermindHostDb = struct {
             } else if (self.loaded_storage.count() != 0) {
                 self.loaded_storage.clearRetainingCapacity();
             }
+            if (self.pending_balances.capacity() > 1024) {
+                self.pending_balances.clearAndFree(self.inner.allocator);
+            } else if (self.pending_balances.count() != 0) {
+                self.pending_balances.clearRetainingCapacity();
+            }
             if (self.host_cache.capacity() > 1024) {
                 self.host_cache.clearAndFree();
             } else if (self.host_cache.count() != 0) {
@@ -620,18 +705,22 @@ pub const NethermindHostDb = struct {
             self.loaded_storage_log.clearRetainingCapacity();
             self.dirty_account_log.clearRetainingCapacity();
             self.dirty_storage_log.clearRetainingCapacity();
+            self.pending_balance_undo.clearRetainingCapacity();
             self.snap_marks.shrinkRetainingCapacity(saved.snap_len);
             self.storage_written = false;
             self.storage_cleared = false;
         } else {
             self.loaded_accounts.deinit();
             self.loaded_storage.deinit();
+            self.pending_balances.deinit(self.inner.allocator);
             self.loaded_accounts = saved.accounts.?;
             self.loaded_storage = saved.storage.?;
+            self.pending_balances = saved.pending.?;
             self.loaded_account_log.shrinkRetainingCapacity(saved.acc_log_len);
             self.loaded_storage_log.shrinkRetainingCapacity(saved.stor_log_len);
             self.dirty_account_log.shrinkRetainingCapacity(saved.dirty_acc_len);
             self.dirty_storage_log.shrinkRetainingCapacity(saved.dirty_stor_len);
+            self.pending_balance_undo.shrinkRetainingCapacity(saved.pending_undo_len);
             self.snap_marks.shrinkRetainingCapacity(saved.snap_len);
             self.storage_written = saved.storage_written;
             self.storage_cleared = saved.storage_cleared;
@@ -772,12 +861,28 @@ pub const NethermindHostDb = struct {
         }
     }
 
+    fn setPendingBalance(self: *NethermindHostDb, address: [20]u8, next: ?PendingBalance) Error!void {
+        const prev = self.pending_balances.get(address);
+        if (self.snap_marks.items.len > 0) {
+            try self.pending_balance_undo.append(self.inner.allocator, .{
+                .address = address,
+                .prev = prev,
+            });
+        }
+        if (next) |val| {
+            try self.pending_balances.put(self.inner.allocator, address, val);
+        } else {
+            _ = self.pending_balances.orderedRemove(address);
+        }
+    }
+
     fn rollbackLoadedTo(self: *NethermindHostDb, mark: SnapMark) void {
         self.hot_code_valid = 0;
         invariant.assert(mark.acc_len <= self.loaded_account_log.items.len, "NethermindHostDb: account mark beyond log");
         invariant.assert(mark.stor_len <= self.loaded_storage_log.items.len, "NethermindHostDb: storage mark beyond log");
         invariant.assert(mark.dirty_acc_len <= self.dirty_account_log.items.len, "NethermindHostDb: dirty account mark beyond log");
         invariant.assert(mark.dirty_stor_len <= self.dirty_storage_log.items.len, "NethermindHostDb: dirty storage mark beyond log");
+        invariant.assert(mark.pending_undo_len <= self.pending_balance_undo.items.len, "NethermindHostDb: pending balance mark beyond log");
 
         while (self.dirty_account_log.items.len > mark.dirty_acc_len) {
             const addr = self.dirty_account_log.pop().?;
@@ -792,6 +897,18 @@ pub const NethermindHostDb = struct {
         }
         while (self.loaded_storage_log.items.len > mark.stor_len) {
             _ = self.loaded_storage.remove(self.loaded_storage_log.pop().?.slot);
+        }
+        while (self.pending_balance_undo.items.len > mark.pending_undo_len) {
+            const undo = self.pending_balance_undo.pop().?;
+            if (undo.prev) |prev| {
+                // Restoring a previous entry can re-insert an address that was materialized
+                // and removed inside the reverted snapshot.
+                self.pending_balances.put(self.inner.allocator, undo.address, prev) catch {
+                    self.recordFailure(error.OutOfMemory);
+                };
+            } else {
+                _ = self.pending_balances.orderedRemove(undo.address);
+            }
         }
         self.storage_cleared = mark.storage_cleared;
         if (self.dirty_storage_log.items.len == 0 and !self.storage_cleared) {
@@ -1104,32 +1221,176 @@ pub const NethermindHostDb = struct {
     // Lazy Split Operations (Called by EVM Handlers & JIT Bridge)
     // =========================================================================
 
+    /// Ensure pre-tx host balance of `address` is at least `min_needed` via v4 `op 22`
+    /// (`CheckAndNoteMinimumBalance`), recording only `MinimumBalance` in `FootprintRecorder`
+    /// when sufficient and keeping exact `Balance` when insufficient.
+    fn ensureMinBalanceHost(self: *NethermindHostDb, address: [20]u8, min_needed: u256) TransferError!void {
+        if (min_needed == 0) return;
+        if (self.findHostCache(address)) |cached| {
+            if (cached.has_balance) {
+                if (cached.balance < min_needed) return error.InsufficientBalance;
+                return;
+            }
+            if (cached.has_min_balance and min_needed <= cached.noted_min_balance) {
+                return;
+            }
+        }
+        const extra = self.host_extra orelse return self.noteFailure(error.DatabaseCorrupted);
+        var buf: [32]u8 = undefined;
+        std.mem.writeInt(u256, &buf, min_needed, .big);
+        const rc = extra(self.user_ctx, 22, &address, null, &buf, 32);
+        if (rc < 0) return self.noteFailure(error.DatabaseCorrupted);
+        const host_bal = std.mem.readInt(u256, &buf, .big);
+        const cached = try self.hostCacheEntry(address);
+        cached.has_min_balance = true;
+        cached.known_host_balance = host_bal;
+        if (host_bal < min_needed or rc == 0) {
+            // op 22 did not call NoteMinimumBalance, so FootprintRecorder retains exact Balance.
+            cached.has_balance = true;
+            cached.balance = host_bal;
+            if (host_bal != 0) {
+                cached.has_dead = true;
+                cached.is_dead = false;
+            }
+            return error.InsufficientBalance;
+        }
+        if (min_needed > cached.noted_min_balance) cached.noted_min_balance = min_needed;
+        // `min_needed > 0` and `host_bal >= min_needed` guarantees non-dead in every matching replay.
+        cached.has_dead = true;
+        cached.is_dead = false;
+    }
+
+    /// Check whether `address` currently has at least `value` balance without recording
+    /// exact `AccountFields.Balance` when sufficient (v4 `op 22`, used by CALLCODE).
+    pub fn hasAtLeastBalanceHost(self: *NethermindHostDb, address: [20]u8, value: u256) Error!bool {
+        if (value == 0) return true;
+        if (self.loaded_accounts.count() != 0 and self.loaded_accounts.contains(address)) {
+            const acc = (try self.inner.get_account(address)) orelse return false;
+            return acc.balance >= value;
+        }
+        if (self.direct_root and self.host_v4_ops) {
+            const cur = if (self.pending_balances.count() != 0)
+                (self.pending_balances.get(address) orelse PendingBalance{})
+            else
+                PendingBalance{};
+            const min_needed = cur.minBaseNeededForDebit(value) catch return false;
+            if (min_needed == 0) return true;
+            self.ensureMinBalanceHost(address, min_needed) catch |err| switch (err) {
+                error.InsufficientBalance => return false,
+                error.BalanceOverflow => return false,
+                else => |db_err| return db_err,
+            };
+            return true;
+        }
+        const bal = try self.readBalanceOnly(address);
+        return bal >= value;
+    }
+
+    /// Lazy v4 value transfer for `CALL`/`CREATE` (`!bypass`): checks sender sufficiency via
+    /// `op 22` (`MinimumBalance`) and records signed balance deltas without hydrating sender
+    /// or recipient accounts or recording spurious `Balance`/`Nonce` preconditions.
+    /// Returns `true` if handled via the lazy v4 path, or `false` to fall back to the
+    /// standard `get_account` path (v3 or non-direct root).
+    pub fn transferValueHost(self: *NethermindHostDb, from: [20]u8, to: [20]u8, value: u256) TransferError!bool {
+        if (!self.direct_root or !self.host_v4_ops) return false;
+        if (value == 0) return true;
+
+        const from_loaded = self.loaded_accounts.count() != 0 and self.loaded_accounts.contains(from);
+        var from_cur_pending: PendingBalance = .{};
+        if (from_loaded) {
+            const from_acc = (try self.inner.get_account(from)) orelse Account.zero();
+            if (from_acc.balance < value) return error.InsufficientBalance;
+        } else {
+            if (self.pending_balances.count() != 0) {
+                from_cur_pending = self.pending_balances.get(from) orelse PendingBalance{};
+            }
+            const min_needed = try from_cur_pending.minBaseNeededForDebit(value);
+            try self.ensureMinBalanceHost(from, min_needed);
+        }
+
+        if (slot_key.bytesEqual(20, &from, &to)) return true;
+
+        const to_loaded = self.loaded_accounts.count() != 0 and self.loaded_accounts.contains(to);
+        var to_credited_loaded: u256 = 0;
+        var to_next_pending: PendingBalance = .{};
+        if (to_loaded) {
+            const to_acc = (try self.inner.get_account(to)) orelse Account.zero();
+            to_credited_loaded = std.math.add(u256, to_acc.balance, value) catch return error.BalanceOverflow;
+        } else {
+            const to_cur = if (self.pending_balances.count() != 0)
+                (self.pending_balances.get(to) orelse PendingBalance{})
+            else
+                PendingBalance{};
+            to_next_pending = try to_cur.addCredit(value);
+            // If pre-tx host balance of `to` is already cached, validate overflow eagerly.
+            if (self.findHostCache(to)) |cached| {
+                if (cached.has_balance) {
+                    _ = try to_next_pending.applyToBase(cached.balance);
+                } else if (cached.has_min_balance) {
+                    _ = try to_next_pending.applyToBase(cached.known_host_balance);
+                }
+            }
+        }
+
+        // Pre-validate debit before mutating either side.
+        const from_next_pending = if (!from_loaded) try from_cur_pending.addDebit(value) else PendingBalance{};
+
+        // Apply `from` debit.
+        if (from_loaded) {
+            var from_acc = (try self.inner.get_account(from)) orelse Account.zero();
+            from_acc.balance -= value;
+            try self.markAccountDirty(from, self.loaded_accounts.getPtr(from).?);
+            try self.inner.set_account(from, from_acc);
+        } else {
+            try self.setPendingBalance(from, if (from_next_pending.isZero()) null else from_next_pending);
+        }
+
+        // Apply `to` credit.
+        if (to_loaded) {
+            var to_acc = (try self.inner.get_account(to)) orelse Account.zero();
+            to_acc.balance = to_credited_loaded;
+            try self.markAccountDirty(to, self.loaded_accounts.getPtr(to).?);
+            try self.inner.set_account(to, to_acc);
+        } else {
+            try self.setPendingBalance(to, if (to_next_pending.isZero()) null else to_next_pending);
+        }
+        return true;
+    }
+
     /// Read balance without importing code or touching nonce/existence in v4.
     pub fn readBalanceOnly(self: *NethermindHostDb, address: [20]u8) Error!u256 {
         if (!self.direct_root) return self.get_balance(address);
         if (self.loaded_accounts.count() != 0 and self.loaded_accounts.contains(address)) {
             return (try self.inner.get_account(address) orelse return 0).balance;
         }
-        if (self.findHostCache(address)) |cached| {
-            if (cached.has_balance) return cached.balance;
-        }
-        if (self.host_v4_ops) {
-            const extra = self.host_extra orelse return self.noteFailure(error.DatabaseCorrupted);
-            var bal_be: [32]u8 = @splat(0);
-            const rc = extra(self.user_ctx, 18, &address, null, &bal_be, 32);
-            if (rc < 0) return self.noteFailure(error.DatabaseCorrupted);
-            const val = std.mem.readInt(u256, &bal_be, .big);
-            const cached = try self.hostCacheEntry(address);
-            cached.has_balance = true;
-            cached.balance = val;
-            if (val != 0) {
-                cached.has_dead = true;
-                cached.is_dead = false;
+        const base: u256 = blk: {
+            if (self.findHostCache(address)) |cached| {
+                if (cached.has_balance) break :blk cached.balance;
             }
-            return val;
+            if (self.host_v4_ops) {
+                const extra = self.host_extra orelse return self.noteFailure(error.DatabaseCorrupted);
+                var bal_be: [32]u8 = @splat(0);
+                const rc = extra(self.user_ctx, 18, &address, null, &bal_be, 32);
+                if (rc < 0) return self.noteFailure(error.DatabaseCorrupted);
+                const val = std.mem.readInt(u256, &bal_be, .big);
+                const cached = try self.hostCacheEntry(address);
+                cached.has_balance = true;
+                cached.balance = val;
+                if (val != 0) {
+                    cached.has_dead = true;
+                    cached.is_dead = false;
+                }
+                break :blk val;
+            }
+            const raw = try self.fetchHostMeta(address);
+            break :blk if (raw.exists) std.mem.readInt(u256, &raw.balance, .big) else 0;
+        };
+        if (self.pending_balances.count() != 0) {
+            if (self.pending_balances.get(address)) |p| {
+                return p.applyToBase(base) catch return self.noteFailure(error.DatabaseCorrupted);
+            }
         }
-        const raw = try self.fetchHostMeta(address);
-        return if (raw.exists) std.mem.readInt(u256, &raw.balance, .big) else 0;
+        return base;
     }
 
     /// EIP-161 liveness check without importing code or fetching balance/nonce in v4.
@@ -1137,6 +1398,23 @@ pub const NethermindHostDb = struct {
         if (self.loaded_accounts.count() != 0 and self.loaded_accounts.contains(address)) {
             const acc = try self.inner.get_account(address);
             return if (acc) |existing| existing.is_empty() else true;
+        }
+        if (self.pending_balances.count() != 0) {
+            if (self.pending_balances.get(address)) |p| {
+                if (!p.isZero()) {
+                    if (!p.negative) return false;
+                    // Any account with non-empty code is never EIP-161 empty regardless of debits.
+                    if (self.direct_root and self.host_v4_ops) {
+                        const code_hash = try self.fetchHostCodeHash(address);
+                        if (Account.is_code_hash_present(code_hash)) return false;
+                    }
+                    // A net debit on a codeless account may have lowered its balance to zero;
+                    // materialize so liveness and FootprintRecorder preconditions are exact.
+                    try self.ensureAccountLoaded(address);
+                    const acc = try self.inner.get_account(address);
+                    return if (acc) |existing| existing.is_empty() else true;
+                }
+            }
         }
         if (!self.direct_root) {
             const acc = try self.get_account(address);
@@ -1344,14 +1622,64 @@ pub const NethermindHostDb = struct {
 
     fn ensureAccountLoaded(self: *NethermindHostDb, address: [20]u8) Error!void {
         if (self.loaded_accounts.count() != 0 and self.loaded_accounts.contains(address)) return;
+        const pending = if (self.pending_balances.count() != 0) self.pending_balances.get(address) else null;
         if (self.vtable.get_account == null) {
-            _ = try self.markAccountLoaded(address, false, 0, 0);
+            const entry = try self.markAccountLoaded(address, false, 0, 0);
+            if (pending) |p| {
+                if (!p.isZero()) {
+                    const eff_bal = p.applyToBase(0) catch return self.noteFailure(error.DatabaseCorrupted);
+                    try self.markAccountDirty(address, entry);
+                    try self.setPendingBalance(address, null);
+                    try self.inner.set_account(address, .{
+                        .balance = eff_bal,
+                        .nonce = 0,
+                        .code_hash = ZERO_CODE_HASH,
+                        .storage_root = @splat(0),
+                        .delegated_address = null,
+                    });
+                } else {
+                    try self.setPendingBalance(address, null);
+                }
+            }
             return;
         }
         const raw = try self.fetchHostMeta(address);
         const bal = if (raw.exists) std.mem.readInt(u256, &raw.balance, .big) else 0;
         const nonce = if (raw.exists) raw.nonce else 0;
-        _ = try self.markAccountLoaded(address, raw.exists, bal, nonce);
+        const entry = try self.markAccountLoaded(address, raw.exists, bal, nonce);
+        if (pending) |p| {
+            if (!p.isZero()) {
+                const eff_bal = p.applyToBase(bal) catch return self.noteFailure(error.DatabaseCorrupted);
+                try self.markAccountDirty(address, entry);
+                try self.setPendingBalance(address, null);
+                if (!raw.exists) {
+                    try self.inner.set_account(address, .{
+                        .balance = eff_bal,
+                        .nonce = 0,
+                        .code_hash = ZERO_CODE_HASH,
+                        .storage_root = @splat(0),
+                        .delegated_address = null,
+                    });
+                    return;
+                }
+                const code_res = try self.fetchHostCodeBytes(address);
+                var acc = Account{
+                    .balance = eff_bal,
+                    .nonce = nonce,
+                    .code_hash = code_res.code_hash,
+                    .storage_root = @splat(0),
+                    .delegated_address = null,
+                };
+                if (code_res.delegate) |del| {
+                    acc.code_hash = ZERO_CODE_HASH;
+                    acc.delegated_address = .{ .bytes = del };
+                }
+                try self.inner.set_account(address, acc);
+                return;
+            } else {
+                try self.setPendingBalance(address, null);
+            }
+        }
         if (!raw.exists) return;
 
         const code_res = try self.fetchHostCodeBytes(address);
@@ -1394,6 +1722,9 @@ pub const NethermindHostDb = struct {
 
     pub fn set_account(self: *NethermindHostDb, address: [20]u8, account: Account) Error!void {
         self.invalidateHotCode(address);
+        if (!self.loaded_accounts.contains(address) and self.pending_balances.count() != 0 and self.pending_balances.contains(address)) {
+            try self.ensureAccountLoaded(address);
+        }
         const entry = self.loaded_accounts.getPtr(address) orelse try self.markAccountLoaded(address, false, 0, 0);
         try self.markAccountDirty(address, entry);
         var normalized = account;
@@ -1410,6 +1741,9 @@ pub const NethermindHostDb = struct {
 
     pub fn delete_account(self: *NethermindHostDb, address: [20]u8) Error!void {
         self.invalidateHotCode(address);
+        if (!self.loaded_accounts.contains(address) and self.pending_balances.count() != 0 and self.pending_balances.contains(address)) {
+            try self.ensureAccountLoaded(address);
+        }
         const entry = self.loaded_accounts.getPtr(address) orelse try self.markAccountLoaded(address, false, 0, 0);
         try self.markAccountDirty(address, entry);
         self.storage_cleared = true;
@@ -1584,6 +1918,7 @@ pub const NethermindHostDb = struct {
             .stor_len = self.loaded_storage_log.items.len,
             .dirty_acc_len = self.dirty_account_log.items.len,
             .dirty_stor_len = self.dirty_storage_log.items.len,
+            .pending_undo_len = self.pending_balance_undo.items.len,
             .storage_cleared = self.storage_cleared,
         });
         invariant.assert(
@@ -1620,6 +1955,7 @@ pub const NethermindHostDb = struct {
         }
         if (self.snap_marks.items.len == 0) {
             self.loaded_account_log.clearRetainingCapacity();
+            self.pending_balance_undo.clearRetainingCapacity();
             if (self.views.items.len == 0) {
                 self.loaded_storage_log.clearRetainingCapacity();
                 self.dirty_account_log.clearRetainingCapacity();
@@ -1639,6 +1975,7 @@ pub const NethermindHostDb = struct {
         }
         if (self.snap_marks.items.len == 0) {
             self.loaded_account_log.clearRetainingCapacity();
+            self.pending_balance_undo.clearRetainingCapacity();
             if (self.views.items.len == 0) {
                 self.loaded_storage_log.clearRetainingCapacity();
                 self.dirty_account_log.clearRetainingCapacity();
@@ -1837,4 +2174,125 @@ test "WorkerCodeStore grows cleanly across 64..4096 boundary and enforces epoch 
         store.endRoot();
     }
     try std.testing.expectEqual(@as(usize, 2100), store.count);
+}
+
+test "NethermindHostDb lazy v4 transferValueHost, op 22 min-balance, rollback, and materialization" {
+    const Host = struct {
+        bal_a: u256 = 100,
+        bal_b: u256 = 0,
+        exists_b: bool = false,
+        op1_calls: usize = 0,
+        op18_calls: usize = 0,
+        op19_calls: usize = 0,
+        op22_calls: usize = 0,
+        last_min: u256 = 0,
+
+        fn getAccount(raw: ?*anyopaque, addr: *const [20]u8, out: *GuillotineHostAccount) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.op1_calls += 1;
+            if (addr[19] == 0xA1) {
+                out.exists = true;
+                std.mem.writeInt(u256, &out.balance, self.bal_a, .big);
+                out.nonce = 3;
+            } else if (addr[19] == 0xB2 and self.exists_b) {
+                out.exists = true;
+                std.mem.writeInt(u256, &out.balance, self.bal_b, .big);
+                out.nonce = 0;
+            } else {
+                out.exists = false;
+                out.balance = @splat(0);
+                out.nonce = 0;
+            }
+            return true;
+        }
+
+        fn extra(raw: ?*anyopaque, op: u32, maybe_addr: ?*const [20]u8, _: ?*const [32]u8, data: ?[*]u8, len: usize) callconv(.c) isize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const addr = maybe_addr.?;
+            const bal: u256 = if (addr[19] == 0xA1) self.bal_a else if (addr[19] == 0xB2) self.bal_b else 0;
+            switch (op) {
+                16 => return 0,
+                18 => {
+                    self.op18_calls += 1;
+                    std.mem.writeInt(u256, data.?[0..32], bal, .big);
+                    return 1;
+                },
+                19 => {
+                    self.op19_calls += 1;
+                    return if (bal == 0 and addr[19] != 0xA1) 1 else 0;
+                },
+                22 => {
+                    if (len < 32) return -1;
+                    self.op22_calls += 1;
+                    const min = std.mem.readInt(u256, data.?[0..32], .big);
+                    self.last_min = min;
+                    std.mem.writeInt(u256, data.?[0..32], bal, .big);
+                    return if (bal >= min) 1 else 0;
+                },
+                else => return -1,
+            }
+        }
+    };
+
+    var addr_a: [20]u8 = @splat(0);
+    addr_a[19] = 0xA1;
+    var addr_b: [20]u8 = @splat(0);
+    addr_b[19] = 0xB2;
+
+    var host = Host{};
+    var db = NethermindHostDb.init(std.testing.allocator, .{
+        .get_account = Host.getAccount,
+        .get_storage = null,
+        .get_code = null,
+    }, &host);
+    defer db.deinit();
+    db.host_extra = Host.extra;
+    db.direct_root = true;
+    db.host_v4_ops = true;
+
+    try db.begin_ephemeral_view();
+    defer db.discard_ephemeral_view();
+
+    // Transfer 30 from A -> B without loading either account via op 1.
+    try std.testing.expect(try db.transferValueHost(addr_a, addr_b, 30));
+    try std.testing.expectEqual(@as(usize, 0), host.op1_calls);
+    try std.testing.expectEqual(@as(usize, 1), host.op22_calls);
+    try std.testing.expectEqual(@as(u256, 30), host.last_min);
+    try std.testing.expect(!db.loaded_accounts.contains(addr_a));
+    try std.testing.expect(!db.loaded_accounts.contains(addr_b));
+
+    // Pending credit makes absent B non-dead and EXTCODEHASH == EMPTY_CODE_HASH without op 19.
+    try std.testing.expect(!try db.isDeadAccountHost(addr_b));
+    try std.testing.expectEqual(@as(usize, 0), host.op19_calls);
+    try std.testing.expectEqualSlices(u8, &primitives.EMPTY_CODE_HASH, &try db.getExtCodeHash(addr_b));
+
+    // Snapshot + nested transfer + materialization of B + revert restores pending delta cleanly.
+    const snap = try db.create_snapshot();
+    try std.testing.expect(try db.transferValueHost(addr_b, addr_a, 10));
+    // B still has +20 pending; materializing B folds +20 into inner and removes from pending_balances.
+    const acc_b = (try db.get_account(addr_b)).?;
+    try std.testing.expectEqual(@as(u256, 20), acc_b.balance);
+    try std.testing.expect(db.loaded_accounts.contains(addr_b));
+    try std.testing.expect(!db.pending_balances.contains(addr_b));
+
+    try db.revert_to_snapshot(snap);
+    try std.testing.expect(!db.loaded_accounts.contains(addr_b));
+    try std.testing.expectEqual(@as(u256, 30), db.pending_balances.get(addr_b).?.magnitude);
+    try std.testing.expect(!db.pending_balances.get(addr_b).?.negative);
+    try std.testing.expectEqual(@as(u256, 30), db.pending_balances.get(addr_a).?.magnitude);
+    try std.testing.expect(db.pending_balances.get(addr_a).?.negative);
+
+    // Exact BALANCE(A) MUST still invoke op 18 even after op 22 ran on A, and returns 100 - 30 = 70.
+    try std.testing.expectEqual(@as(usize, 0), host.op18_calls);
+    try std.testing.expectEqual(@as(u256, 70), try db.readBalanceOnly(addr_a));
+    try std.testing.expectEqual(@as(usize, 1), host.op18_calls);
+
+    // Insufficient balance check fails without mutating pending deltas.
+    try std.testing.expectError(error.InsufficientBalance, db.transferValueHost(addr_a, addr_b, 71));
+    try std.testing.expectEqual(@as(u256, 30), db.pending_balances.get(addr_b).?.magnitude);
+
+    // Round-trip B -> A (30) clears both pending deltas to absent (net zero).
+    try std.testing.expect(try db.transferValueHost(addr_b, addr_a, 30));
+    try std.testing.expectEqual(@as(usize, 0), db.pending_balances.count());
+    try std.testing.expect(try db.isDeadAccountHost(addr_b));
 }

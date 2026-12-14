@@ -6,13 +6,13 @@ Reproducible, production stateful integration of Guillotine (`evmts/guillotine` 
 
 - `pins.json`: Upstream GitHub repositories, exact pinned commits, toolchain versions, and disjoint EXPB block windows.
 - `native/stateful.zig`: Direct C ABI (`libguillotine_stateful.{so,dylib}`) exposing `nm_new`, `nm_free`, `nm_execute_osaka_v3`, `nm_execute_osaka_v4`, `nm_stats_v1`, `nm_keccak_state`, and `nm_no_llvm_v1`.
-- `native/nethermind_host_db.zig`: Nethermind-specific callback database implementing bounded epoch-pinned `WorkerCodeStore` (`64 -> 4096` slots, `32 MiB` budget, `48 KiB` per-contract cap), `code_has_stop_sentinel`, `StorageBackend` (unlocking Tier 0/1 warm slots and Tier 2 JIT `inline_storage = true`), view-local `hot_code` and `host_inline` caches, split lazy host reads (`ops 16–20`), snapshot-aware dirty account/storage logs, zero-clone outermost ephemeral view, and fail-closed bytecode length & Keccak-256 verification.
+- `native/nethermind_host_db.zig`: Nethermind-specific callback database implementing bounded epoch-pinned `WorkerCodeStore` (`64 -> 4096` slots, `32 MiB` budget, `48 KiB` per-contract cap), `code_has_stop_sentinel`, `StorageBackend` (unlocking Tier 0/1 warm slots and Tier 2 JIT `inline_storage = true`), view-local `hot_code` and `host_inline` caches, split lazy host reads (`ops 16–20`), snapshot-aware lazy balance deltas (`op 22` minimum-balance checks and `op 21` delta publication), snapshot-aware dirty account/storage logs, zero-clone outermost ephemeral view, and fail-closed bytecode length & Keccak-256 verification.
 - `native/guillotine-stateful.patch`: Minimal unified diff against canonical `evmts/guillotine@d2462d8c634f966bce325cf2b49dcff12a3a80f7` (leaving upstream `src/callback_host_db.zig` and `evmc` targets untouched).
-- `managed/Stateful.cs` & `managed/inject.py`: Managed C# bridge for `VirtualMachine<TGasPolicy>` using `[UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]`, lock-free `Interlocked` worker pooling, `world.AccountExists` (eliminating `FootprintRecorder._opaque = true` poisoning), split host ops `16–20`, and clean `-8` cooperative cancellation (`OperationCanceledException`).
+- `managed/Stateful.cs` & `managed/inject.py`: Managed C# bridge for `VirtualMachine<TGasPolicy>` using `[UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]`, per-`Worker` `GCHandle` callback context (safe across .NET thread migration and Guillotine `large_stack_worker` hops), lock-free `Interlocked` worker pooling, `world.AccountExists` (eliminating `FootprintRecorder._opaque = true` poisoning), split host ops `16–22`, and clean `-8` cooperative cancellation (`OperationCanceledException`).
 - `build-native.sh`: Reproducible native library build + Zig unit test runner (`zig build stateful`, `zig build test-stateful`).
 - `build-node.sh`: Reproducible Nethermind 2.3.0 patched build / `Nethermind.Runner` publish script.
 - `build-linux-pgo-bolt.sh`: Portable Linux x86_64 prior-only PGO + BOLT helper (LLVM 23, training strictly on prior blocks `26,607,930..26,608,029`).
-- `tests/`: Native ABI (`abi.py`), 11-suite v3+v4 adversarial (`test_adversarial.py`), worker lifecycle & concurrency (`test_lifecycle.py`), and managed .NET `WorldState` + `FootprintRecorder` + cancellation + concurrency (`tests/managed/`).
+- `tests/`: Native ABI (`abi.py`), 12-suite v3+v4 adversarial (`test_adversarial.py`), worker lifecycle & concurrency (`test_lifecycle.py`), ELF stack check (`test_verify_stack.py`), and managed .NET `WorldState` + `FootprintRecorder` + `TransactionFootprint.Matches`/`Replay` handoff + cancellation + concurrency (`tests/managed/`).
 
 ## Host Callback ABI (v3 + v4)
 
@@ -23,7 +23,7 @@ Reproducible, production stateful integration of Guillotine (`evmts/guillotine` 
 | `3` | Legacy v3 bytecode query/copy (fail-closed exact length check) | `Code` |
 | `4` | Ancestor `BLOCKHASH` | None |
 | `5` | `HasStorage` (skipped in v4 for confirmed absent accounts) | Only queried if account exists |
-| `6` | Dirty-only account balance/nonce writeback | Account effect |
+| `6` | Legacy v3 dirty-only account balance/nonce writeback | Account effect (re-reads balance/nonce) |
 | `7` | Created account + runtime code publication | `InsertCode` effect |
 | `8` | Dirty-only batched storage writeback (up to 64 slots / call) | `SetStorage` effects |
 | `9` | `SELFDESTRUCT` registration | Tracker destruction list |
@@ -34,6 +34,8 @@ Reproducible, production stateful integration of Guillotine (`evmts/guillotine` 
 | `18` (v4) | `GetBalance` | `AccountFields.Balance` only |
 | `19` (v4) | `IsDeadAccount` | `AccountFields.Liveness` only |
 | `20` (v4) | `ITxTracer.IsCancelled` (polled on call boundaries & every 1,024 backedges; returns `-8`) | None |
+| `21` (v4) | Delta account publish (41-byte `flags \| bal_delta[32] \| nonce_val[8]`: `AddToBalance[AndCreateIfNotExists]` / `SubtractFromBalance` / `IncrementNonce` / `SetNonce` / `CreateAccount`) | Account effect only (zero readback preconditions) |
+| `22` (v4) | `CheckAndNoteMinimumBalance` (`GetBalance` + `NoteMinimumBalance` when sufficient) | `AccountFields.MinimumBalance` when sufficient; exact `Balance` when insufficient |
 
 ## Runtime Environment Selection
 

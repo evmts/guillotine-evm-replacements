@@ -180,6 +180,44 @@ def run_one(
                 bal = acc.get("bal", 0) if acc is not None else 0
                 c.memmove(data_ptr, w(bal), 32)
                 return 1
+            if op == 22:
+                if n < 32:
+                    return -1
+                req_min = int.from_bytes(c.string_at(data_ptr, 32), "big")
+                bal = acc.get("bal", 0) if acc is not None else 0
+                c.memmove(data_ptr, w(bal), 32)
+                return 1 if bal >= req_min else 0
+            if op == 21:
+                if n != 41:
+                    return -1
+                payload = c.string_at(data_ptr, 41)
+                flags_b = payload[0]
+                if flags_b & 0xC0:
+                    return -1
+                bal_add = bool(flags_b & 0x01)
+                bal_sub = bool(flags_b & 0x02)
+                nonce_set = bool(flags_b & 0x04)
+                nonce_inc = bool(flags_b & 0x08)
+                orig_absent = bool(flags_b & 0x20)
+                if (bal_add and bal_sub) or (nonce_set and nonce_inc):
+                    return -1
+                bal_delta = int.from_bytes(payload[1:33], "big")
+                nonce_val = int.from_bytes(payload[33:41], "big")
+                cur_bal = acc.get("bal", 0) if acc is not None else 0
+                cur_nonce = acc.get("nonce", 0) if acc is not None else 0
+                if orig_absent:
+                    if bal_sub or nonce_inc:
+                        return -1
+                    new_bal, new_nonce = bal_delta, nonce_val
+                    if new_bal == 0 and new_nonce == 0:
+                        return 1
+                else:
+                    new_bal = cur_bal + bal_delta if bal_add else (cur_bal - bal_delta if bal_sub else cur_bal)
+                    assert new_bal >= 0, (addr_i, cur_bal, bal_delta)
+                    new_nonce = cur_nonce + nonce_val if nonce_inc else (nonce_val if nonce_set else cur_nonce)
+                # Normalize op 21 to post-tx account state for exact parity comparison vs v3/baseline op 6.
+                effects.append((6, addr_i, meta(new_bal, new_nonce).hex()))
+                return 1
             if op == 19:
                 if acc is None:
                     return 1
@@ -486,7 +524,7 @@ def main():
         cand.nm_free(wc3)
         cand.nm_free(wc4)
 
-    # 8. Reentrant balance round-trip -> net-zero change emits 0 op6
+    # 8. Reentrant balance round-trip -> net-zero change emits 0 op6 and 0 op21
     p_bounce_child = x("5f5f5f5f60016110015af15f5260205ff3")
     p_bounce_root = x("3460155760205f5f5f600160445af15f5260205ff35b00")
     accs_bounce = {
@@ -494,8 +532,9 @@ def main():
         0x44: {"bal": 42, "nonce": 1, "code": p_bounce_child},
     }
     _, _, rc4 = assert_parity("balance-roundtrip-reentry", base, cand, p_bounce_root, accs_bounce)
-    assert rc4["counts"].get("op6", 0) == 0, f"Net-zero balance change should emit 0 op6: {rc4['counts']}"
-    print("PASS 8: Reentrant balance round-trip (net-zero change emits 0 op6)")
+    assert rc4["counts"].get("op6", 0) == 0 and rc4["counts"].get("op21", 0) == 0, f"Net-zero balance change should emit 0 op6/op21: {rc4['counts']}"
+    assert rc4["counts"].get("op1", 0) == 0, f"Lazy value round-trip should emit 0 op1: {rc4['counts']}"
+    print("PASS 8: Reentrant balance round-trip (net-zero change emits 0 op1/op6/op21)")
 
     # 9. Fail-closed integrity checks (v3 + v4)
     w_fc = cand.nm_new()
@@ -533,6 +572,8 @@ def main():
             (18, x("6044315000"), {}),
             (19, x("60993f5000"), {}),
             (20, x("00"), {"cancel_after": 999}),
+            (21, x("5f5f5f5f600460445af15000"), {}),
+            (22, x("5f5f5f5f600460445af15000"), {}),
         ]:
             accs_e = {
                 0x1001: {"bal": 100, "nonce": 1, "code": prog},
@@ -591,7 +632,85 @@ def main():
     finally:
         cand.nm_free(w_ev)
 
-    print("ALL 11 ADVERSARIAL SUITES PASSED!")
+    # 12. Lazy v4 value transfer (op 21/22), EXTCODEHASH/BALANCE after credit, pre-funded CREATE2, and SELFDESTRUCT
+    # 12a: CALL(value=4) to alive & absent accounts -> 0 op1, 0 op6, op22 >= 1, op21 == 2
+    p_val_alive = x("60205f5f5f600460445af160205260405ff3")
+    p_val_absent = x("60205f5f5f600460995af160205260405ff3")
+    accs_val = {
+        0x1001: {"bal": 500, "nonce": 1, "code": p_val_alive},
+        0x44: {"bal": 77, "nonce": 1, "code": x("345f5260205ff3")},
+    }
+    _, _, rc4 = assert_parity("v4-value-call-alive", base, cand, p_val_alive, accs_val)
+    assert rc4["counts"].get("op1", 0) == 0 and rc4["counts"].get("op6", 0) == 0, rc4["counts"]
+    assert rc4["counts"].get("op22", 0) == 1 and rc4["counts"].get("op21", 0) == 2, rc4["counts"]
+    _, _, rc4 = assert_parity("v4-value-call-absent", base, cand, p_val_absent, accs_val)
+    assert rc4["counts"].get("op1", 0) == 0 and rc4["counts"].get("op6", 0) == 0, rc4["counts"]
+    assert rc4["counts"].get("op22", 0) == 1 and rc4["counts"].get("op21", 0) == 2, rc4["counts"]
+
+    # 12b: Credit absent 0x99 with 4 wei, then query EXTCODEHASH(0x99) == EMPTY_CODE_HASH and BALANCE(0x99) == 4
+    p_val_observe = x("5f5f5f5f600460995af15060993f5f526099316020524760405260605ff3")
+    _, _, rc4 = assert_parity("v4-value-absent-extcodehash-balance", base, cand, p_val_observe, accs_val)
+    assert rc4["output"] == [(EMPTY_CODE_HASH + w(4) + w(496)).hex()], rc4
+    # 0x99 was already proven dead (balance == 0) via op 19; SELFBALANCE(0x1001) still calls op 18 after op 22.
+    assert rc4["counts"].get("op1", 0) == 0 and rc4["counts"].get("op18", 0) == 1, rc4["counts"]
+
+    # 12c: Insufficient balance CALL & CALLCODE -> exact gas refund & 0 op21
+    p_val_insuff = x("60205f5f5f6103e760445af160205260405ff3")
+    p_cc_insuff = x("60205f5f5f6103e760445af260205260405ff3")
+    p_cc_ok = x("60205f5f5f600460445af260205260405ff3")
+    _, _, rc4 = assert_parity("v4-value-call-insuff", base, cand, p_val_insuff, accs_val)
+    assert rc4["counts"].get("op21", 0) == 0 and rc4["counts"].get("op1", 0) == 0, rc4["counts"]
+    _, _, rc4 = assert_parity("v4-callcode-insuff", base, cand, p_cc_insuff, accs_val)
+    assert rc4["counts"].get("op21", 0) == 0 and rc4["counts"].get("op1", 0) == 0, rc4["counts"]
+    _, _, rc4 = assert_parity("v4-callcode-ok", base, cand, p_cc_ok, accs_val)
+    assert rc4["counts"].get("op22", 0) == 1 and rc4["counts"].get("op1", 0) == 0, rc4["counts"]
+
+    # 12d: Reverted child value transfer rolls back pending_balances completely (0 op21)
+    p_val_rev_child = x("5f5f5f5f600460995af1505f5ffd")
+    p_val_rev_root = x("5f5f5f5f5f60445af15060993f5f5260993160205260405ff3")
+    accs_val_rev = {
+        0x1001: {"bal": 500, "nonce": 1, "code": p_val_rev_root},
+        0x44: {"bal": 100, "nonce": 1, "code": p_val_rev_child},
+    }
+    _, _, rc4 = assert_parity("v4-value-child-revert", base, cand, p_val_rev_root, accs_val_rev)
+    assert rc4["effects"] == [] and rc4["output"] == [(bytes(32) + w(0)).hex()], rc4
+    assert rc4["counts"].get("op21", 0) == 0 and rc4["counts"].get("op1", 0) == 0, rc4["counts"]
+
+    # 12e: Lazy credit to future CREATE2 target, then CREATE2 deploys with additional endowment
+    c2_init = x("600160005360016000f3")  # 10 bytes: deploys 0x01
+    c2_target_hash = keccak256(b"\xff" + a(0x1001) + w(9) + keccak256(c2_init))
+    c2_target = int.from_bytes(c2_target_hash[12:], "big")
+    p_prefund_c2 = (
+        b"\x73" + a(c2_target)
+        + x("5f5f5f5f6004855af150")
+        + x("69600160005360016000f35f526009600a60166006f5")
+        + x("80316020525f5260405ff3")
+    )
+    accs_pfc2 = {0x1001: {"bal": 500, "nonce": 1, "code": p_prefund_c2}}
+    _, _, rc4 = assert_parity("v4-prefund-then-create2", base, cand, p_prefund_c2, accs_pfc2)
+    assert rc4["output"] == [(w(c2_target) + w(10)).hex()], rc4
+
+    # 12f: SELFDESTRUCT matrix (pre-existing -> alive, pre-existing -> absent, pre-existing -> self, zero-bal -> absent, same-tx CREATE+SELFDESTRUCT)
+    for sd_name, sd_prog, sd_bal in [
+        ("sd-existing-alive", x("6044ff"), 500),
+        ("sd-existing-absent", x("6099ff"), 500),
+        ("sd-existing-self", x("611001ff"), 500),
+        ("sd-zero-absent", x("6099ff"), 0),
+        ("sd-create-child", x("636044ff5f526003601d600af05f5260205ff3"), 500),
+        ("sd-create-selfburn", x("6130ff5f526002601e600af05f5260205ff3"), 500),
+    ]:
+        accs_sd = {
+            0x1001: {"bal": sd_bal, "nonce": 1, "code": sd_prog},
+            0x44: {"bal": 77, "nonce": 1, "code": x("00")},
+        }
+        _, _, rc4 = assert_parity(sd_name, base, cand, sd_prog, accs_sd)
+        if sd_name in ("sd-existing-alive", "sd-existing-absent", "sd-existing-self", "sd-zero-absent"):
+            assert rc4["counts"].get("op1", 0) == 0 and rc4["counts"].get("op6", 0) == 0, (sd_name, rc4["counts"])
+        if sd_name == "sd-zero-absent":
+            assert rc4["counts"].get("op19", 0) == 0 and rc4["counts"].get("op21", 0) == 0, rc4["counts"]
+    print("PASS 12: Lazy v4 value transfer (op21/22), EXTCODEHASH/BALANCE, prefunded CREATE2, & SELFDESTRUCT matrix")
+
+    print("ALL 12 ADVERSARIAL SUITES PASSED!")
 
 
 if __name__ == "__main__":

@@ -152,6 +152,21 @@ fn counters(vm: *Machine) [5]u64 {
     return .{ j.stats.native_frames, c.compiles, c.compile_attempts, j.stats.compile_failures, c.evictions };
 }
 
+const delta_bal_add: u8 = 0x01;
+const delta_bal_sub: u8 = 0x02;
+const delta_nonce_set: u8 = 0x04;
+const delta_nonce_inc: u8 = 0x08;
+const delta_create_if_absent: u8 = 0x10;
+const delta_orig_absent: u8 = 0x20;
+
+fn publishDeltaAccount(ptr: *Ctx, key: *const A, flags: u8, bal_delta: u256, nonce_val: u64) !void {
+    var data: [41]u8 = undefined;
+    data[0] = flags;
+    std.mem.writeInt(u256, data[1..33], bal_delta, .big);
+    std.mem.writeInt(u64, data[33..41], nonce_val, .big);
+    if (call(ptr, 21, key, null, &data, data.len) < 0) return error.Write;
+}
+
 fn publish(vm: *Machine, db: *Db, ptr: *Ctx) !void {
     // Publish only accounts that were actually mutated in surviving snapshots and differ
     // from their initial host state (or were newly created in this transaction).
@@ -164,16 +179,59 @@ fn publish(vm: *Machine, db: *Db, ptr: *Ctx) !void {
         else
             (a.balance != 0 or a.nonce != 0 or created);
         if (changed) {
-            var data: [40]u8 = undefined;
-            std.mem.writeInt(u256, data[0..32], a.balance, .big);
-            std.mem.writeInt(u64, data[32..], a.nonce, .big);
-            if (call(ptr, 6, &key, null, &data, 40) < 0) return error.Write;
+            if (db.host_v4_ops) {
+                if (meta.orig_exists) {
+                    var flags: u8 = 0;
+                    var bal_delta: u256 = 0;
+                    var nonce_val: u64 = 0;
+                    if (a.balance > meta.orig_balance) {
+                        flags |= delta_bal_add;
+                        bal_delta = a.balance - meta.orig_balance;
+                    } else if (a.balance < meta.orig_balance) {
+                        flags |= delta_bal_sub;
+                        bal_delta = meta.orig_balance - a.balance;
+                    }
+                    if (a.nonce > meta.orig_nonce) {
+                        flags |= delta_nonce_inc;
+                        nonce_val = a.nonce - meta.orig_nonce;
+                    } else if (a.nonce < meta.orig_nonce) {
+                        flags |= delta_nonce_set;
+                        nonce_val = a.nonce;
+                    }
+                    if (flags != 0) try publishDeltaAccount(ptr, &key, flags, bal_delta, nonce_val);
+                } else if (a.balance != 0 or a.nonce != 0) {
+                    var flags: u8 = delta_orig_absent;
+                    if (a.balance != 0) flags |= delta_bal_add;
+                    if (a.nonce != 0) flags |= delta_nonce_set;
+                    try publishDeltaAccount(ptr, &key, flags, a.balance, a.nonce);
+                }
+            } else {
+                var data: [40]u8 = undefined;
+                std.mem.writeInt(u256, data[0..32], a.balance, .big);
+                std.mem.writeInt(u64, data[32..], a.nonce, .big);
+                if (call(ptr, 6, &key, null, &data, 40) < 0) return error.Write;
+            }
         }
         if (created) {
             // A created account can have no deployed runtime code. This also
             // occurs on the top-level create before the client deposits the output.
             const bytes = try vm.get_code(.{ .bytes = key });
             if (call(ptr, 7, &key, null, @constCast(bytes.ptr), bytes.len) < 0) return error.Write;
+        }
+    }
+
+    // Publish lazy v4 balance deltas for accounts that were never hydrated into `loaded_accounts`.
+    if (db.host_v4_ops and db.pending_balances.count() != 0) {
+        const keys = db.pending_balances.keys();
+        const vals = db.pending_balances.values();
+        for (keys, vals) |key, pending| {
+            if (db.loaded_accounts.contains(key)) return error.LogMismatch;
+            if (pending.isZero()) continue;
+            const flags: u8 = if (!pending.negative)
+                (delta_bal_add | delta_create_if_absent)
+            else
+                delta_bal_sub;
+            try publishDeltaAccount(ptr, &key, flags, pending.magnitude, 0);
         }
     }
 

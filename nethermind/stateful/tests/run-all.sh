@@ -29,19 +29,22 @@ fi
 lib="$native_dir/lib/$libname"
 test -s "$lib"
 
-# 2. Native ABI, adversarial (11 suites), and lifecycle/concurrency tests
-echo "=== [Native 1/3] ABI v3+v4 & Keccak TLS ==="
+# 2. Native ABI, adversarial (12 suites), lifecycle/concurrency, and BOLT stack metadata tests
+echo "=== [Native 1/4] ABI v3+v4 & Keccak TLS ==="
 python3 -B "$here/native/abi.py" "$lib"
 
-echo "=== [Native 2/3] Adversarial v3+v4 (11 suites) ==="
+echo "=== [Native 2/4] Adversarial v3+v4 (12 suites) ==="
 adv_args=("$lib")
 if [ -n "${BASELINE_LIB:-}" ]; then
     adv_args+=("--baseline" "$BASELINE_LIB")
 fi
 python3 -B "$here/native/test_adversarial.py" "${adv_args[@]}"
 
-echo "=== [Native 3/3] Lifecycle, Thread Migration & Ownership ==="
+echo "=== [Native 3/4] Lifecycle, Thread Migration & Ownership ==="
 python3 -B "$here/native/test_lifecycle.py" "$lib"
+
+echo "=== [Native 4/4] Linux ELF PT_GNU_STACK Verifier Unit Tests ==="
+python3 -B "$here/native/test_verify_stack.py"
 
 # 3. Managed Nethermind integration build & tests
 nm_work="$build/nethermind-8b187c8ce01590ea60cfae0aa6cc0665bb70c74e"
@@ -71,7 +74,7 @@ export DYLD_LIBRARY_PATH="$native_dir/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PAT
 export LD_LIBRARY_PATH="$native_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 dll="$here/managed/bin/Release/net11.0/ManagedParity.dll"
 
-echo "=== [Managed 1/4] Stock vs Guillotine Osaka/BPO2 Parity (108 runs) ==="
+echo "=== [Managed 1/4] Stock vs Guillotine Osaka/BPO2 Parity ==="
 NM_MAINNET_ARM=stock NM_FULL=0 dotnet "$dll" --parity > "$managed_out/stock.jsonl"
 NM_MAINNET_ARM=guillotine NM_FULL=1 NM_TEST_COVERAGE="$managed_out/events.jsonl" \
     dotnet "$dll" --parity > "$managed_out/guillotine.jsonl"

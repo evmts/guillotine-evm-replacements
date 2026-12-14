@@ -88,7 +88,7 @@ index 293f6f8..d3bf840 100644
 +    return module;
 +}
 diff --git a/src/evm.zig b/src/evm.zig
-index 92d3725..7b9177e 100644
+index 92d3725..aedac53 100644
 --- a/src/evm.zig
 +++ b/src/evm.zig
 @@ -329,6 +329,7 @@ pub fn Evm(config: EvmConfig) type {
@@ -99,7 +99,29 @@ index 92d3725..7b9177e 100644
          pub const Inspector = config.InspectorType;
          pub const RuntimePrecompileOverride = @import("evm_config.zig").RuntimePrecompileOverride;
  
-@@ -3233,7 +3234,7 @@ pub fn Evm(config: EvmConfig) type {
+@@ -1253,8 +1254,20 @@ pub fn Evm(config: EvmConfig) type {
+             value: u256,
+             snapshot_id: Journal.SnapshotIdType,
+         ) !void {
+-            var from_account = try self.database.get_account(from.bytes) orelse Account.zero();
+             const bypass = config.disable_balance_checks or self.skip_balance_checks;
++            if (comptime @hasDecl(Db, "transferValueHost")) {
++                if (!bypass) {
++                    if (try self.database.transferValueHost(from.bytes, to.bytes, value)) {
++                        if (!from.equals(to)) {
++                            try self.touchAddress(from);
++                            try self.touchAddress(to);
++                            try self.touchForPruning(from);
++                        }
++                        return;
++                    }
++                }
++            }
++            var from_account = try self.database.get_account(from.bytes) orelse Account.zero();
+             if (!bypass) {
+                 if (from_account.balance < value) return error.InsufficientBalance;
+             }
+@@ -3233,7 +3246,7 @@ pub fn Evm(config: EvmConfig) type {
              is_static: bool,
              snapshot_id: Journal.SnapshotIdType,
          ) !PreflightResult {
@@ -108,7 +130,7 @@ index 92d3725..7b9177e 100644
                  if (self.database.cachedCode(to.bytes)) |hit| {
                      if (self.executePrecompileAt(
                          kind,
-@@ -3255,6 +3256,48 @@ pub fn Evm(config: EvmConfig) type {
+@@ -3255,6 +3268,48 @@ pub fn Evm(config: EvmConfig) type {
                      } };
                  }
              }
@@ -157,7 +179,7 @@ index 92d3725..7b9177e 100644
              const account = try self.database.get_account(to.bytes);
  
              // Get the effective code address (handles delegation).
-@@ -3287,7 +3330,7 @@ pub fn Evm(config: EvmConfig) type {
+@@ -3287,7 +3342,7 @@ pub fn Evm(config: EvmConfig) type {
                  return PreflightResult{ .empty_account = gas };
              }
  
@@ -166,7 +188,7 @@ index 92d3725..7b9177e 100644
                  if (!delegated) {
                      if (code.hash) |hash| self.database.rememberCode(to.bytes, hash, code.bytes);
                  }
-@@ -3492,14 +3535,25 @@ pub fn Evm(config: EvmConfig) type {
+@@ -3492,14 +3547,25 @@ pub fn Evm(config: EvmConfig) type {
  
              if (params.value > 0) {
                  if (!(config.disable_balance_checks or self.skip_balance_checks)) {
@@ -176,8 +198,8 @@ index 92d3725..7b9177e 100644
 -                        self.journal.revert_to_snapshot(snapshot_id);
 -                        try self.database.revert_to_snapshot(db_snapshot_id);
 -                        return CallResult.failed(0);
-+                    const caller_balance: u256 = if (comptime @hasDecl(Db, "readBalanceOnly"))
-+                        self.database.readBalanceOnly(params.caller.bytes) catch |err| {
++                    const has_enough: bool = if (comptime @hasDecl(Db, "hasAtLeastBalanceHost"))
++                        self.database.hasAtLeastBalanceHost(params.caller.bytes, params.value) catch |err| {
 +                            @branchHint(.cold);
 +                            self.noteHostFailure(err);
 +                            self.journal.revert_to_snapshot(snapshot_id);
@@ -192,14 +214,14 @@ index 92d3725..7b9177e 100644
 +                            try self.database.revert_to_snapshot(db_snapshot_id);
 +                            return CallResult.failed(0);
 +                        };
-+                        break :blk if (caller_account) |acc| acc.balance else 0;
++                        break :blk caller_account != null and caller_account.?.balance >= params.value;
                      };
 -                    if (caller_account == null or caller_account.?.balance < params.value) {
-+                    if (caller_balance < params.value) {
++                    if (!has_enough) {
                          @branchHint(.cold);
                          self.journal.revert_to_snapshot(snapshot_id);
                          try self.database.revert_to_snapshot(db_snapshot_id);
-@@ -3513,35 +3567,33 @@ pub fn Evm(config: EvmConfig) type {
+@@ -3513,35 +3579,33 @@ pub fn Evm(config: EvmConfig) type {
              // delegation of `to` is resolved first; when the resolved address is a
              // precompile, that code is the precompile. A failed precompile consumes all
              // of the gas it was given, exactly like CALL.
@@ -255,7 +277,7 @@ index 92d3725..7b9177e 100644
  
              const result = self.execute_frame(
                  code,
-@@ -4528,6 +4580,8 @@ pub fn Evm(config: EvmConfig) type {
+@@ -4528,6 +4592,8 @@ pub fn Evm(config: EvmConfig) type {
          /// each entry just before its next call, and every call misses. With random
          /// victims most of the cycle stays cached. The generator has a fixed seed:
          /// the cache changes how fast a call runs, never its result.
@@ -264,7 +286,7 @@ index 92d3725..7b9177e 100644
          pub const DispatchCache = struct {
              pub const max_entries = config.dispatch_cache_entries;
  
-@@ -5145,11 +5199,11 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5145,11 +5211,11 @@ pub fn Evm(config: EvmConfig) type {
                      .{ @errorName(err), code_len, gas, self.depth },
                  ),
                  else => {
@@ -278,7 +300,7 @@ index 92d3725..7b9177e 100644
                      if (is_speculative_abort) {
                          log.debug(
                              "Frame execution aborted speculatively: {s} (code_len={}, gas={}, depth={})",
-@@ -5220,6 +5274,10 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5220,6 +5286,10 @@ pub fn Evm(config: EvmConfig) type {
              initial_depth: u11,
          ) CallResult {
              if (initial_depth > config.max_call_depth) return CallResult.failed(gas);
@@ -289,7 +311,7 @@ index 92d3725..7b9177e 100644
              const saved_depth = self.depth;
              self.depth = initial_depth;
              defer self.depth = saved_depth;
-@@ -5387,9 +5445,16 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5387,9 +5457,16 @@ pub fn Evm(config: EvmConfig) type {
              defer self.current_snapshot_id = prev_snapshot;
  
              self.depth += 1;
@@ -306,7 +328,7 @@ index 92d3725..7b9177e 100644
              try self.setCallStackAt(
                  self.depth - 1,
                  CallStackEntry{ .caller = caller, .value = value, .is_static = is_static },
-@@ -5552,6 +5617,7 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5552,6 +5629,7 @@ pub fn Evm(config: EvmConfig) type {
                  if (cached) |entry| {
                      if (entry.blocks.start) |head| {
                          @branchHint(.likely);
@@ -314,7 +336,7 @@ index 92d3725..7b9177e 100644
                          frame.database = @ptrCast(self.database);
                          frame.code = code.bytes;
                          frame.blocks = @ptrCast(&entry.blocks);
-@@ -5757,6 +5823,12 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5757,6 +5835,12 @@ pub fn Evm(config: EvmConfig) type {
              gas: u64,
              out_buf: []u8,
          ) NestedCallOutcome {
@@ -327,7 +349,7 @@ index 92d3725..7b9177e 100644
              if (self.native_stack_limit != 0 and @frameAddress() < self.native_stack_limit) {
                  @branchHint(.cold);
                  return self.nestedStaticFallback(caller, to, input, gas, out_buf, false);
-@@ -5823,6 +5895,7 @@ pub fn Evm(config: EvmConfig) type {
+@@ -5823,6 +5907,7 @@ pub fn Evm(config: EvmConfig) type {
              const access_mark = self.access_list.checkpoint();
              const touched_mark = self.consensus_touched.items.len;
              self.depth += 1;
@@ -335,7 +357,7 @@ index 92d3725..7b9177e 100644
              defer if (self.depth > 0) {
                  self.depth -= 1;
              };
-@@ -6036,6 +6109,12 @@ pub fn Evm(config: EvmConfig) type {
+@@ -6036,6 +6121,12 @@ pub fn Evm(config: EvmConfig) type {
              gas: u64,
              out_buf: []u8,
          ) NestedCallOutcome {
@@ -348,7 +370,7 @@ index 92d3725..7b9177e 100644
              if (self.native_stack_limit != 0 and @frameAddress() < self.native_stack_limit) {
                  @branchHint(.cold);
                  return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf, false);
-@@ -6115,6 +6194,7 @@ pub fn Evm(config: EvmConfig) type {
+@@ -6115,6 +6206,7 @@ pub fn Evm(config: EvmConfig) type {
                  const access_mark = self.access_list.checkpoint();
                  const touched_mark = self.consensus_touched.items.len;
                  self.depth += 1;
@@ -356,7 +378,7 @@ index 92d3725..7b9177e 100644
                  defer if (self.depth > 0) {
                      self.depth -= 1;
                  };
-@@ -6243,6 +6323,7 @@ pub fn Evm(config: EvmConfig) type {
+@@ -6243,6 +6335,7 @@ pub fn Evm(config: EvmConfig) type {
              defer self.current_snapshot_id = prev_snapshot;
  
              self.depth += 1;
@@ -364,7 +386,7 @@ index 92d3725..7b9177e 100644
              defer if (self.depth > 0) {
                  self.depth -= 1;
              };
-@@ -6622,6 +6703,13 @@ pub fn Evm(config: EvmConfig) type {
+@@ -6622,6 +6715,13 @@ pub fn Evm(config: EvmConfig) type {
                  }
              }
  
@@ -378,7 +400,7 @@ index 92d3725..7b9177e 100644
              const result = precompiles.execute(
                  self.getCallArenaAllocator(),
                  address,
-@@ -6654,6 +6742,12 @@ pub fn Evm(config: EvmConfig) type {
+@@ -6654,6 +6754,12 @@ pub fn Evm(config: EvmConfig) type {
          /// Get account balance
          pub fn get_balance(self: *Self, address: primitives.Address) u256 {
              if (config.disable_balance_checks) return 0;
@@ -391,7 +413,7 @@ index 92d3725..7b9177e 100644
              if (comptime @hasDecl(Db, "defer_code_on_balance") and Db.defer_code_on_balance) {
                  return self.database.get_balance(address.bytes) catch |err| {
                      self.failHost(err);
-@@ -6685,6 +6779,17 @@ pub fn Evm(config: EvmConfig) type {
+@@ -6685,6 +6791,17 @@ pub fn Evm(config: EvmConfig) type {
          /// (EIP-7702) has the designator `0xef0100 || delegate` as its code. An account
          /// that does not exist has empty code: calling it succeeds and EXTCODE* see nothing.
          fn codeAt(self: *Self, address: primitives.Address) !Code {
@@ -409,7 +431,41 @@ index 92d3725..7b9177e 100644
              const maybe_account = self.database.get_account(address.bytes) catch |err| {
                  self.failHost(err);
                  return err;
-@@ -7389,7 +7494,10 @@ pub fn Evm(config: EvmConfig) type {
+@@ -7069,16 +7186,30 @@ pub fn Evm(config: EvmConfig) type {
+             }
+             // EIP-6780, through `is_eip_active` so that `Eips.overrides` decides it.
+             if (created_in_tx or (comptime !config.eips.is_eip_active(6780))) {
+-                const balance = try self.database.get_balance(contract_address.bytes);
++                const balance = if (comptime @hasDecl(Db, "readBalanceOnly"))
++                    try self.database.readBalanceOnly(contract_address.bytes)
++                else
++                    try self.database.get_balance(contract_address.bytes);
+                 if (contract_address.equals(recipient)) {
+-                    try self.journal.record_balance_change(self.current_snapshot_id, contract_address, balance);
+-                    try self.database.set_balance(contract_address.bytes, 0);
++                    if (balance > 0) {
++                        try self.journal.record_balance_change(self.current_snapshot_id, contract_address, balance);
++                        try self.database.set_balance(contract_address.bytes, 0);
++                    }
+                 } else if (balance > 0) {
+                     try self.transferWithBalanceChecks(contract_address, recipient, balance, self.current_snapshot_id);
+                 }
+                 try self.self_destruct.mark_for_destruction(contract_address, recipient);
+                 return;
+             }
++            if (comptime @hasDecl(Db, "transferValueHost")) {
++                if (self.database.direct_root and self.database.host_v4_ops) {
++                    const balance = try self.database.readBalanceOnly(contract_address.bytes);
++                    if (balance > 0 and !contract_address.equals(recipient)) {
++                        try self.transferWithBalanceChecks(contract_address, recipient, balance, self.current_snapshot_id);
++                    }
++                    return;
++                }
++            }
+             try config.eips.handle_selfdestruct(
+                 created_in_tx,
+                 contract_address,
+@@ -7389,7 +7520,10 @@ pub fn Evm(config: EvmConfig) type {
          }
  
          /// Get chain ID
@@ -845,7 +901,7 @@ index b0af6f4..88f2996 100644
                          contract_addr.bytes,
                          true,
 diff --git a/src/instructions/handlers_system.zig b/src/instructions/handlers_system.zig
-index 91925cf..a8b7287 100644
+index 91925cf..b71a189 100644
 --- a/src/instructions/handlers_system.zig
 +++ b/src/instructions/handlers_system.zig
 @@ -75,6 +75,9 @@ pub fn Handlers(FrameType: type) type {
@@ -961,13 +1017,17 @@ index 91925cf..a8b7287 100644
  
              self.gas_remaining = std.math.cast(FrameType.GasType, result.gas_left) orelse {
                  self.afterComplete(opcode);
-@@ -1126,10 +1177,16 @@ pub fn Handlers(FrameType: type) type {
+@@ -1126,14 +1177,23 @@ pub fn Handlers(FrameType: type) type {
              // that actually receives a balance. On Amsterdam+ (EIP-8037) charged as state gas.
              if (comptime hardfork.isAtLeast(.TANGERINE_WHISTLE)) {
                  const charge_new_account = if (comptime fork_gas.newAccountNeedsValue(hardfork)) blk: {
 -                    const balance = evm.database.get_balance(self.contract_address.bytes) catch {
 -                        self.afterComplete(.SELFDESTRUCT);
 -                        return Error.AllocationError;
+-                    };
+-                    const dead = isDeadAccount(self, recipient) catch |err| {
+-                        self.afterComplete(.SELFDESTRUCT);
+-                        return err;
 -                    };
 +                    const balance = if (comptime @hasDecl(@TypeOf(evm.database.*), "readBalanceOnly"))
 +                        evm.database.readBalanceOnly(self.contract_address.bytes) catch {
@@ -979,9 +1039,16 @@ index 91925cf..a8b7287 100644
 +                            self.afterComplete(.SELFDESTRUCT);
 +                            return Error.AllocationError;
 +                        };
-                     const dead = isDeadAccount(self, recipient) catch |err| {
-                         self.afterComplete(.SELFDESTRUCT);
-                         return err;
++                    const dead = if (balance != 0)
++                        isDeadAccount(self, recipient) catch |err| {
++                            self.afterComplete(.SELFDESTRUCT);
++                            return err;
++                        }
++                    else
++                        false;
+                     break :blk balance != 0 and dead;
+                 } else !evm.database.account_exists(recipient.bytes);
+                 if (charge_new_account) {
 diff --git a/src/instructions/keccak_cache.zig b/src/instructions/keccak_cache.zig
 index c4c417b..7501832 100644
 --- a/src/instructions/keccak_cache.zig
