@@ -1,0 +1,1425 @@
+diff --git a/build.zig b/build.zig
+index 293f6f8..d3bf840 100644
+--- a/build.zig
++++ b/build.zig
+@@ -66,7 +66,7 @@ pub fn build(b: *std.Build) void {
+ 
+     // Use Rust build step for Guillotine-specific libraries
+     const rust_build_step = lib_build.FoundryLib.createRustBuildStep(b, rust_target, optimize);
+-    const bn254_lib = lib_build.Bn254Lib.createBn254Library(b, target, optimize, .{ .enable_tracy = false }, rust_build_step, rust_target);
++    const bn254_lib = lib_build.Bn254Lib.createBn254Library(b, target, optimize, .{ .enable_tracy = false }, null, rust_target);
+     const foundry_lib = lib_build.FoundryLib.createFoundryLibrary(b, target, optimize, rust_build_step, rust_target);
+ 
+     // Install Guillotine-specific libraries
+@@ -231,6 +231,58 @@ pub fn build(b: *std.Build) void {
+     const evmc_step = b.step("evmc", "Build EVMC ABI v12 shared library (libguillotine_evmc)");
+     evmc_step.dependOn(&b.addInstallArtifact(evmc_lib, .{}).step);
+ 
++    // Direct stateful shared library (`libguillotine_stateful`) for full-client Nethermind integration.
++    const stateful_mod = b.createModule(.{
++        .root_source_file = b.path("src/stateful.zig"),
++        .target = target,
++        .optimize = optimize,
++        .strip = strip_debug,
++    });
++    stateful_mod.addImport("evm", modules.evm_mod);
++    stateful_mod.addImport("voltaire", modules.primitives_mod);
++    stateful_mod.addImport("crypto", modules.crypto_mod);
++    stateful_mod.addImport("build_options", options_mod);
++    if (llvm_link) |link| link.apply(stateful_mod);
++
++    const stateful_obj = b.option([]const u8, "stateful-object", "prebuilt stateful LLVM bitcode object for PGO");
++    const stateful_rt = b.option([]const u8, "stateful-runtime", "LLVM profile runtime archive for PGO");
++    const stateful_relocs = b.option(bool, "stateful-relocs", "retain linker relocations for BOLT") orelse false;
++    const stateful_lib = b.addLibrary(.{
++        .name = "guillotine_stateful",
++        .linkage = .dynamic,
++        .root_module = if (stateful_obj) |path|
++            profileObjectModule(b, stateful_mod, .{ .cwd_relative = path }, if (stateful_rt) |r| .{ .cwd_relative = r } else null)
++        else
++            stateful_mod,
++        .use_llvm = true,
++    });
++    if (bn254_lib) |bn254| stateful_lib.root_module.linkLibrary(bn254);
++    stateful_lib.root_module.link_libc = true;
++    if (target.result.os.tag == .linux) stateful_lib.root_module.linkSystemLibrary("unwind", .{});
++    stateful_lib.rdynamic = true;
++    stateful_lib.link_emit_relocs = stateful_relocs;
++    if (stateful_rt != null) stateful_lib.forceUndefinedSymbol("__llvm_profile_runtime");
++    const stateful_step = b.step("stateful", "Build Nethermind direct stateful shared library (libguillotine_stateful)");
++    stateful_step.dependOn(&b.addInstallArtifact(stateful_lib, .{}).step);
++
++    const stateful_db_test_mod = b.createModule(.{
++        .root_source_file = b.path("src/nethermind_host_db.zig"),
++        .target = target,
++        .optimize = optimize,
++    });
++    stateful_db_test_mod.addImport("voltaire", modules.primitives_mod);
++    stateful_db_test_mod.addImport("crypto", modules.crypto_mod);
++    stateful_db_test_mod.addImport("build_options", options_mod);
++    stateful_db_test_mod.link_libc = true;
++    const stateful_db_tests = b.addTest(.{
++        .name = "nethermind-host-db-tests",
++        .root_module = stateful_db_test_mod,
++        .use_llvm = true,
++    });
++    const run_stateful_db_tests = b.addRunArtifact(stateful_db_tests);
++    const stateful_test_step = b.step("test-stateful", "Run NethermindHostDb and WorkerCodeStore unit tests");
++    stateful_test_step.dependOn(&run_stateful_db_tests.step);
++
+     const evmc_test_mod = b.createModule(.{
+         .root_source_file = b.path("test/evmc_test.zig"),
+         .target = target,
+@@ -1833,3 +1885,16 @@ const LlvmLink = struct {
+         module.linkSystemLibrary("unwind", .{});
+     }
+ };
++
++fn profileObjectModule(b: *std.Build, source: *std.Build.Module, object: std.Build.LazyPath, profile_runtime: ?std.Build.LazyPath) *std.Build.Module {
++    const module = b.createModule(.{ .target = source.resolved_target, .optimize = source.optimize });
++    module.addObjectFile(object);
++    if (profile_runtime) |runtime| module.addObjectFile(runtime);
++    for (source.getGraph().modules) |dependency| {
++        for (dependency.link_objects.items) |link| switch (link) {
++            .static_path, .other_step, .system_lib => module.link_objects.append(b.allocator, link) catch @panic("out of memory copying stateful links"),
++            .assembly_file, .c_source_file, .c_source_files, .win32_resource_file => @panic("stateful object link does not rebuild C sources attached to modules"),
++        };
++    }
++    return module;
++}
+diff --git a/src/evm.zig b/src/evm.zig
+index 92d3725..7b9177e 100644
+--- a/src/evm.zig
++++ b/src/evm.zig
+@@ -329,6 +329,7 @@ pub fn Evm(config: EvmConfig) type {
+             return @as(usize, @intCast(mix >> shift));
+         }
+         pub const Db = config.DatabaseType;
++        pub const KeccakCache = @import("instructions/keccak_cache.zig");
+         pub const Inspector = config.InspectorType;
+         pub const RuntimePrecompileOverride = @import("evm_config.zig").RuntimePrecompileOverride;
+ 
+@@ -3233,7 +3234,7 @@ pub fn Evm(config: EvmConfig) type {
+             is_static: bool,
+             snapshot_id: Journal.SnapshotIdType,
+         ) !PreflightResult {
+-            if (comptime Db == @import("storage/database.zig").Database) {
++            if (comptime @hasDecl(Db, "cachedCode")) {
+                 if (self.database.cachedCode(to.bytes)) |hit| {
+                     if (self.executePrecompileAt(
+                         kind,
+@@ -3255,6 +3256,48 @@ pub fn Evm(config: EvmConfig) type {
+                     } };
+                 }
+             }
++            if (comptime @hasDecl(Db, "resolveCodeTarget")) {
++                const resolved = try self.database.resolveCodeTarget(to.bytes);
++                const code_address: primitives.Address = if (comptime config.eips.is_eip_active(7702))
++                    (if (resolved.delegate) |del| .{ .bytes = del } else to)
++                else
++                    to;
++                const delegated = !code_address.equals(to);
++                if (self.executePrecompileAt(
++                    kind,
++                    code_address,
++                    caller,
++                    value,
++                    delegated,
++                    input,
++                    gas,
++                    is_static,
++                    snapshot_id,
++                )) |result| {
++                    return PreflightResult{ .precompile_result = result };
++                }
++                const code: Code = if (delegated)
++                    try self.codeAt(code_address)
++                else if (resolved.delegate != null)
++                    try self.codeAt(to)
++                else if (resolved.bytes.len == 0)
++                    .{ .bytes = &.{}, .hash = null }
++                else
++                    .{
++                        .bytes = resolved.bytes,
++                        .hash = resolved.code_hash,
++                        .has_sentinel = resolved.has_sentinel,
++                    };
++                if (code.bytes.len == 0) {
++                    return PreflightResult{ .empty_account = gas };
++                }
++                if (comptime @hasDecl(Db, "rememberCode")) {
++                    if (!delegated and resolved.delegate == null) {
++                        if (code.hash) |hash| self.database.rememberCode(to.bytes, hash, code.bytes);
++                    }
++                }
++                return PreflightResult{ .execute_with_code = code };
++            }
+             const account = try self.database.get_account(to.bytes);
+ 
+             // Get the effective code address (handles delegation).
+@@ -3287,7 +3330,7 @@ pub fn Evm(config: EvmConfig) type {
+                 return PreflightResult{ .empty_account = gas };
+             }
+ 
+-            if (comptime Db == @import("storage/database.zig").Database) {
++            if (comptime @hasDecl(Db, "rememberCode")) {
+                 if (!delegated) {
+                     if (code.hash) |hash| self.database.rememberCode(to.bytes, hash, code.bytes);
+                 }
+@@ -3492,14 +3535,25 @@ pub fn Evm(config: EvmConfig) type {
+ 
+             if (params.value > 0) {
+                 if (!(config.disable_balance_checks or self.skip_balance_checks)) {
+-                    const caller_account = self.database.get_account(params.caller.bytes) catch |err| {
+-                        @branchHint(.cold);
+-                        self.noteHostFailure(err);
+-                        self.journal.revert_to_snapshot(snapshot_id);
+-                        try self.database.revert_to_snapshot(db_snapshot_id);
+-                        return CallResult.failed(0);
++                    const caller_balance: u256 = if (comptime @hasDecl(Db, "readBalanceOnly"))
++                        self.database.readBalanceOnly(params.caller.bytes) catch |err| {
++                            @branchHint(.cold);
++                            self.noteHostFailure(err);
++                            self.journal.revert_to_snapshot(snapshot_id);
++                            try self.database.revert_to_snapshot(db_snapshot_id);
++                            return CallResult.failed(0);
++                        }
++                    else blk: {
++                        const caller_account = self.database.get_account(params.caller.bytes) catch |err| {
++                            @branchHint(.cold);
++                            self.noteHostFailure(err);
++                            self.journal.revert_to_snapshot(snapshot_id);
++                            try self.database.revert_to_snapshot(db_snapshot_id);
++                            return CallResult.failed(0);
++                        };
++                        break :blk if (caller_account) |acc| acc.balance else 0;
+                     };
+-                    if (caller_account == null or caller_account.?.balance < params.value) {
++                    if (caller_balance < params.value) {
+                         @branchHint(.cold);
+                         self.journal.revert_to_snapshot(snapshot_id);
+                         try self.database.revert_to_snapshot(db_snapshot_id);
+@@ -3513,35 +3567,33 @@ pub fn Evm(config: EvmConfig) type {
+             // delegation of `to` is resolved first; when the resolved address is a
+             // precompile, that code is the precompile. A failed precompile consumes all
+             // of the gas it was given, exactly like CALL.
+-            const target = try self.database.get_account(params.to.bytes);
+-            const code_address = if (comptime config.eips.is_eip_active(7702))
+-                eips.Eips.delegated_code_address(target, params.to)
+-            else
+-                params.to;
+-            const delegated = !code_address.equals(params.to);
+-            if (self.executePrecompileAt(
++            const preflight = self.performCallPreflight(
+                 .callcode,
+-                code_address,
++                params.to,
+                 params.caller,
+                 params.value,
+-                delegated,
+                 params.input,
+                 params.gas,
+                 self.is_static_context(),
+                 snapshot_id,
+-            )) |result| {
+-                if (!result.success) {
+-                    self.journal.revert_to_snapshot(snapshot_id);
+-                    try self.database.revert_to_snapshot(db_snapshot_id);
+-                }
+-                return result;
+-            }
+-
+-            const code = if (delegated) try self.codeAt(code_address) else try self.codeOfAccount(target);
+-            if (code.bytes.len == 0) {
+-                @branchHint(.unlikely);
+-                return CallResult.succeeded_empty(params.gas);
+-            }
++            ) catch |err| {
++                @branchHint(.cold);
++                self.noteHostFailure(err);
++                self.journal.revert_to_snapshot(snapshot_id);
++                try self.database.revert_to_snapshot(db_snapshot_id);
++                return CallResult.failed(0);
++            };
++            const code: Code = switch (preflight) {
++                .precompile_result => |result| {
++                    if (!result.success) {
++                        self.journal.revert_to_snapshot(snapshot_id);
++                        try self.database.revert_to_snapshot(db_snapshot_id);
++                    }
++                    return result;
++                },
++                .empty_account => |gas| return CallResult.succeeded_empty(gas),
++                .execute_with_code => |c| c,
++            };
+ 
+             const result = self.execute_frame(
+                 code,
+@@ -4528,6 +4580,8 @@ pub fn Evm(config: EvmConfig) type {
+         /// each entry just before its next call, and every call misses. With random
+         /// victims most of the cycle stays cached. The generator has a fixed seed:
+         /// the cache changes how fast a call runs, never its result.
++        threadlocal var nm_tier1:u64 = 0;
++        pub fn nmTier1() u64 {return nm_tier1;}
+         pub const DispatchCache = struct {
+             pub const max_entries = config.dispatch_cache_entries;
+ 
+@@ -5145,11 +5199,11 @@ pub fn Evm(config: EvmConfig) type {
+                     .{ @errorName(err), code_len, gas, self.depth },
+                 ),
+                 else => {
+-                    const is_speculative_abort = if (comptime @hasField(Db, "dependency"))
++                    const is_speculative_abort = (if (comptime @hasField(Db, "dependency"))
+                         (self.database.dependency != null or
+                             if (self.database.failure) |f| (f == error.Dependency or f == error.Stale) else false)
+                     else
+-                        false;
++                        false) or (if (comptime @hasField(Db, "cancelled")) self.database.cancelled else false);
+                     if (is_speculative_abort) {
+                         log.debug(
+                             "Frame execution aborted speculatively: {s} (code_len={}, gas={}, depth={})",
+@@ -5220,6 +5274,10 @@ pub fn Evm(config: EvmConfig) type {
+             initial_depth: u11,
+         ) CallResult {
+             if (initial_depth > config.max_call_depth) return CallResult.failed(gas);
++            const low = native_stack.lowAddress() orelse return CallResult.failed(0);
++            if (@frameAddress() <= low + native_stack_reserve) return CallResult.failed(0);
++            self.native_stack_limit = low + native_stack_reserve;
++            defer self.native_stack_limit = 0;
+             const saved_depth = self.depth;
+             self.depth = initial_depth;
+             defer self.depth = saved_depth;
+@@ -5387,9 +5445,16 @@ pub fn Evm(config: EvmConfig) type {
+             defer self.current_snapshot_id = prev_snapshot;
+ 
+             self.depth += 1;
++            if (comptime @hasField(Db, "proof")) { if (code.bytes.len != 0) self.database.proof += 1; }
+             defer if (self.depth > 0) {
+                 self.depth -= 1;
+             };
++            if (comptime @hasDecl(Db, "checkCancelled")) {
++                if (self.database.checkCancelled()) {
++                    @branchHint(.cold);
++                    return CallResult.failed(0);
++                }
++            }
+             try self.setCallStackAt(
+                 self.depth - 1,
+                 CallStackEntry{ .caller = caller, .value = value, .is_static = is_static },
+@@ -5552,6 +5617,7 @@ pub fn Evm(config: EvmConfig) type {
+                 if (cached) |entry| {
+                     if (entry.blocks.start) |head| {
+                         @branchHint(.likely);
++                        nm_tier1 +%= 1;
+                         frame.database = @ptrCast(self.database);
+                         frame.code = code.bytes;
+                         frame.blocks = @ptrCast(&entry.blocks);
+@@ -5757,6 +5823,12 @@ pub fn Evm(config: EvmConfig) type {
+             gas: u64,
+             out_buf: []u8,
+         ) NestedCallOutcome {
++            if (comptime @hasDecl(Db, "checkCancelled")) {
++                if (self.database.checkCancelled()) {
++                    @branchHint(.cold);
++                    return .{ .gas_left = 0, .success = false };
++                }
++            }
+             if (self.native_stack_limit != 0 and @frameAddress() < self.native_stack_limit) {
+                 @branchHint(.cold);
+                 return self.nestedStaticFallback(caller, to, input, gas, out_buf, false);
+@@ -5823,6 +5895,7 @@ pub fn Evm(config: EvmConfig) type {
+             const access_mark = self.access_list.checkpoint();
+             const touched_mark = self.consensus_touched.items.len;
+             self.depth += 1;
++            if (comptime @hasField(Db, "proof")) self.database.proof += 1;
+             defer if (self.depth > 0) {
+                 self.depth -= 1;
+             };
+@@ -6036,6 +6109,12 @@ pub fn Evm(config: EvmConfig) type {
+             gas: u64,
+             out_buf: []u8,
+         ) NestedCallOutcome {
++            if (comptime @hasDecl(Db, "checkCancelled")) {
++                if (self.database.checkCancelled()) {
++                    @branchHint(.cold);
++                    return .{ .gas_left = 0, .success = false };
++                }
++            }
+             if (self.native_stack_limit != 0 and @frameAddress() < self.native_stack_limit) {
+                 @branchHint(.cold);
+                 return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf, false);
+@@ -6115,6 +6194,7 @@ pub fn Evm(config: EvmConfig) type {
+                 const access_mark = self.access_list.checkpoint();
+                 const touched_mark = self.consensus_touched.items.len;
+                 self.depth += 1;
++            if (comptime @hasField(Db, "proof")) self.database.proof += 1;
+                 defer if (self.depth > 0) {
+                     self.depth -= 1;
+                 };
+@@ -6243,6 +6323,7 @@ pub fn Evm(config: EvmConfig) type {
+             defer self.current_snapshot_id = prev_snapshot;
+ 
+             self.depth += 1;
++            if (comptime @hasField(Db, "proof")) self.database.proof += 1;
+             defer if (self.depth > 0) {
+                 self.depth -= 1;
+             };
+@@ -6622,6 +6703,13 @@ pub fn Evm(config: EvmConfig) type {
+                 }
+             }
+ 
++            if (comptime @hasDecl(Db, "checkCancelled")) {
++                if (self.database.checkCancelled()) {
++                    @branchHint(.cold);
++                    return CallResult.failed(0);
++                }
++            }
++
+             const result = precompiles.execute(
+                 self.getCallArenaAllocator(),
+                 address,
+@@ -6654,6 +6742,12 @@ pub fn Evm(config: EvmConfig) type {
+         /// Get account balance
+         pub fn get_balance(self: *Self, address: primitives.Address) u256 {
+             if (config.disable_balance_checks) return 0;
++            if (comptime @hasDecl(Db, "readBalanceOnly")) {
++                return self.database.readBalanceOnly(address.bytes) catch |err| {
++                    self.failHost(err);
++                    return 0;
++                };
++            }
+             if (comptime @hasDecl(Db, "defer_code_on_balance") and Db.defer_code_on_balance) {
+                 return self.database.get_balance(address.bytes) catch |err| {
+                     self.failHost(err);
+@@ -6685,6 +6779,17 @@ pub fn Evm(config: EvmConfig) type {
+         /// (EIP-7702) has the designator `0xef0100 || delegate` as its code. An account
+         /// that does not exist has empty code: calling it succeeds and EXTCODE* see nothing.
+         fn codeAt(self: *Self, address: primitives.Address) !Code {
++            if (comptime @hasDecl(Db, "getStoredCodeAt")) {
++                const stored = self.database.getStoredCodeAt(address.bytes, self.getCallArenaAllocator()) catch |err| {
++                    self.failHost(err);
++                    return err;
++                };
++                return .{
++                    .bytes = stored.bytes,
++                    .hash = stored.hash,
++                    .has_sentinel = stored.has_sentinel,
++                };
++            }
+             const maybe_account = self.database.get_account(address.bytes) catch |err| {
+                 self.failHost(err);
+                 return err;
+@@ -7389,7 +7494,10 @@ pub fn Evm(config: EvmConfig) type {
+         }
+ 
+         /// Get chain ID
+-        pub fn get_chain_id(self: *Self) u64 {
++        pub fn get_chain_id(self: *Self) (if (@hasField(Db, "chain_id_word")) u256 else u64) {
++            if (comptime @hasField(Db, "chain_id_word")) {
++                if (self.database.chain_id_word) |word| return word;
++            }
+             return self.block_info.chain_id;
+         }
+         /// BLOCKHASH: the hash of one of the 256 blocks before the current block, read
+diff --git a/src/frame/tco_tier0.zig b/src/frame/tco_tier0.zig
+index 71b7f8f..5dce3a3 100644
+--- a/src/frame/tco_tier0.zig
++++ b/src/frame/tco_tier0.zig
+@@ -44,10 +44,20 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+             @hasDecl(FrameType.Evm, "get_original_storage_hashed") and
+             @hasDecl(FrameType.Evm, "record_storage_change_hashed") and
+             @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed");
++        const StorageDb = if (@hasDecl(FrameType.config.DatabaseType, "StorageBackend"))
++            FrameType.config.DatabaseType.StorageBackend
++        else
++            FrameType.config.DatabaseType;
++        inline fn storageBackend(db: *FrameType.config.DatabaseType) *StorageDb {
++            return if (comptime @hasDecl(FrameType.config.DatabaseType, "storageBackend"))
++                db.storageBackend()
++            else
++                db;
++        }
+         const has_warm_slots = hashed_storage and
+             @hasDecl(FrameType.config.DatabaseType, "read_storage_entry_hashed") and
+             @hasDecl(FrameType.config.DatabaseType, "try_update_slot_fast") and
+-            @hasField(FrameType.config.DatabaseType, "storage_epoch") and
++            @hasField(StorageDb, "storage_epoch") and
+             @hasDecl(FrameType.Evm, "getOrCreateWarmSlots");
+         const jumpdest_gas: Gas = @intCast(op_table[0x5B].gas);
+ 
+@@ -1456,6 +1466,12 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                     };
+                 }
+                 const read_entry = database.read_storage_entry_hashed(contract_addr.bytes, slot, hash);
++                if (comptime @hasField(FrameType.config.DatabaseType, "failure")) {
++                    if (database.failure != null) {
++                        flush(ctx, sp, gas, slot);
++                        return .allocation_error;
++                    }
++                }
+                 if (read_entry.slot_ptr != null or read_entry.value == 0) {
+                     const known_original = (surcharge > 0) or !evm.journal.original_storage_dirty;
+                     const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
+@@ -1464,7 +1480,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                         if (known_original) read_entry.value else 0,
+                         evm.journal.version,
+                         evm.access_list.version,
+-                        database.storage_epoch,
++                        storageBackend(database).storage_epoch,
+                         0,
+                         read_entry.slot_ptr,
+                         contract_addr.bytes,
+@@ -1510,7 +1526,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                         const contract_addr = ctx.frame.contract_address;
+                         const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
+                         if (entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
+-                            entry.db_epoch == database.storage_epoch and entry.slotU256() == slot and
++                            entry.db_epoch == storageBackend(database).storage_epoch and entry.slotU256() == slot and
+                             slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes))
+                         {
+                             @branchHint(.likely);
+@@ -1540,12 +1556,23 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+             const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+             const value = sp[1];
+             const new_sp = sp + 2;
++            if (ctx.evm.is_static_context()) {
++                flush(ctx, new_sp, gas_in, new_sp[0]);
++                return .write_protection;
++            }
+             const addr = ctx.frame.contract_address;
+             const db = ctx.frame.getDatabase();
+             const hash = slot_hash.hash(addr.bytes, slot);
+-            const read_entry = if (comptime has_warm_slots)
+-                db.read_storage_entry_hashed(addr.bytes, slot, hash)
+-            else blk: {
++            const read_entry = if (comptime has_warm_slots) blk: {
++                const re = db.read_storage_entry_hashed(addr.bytes, slot, hash);
++                if (comptime @hasField(FrameType.config.DatabaseType, "failure")) {
++                    if (db.failure != null) {
++                        flush(ctx, new_sp, gas_in, new_sp[0]);
++                        return .allocation_error;
++                    }
++                }
++                break :blk re;
++            } else blk: {
+                 const loaded = db.read_storage_hashed(addr.bytes, slot, hash);
+                 const cur = if (comptime Baseline.read_can_fail) loaded catch {
+                     flush(ctx, new_sp, gas_in, new_sp[0]);
+@@ -1577,10 +1604,6 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                     return .out_of_gas;
+                 }
+             }
+-            if (ctx.evm.is_static_context()) {
+-                flush(ctx, new_sp, gas_after, new_sp[0]);
+-                return .write_protection;
+-            }
+             if (original_opt == null) {
+                 ctx.evm.record_storage_change_hashed(addr, slot, hash, original) catch {
+                     flush(ctx, new_sp, gas_after, new_sp[0]);
+@@ -1627,8 +1650,8 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                         original,
+                         ctx.evm.journal.version,
+                         ctx.evm.access_list.version,
+-                        db.storage_epoch,
+-                        if (value != current) db.snapshot_epoch else 0,
++                        storageBackend(db).storage_epoch,
++                        if (value != current) storageBackend(db).snapshot_epoch else 0,
+                         final_slot_ptr,
+                         addr.bytes,
+                         true,
+@@ -1685,16 +1708,17 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                             const value = sp[1];
+                             const contract_addr = ctx.frame.contract_address;
+                             const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
++                            const sdb = storageBackend(database);
+                             if (entry.has_original and
+                                 entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
+-                                entry.db_epoch == database.storage_epoch and entry.slotU256() == slot and
++                                entry.db_epoch == sdb.storage_epoch and entry.slotU256() == slot and
+                                 slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes) and !evm.is_static_context())
+                             {
+                                 const slot_ptr = entry.slotPtr();
+                                 const current_value: u256 = if (slot_ptr) |p| p.* else 0;
+                                 const can_inplace = (value == current_value) or
+                                     (entry.writable and entry.original_recorded and slot_ptr != null and
+-                                        entry.undo_snapshot_ver == database.snapshot_epoch and
++                                        entry.undo_snapshot_ver == sdb.snapshot_epoch and
+                                         (current_value == 0) == (value == 0));
+                                 if (can_inplace) {
+                                     @branchHint(.likely);
+@@ -1835,7 +1859,15 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                             flush(ctx, new_sp, gas, new_tos);
+                             return .invalid_jump;
+                         }
+-                        if (target <= cur_pc) ctx.cold_jumps.noteBackJump(cur_pc, target, ctx.code_len, &looping);
++                        if (target <= cur_pc) {
++                            if (comptime @hasDecl(FrameType.config.DatabaseType, "tickCancelBackedge")) {
++                                if (ctx.evm.database.tickCancelBackedge()) {
++                                    flush(ctx, new_sp, gas, new_tos);
++                                    return .allocation_error;
++                                }
++                            }
++                            ctx.cold_jumps.noteBackJump(cur_pc, target, ctx.code_len, &looping);
++                        }
+                     } else {
+                         switch (ctx.cold_jumps.validate(
+                             ctx.code_ptr[0..ctx.code_len],
+@@ -1915,6 +1947,12 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+                             }
+                             var looping = false;
+                             const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
++                            if (comptime @hasDecl(FrameType.config.DatabaseType, "tickCancelBackedge")) {
++                                if (ctx.evm.database.tickCancelBackedge()) {
++                                    flush(ctx, new_sp, gas_after_jd, new_sp[0]);
++                                    return .allocation_error;
++                                }
++                            }
+                             ctx.cold_jumps.noteBackJump(cur_pc, target, ctx.code_len, &looping);
+                             if (!looping or !ctx.allow_promote) {
+                                 return next(ctx, target_ptr + 1, new_sp, gas_after_jd, new_sp[0]);
+@@ -2147,6 +2185,9 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
+             if (@intFromPtr(target_ptr) > @intFromPtr(jump_pc)) return target_ptr;
+             var looping = false;
+             const cur_pc = @intFromPtr(jump_pc) - @intFromPtr(ctx.code_ptr);
++            if (comptime @hasDecl(FrameType.config.DatabaseType, "tickCancelBackedge")) {
++                if (ctx.evm.database.tickCancelBackedge()) return null;
++            }
+             ctx.cold_jumps.noteBackJump(cur_pc, imm, ctx.code_len, &looping);
+             if (looping and ctx.allow_promote) return null;
+             return target_ptr;
+diff --git a/src/instructions/handlers_context.zig b/src/instructions/handlers_context.zig
+index 8153ad1..3cc5caf 100644
+--- a/src/instructions/handlers_context.zig
++++ b/src/instructions/handlers_context.zig
+@@ -639,6 +639,15 @@ pub fn Handlers(FrameType: type) type {
+                     return dispatch_next.nextInstruction(FrameType, self, cursor, .EXTCODEHASH);
+                 }
+             }
++            if (comptime @hasDecl(FrameType.config.DatabaseType, "getExtCodeHash")) {
++                const host_hash = self.getDatabase().getExtCodeHash(addr.bytes) catch {
++                    self.afterComplete(.EXTCODEHASH);
++                    return Error.AllocationError;
++                };
++                const hash_word = @as(WordType, @truncate(std.mem.readInt(u256, &host_hash, .big)));
++                self.stack.set_top_unsafe(hash_word);
++                return dispatch_next.nextInstruction(FrameType, self, cursor, .EXTCODEHASH);
++            }
+ 
+             const account = self.getDatabase().get_account(addr.bytes) catch |err| switch (err) {
+                 else => {
+diff --git a/src/instructions/handlers_jump.zig b/src/instructions/handlers_jump.zig
+index f82dc39..de37950 100644
+--- a/src/instructions/handlers_jump.zig
++++ b/src/instructions/handlers_jump.zig
+@@ -50,6 +50,12 @@ pub fn Handlers(FrameType: type) type {
+             );
+             const dest = s.pop_unsafe();
+             const target = resolve(self, dest) orelse return N.exit(self, .JUMP, s, gas, .invalid_jump);
++            if (comptime @hasDecl(FrameType.config.DatabaseType, "tickCancelBackedge")) {
++                if (@intFromPtr(target) <= @intFromPtr(cursor) and self.getDatabase().tickCancelBackedge()) {
++                    @branchHint(.cold);
++                    return N.exit(self, .JUMP, s, gas, .allocation_error);
++                }
++            }
+             return N.jump(self, .JUMP, target, s, gas);
+         }
+ 
+@@ -77,6 +83,12 @@ pub fn Handlers(FrameType: type) type {
+             const condition = s.pop_unsafe();
+             if (condition == 0) return N.next(self, .JUMPI, cursor, s, gas);
+             const target = resolve(self, dest) orelse return N.exit(self, .JUMPI, s, gas, .invalid_jump);
++            if (comptime @hasDecl(FrameType.config.DatabaseType, "tickCancelBackedge")) {
++                if (@intFromPtr(target) <= @intFromPtr(cursor) and self.getDatabase().tickCancelBackedge()) {
++                    @branchHint(.cold);
++                    return N.exit(self, .JUMPI, s, gas, .allocation_error);
++                }
++            }
+             return N.jump(self, .JUMPI, target, s, gas);
+         }
+ 
+@@ -184,6 +196,12 @@ pub fn Handlers(FrameType: type) type {
+                 self.afterInstruction(opcode, landing[0].opcode_handler, landing);
+                 return enterBlock(self, .JUMPDEST, landing, s, gas_before);
+             }
++            if (comptime @hasDecl(FrameType.config.DatabaseType, "tickCancelBackedge")) {
++                if (self.getDatabase().tickCancelBackedge()) {
++                    @branchHint(.cold);
++                    return N.exit(self, opcode, s, gas_before, .allocation_error);
++                }
++            }
+             switch (checkBlock(self, meta, s, gas_before)) {
+                 .halt => |halt| return N.exit(self, opcode, s, halt.gas, halt.code),
+                 .ok => |gas| return N.jump(self, opcode, target, s, gas),
+diff --git a/src/instructions/handlers_storage.zig b/src/instructions/handlers_storage.zig
+index b0af6f4..88f2996 100644
+--- a/src/instructions/handlers_storage.zig
++++ b/src/instructions/handlers_storage.zig
+@@ -30,6 +30,20 @@ pub fn Handlers(FrameType: type) type {
+         else
+             GasConstants.ColdSloadCost;
+ 
++        const StorageDb = if (@hasDecl(FrameType.config.DatabaseType, "StorageBackend"))
++            FrameType.config.DatabaseType.StorageBackend
++        else
++            FrameType.config.DatabaseType;
++
++        inline fn storageBackend(db: *FrameType.config.DatabaseType) *StorageDb {
++            return if (comptime @hasDecl(FrameType.config.DatabaseType, "storageBackend"))
++                db.storageBackend()
++            else
++                db;
++        }
++
++        const has_storage_epoch = @hasField(StorageDb, "storage_epoch");
++
+         /// True when the frame's EVM and database take a precomputed slot hash, so
+         /// one opcode hashes `(address, slot)` once for the access list, the
+         /// journal and the slot store. Other hosts (test doubles, custom databases)
+@@ -39,7 +53,7 @@ pub fn Handlers(FrameType: type) type {
+             @hasDecl(FrameType.Evm, "record_storage_change_hashed") and
+             @hasDecl(FrameType.config.DatabaseType, "read_storage_hashed") and
+             @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed");
+-        /// True when a hashed read can fail (`SpeculativeDb`).
++        /// True when a hashed read can fail (`SpeculativeDb`, `CallbackHostDb`).
+         const read_can_fail = hashed and slot_hash.readCanFail(FrameType.config.DatabaseType);
+ 
+         /// Native `preserve_none` SLOAD (0x54) for hashed storage databases.
+@@ -58,17 +72,18 @@ pub fn Handlers(FrameType: type) type {
+             if (comptime hashed) {
+                 var s = N.StackView.init(sp, t0, t1, t2, t3);
+                 N.before(self, .SLOAD, cursor, s, gas);
+-                if (comptime has_fast_slot_update and @hasField(FrameType.config.DatabaseType, "storage_epoch")) {
++                if (comptime has_fast_slot_update and has_storage_epoch) {
+                     const evm = self.getEvm();
+                     if (evm.warm_slots) |ws| {
+                         const database = self.getDatabase();
++                        const sdb = storageBackend(database);
+                         if (evm.warm_slots_db_ptr == @intFromPtr(database)) {
+                             const slot = s.peek_unsafe();
+                             const contract_addr = self.contract_address;
+                             const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
+                             if (entry.journal_ver == evm.journal.version and
+                                 entry.access_ver == evm.access_list.version and
+-                                entry.db_epoch == database.storage_epoch and entry.slotU256() == slot and
++                                entry.db_epoch == sdb.storage_epoch and entry.slotU256() == slot and
+                                 slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes))
+                             {
+                                 @branchHint(.likely);
+@@ -157,6 +172,12 @@ pub fn Handlers(FrameType: type) type {
+                     return N.exit(self, .SLOAD, s, gas, .out_of_gas);
+                 };
+             const read_entry = database.read_storage_entry_hashed(contract_addr.bytes, slot, hash);
++            if (comptime @hasField(FrameType.config.DatabaseType, "failure")) {
++                if (database.failure != null) {
++                    @branchHint(.cold);
++                    return N.exit(self, .SLOAD, s, gas_after, .allocation_error);
++                }
++            }
+             if (read_entry.slot_ptr != null or read_entry.value == 0) {
+                 const known_original = (surcharge > 0) or !evm.journal.original_storage_dirty;
+                 const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
+@@ -165,7 +186,7 @@ pub fn Handlers(FrameType: type) type {
+                     if (known_original) read_entry.value else 0,
+                     evm.journal.version,
+                     evm.access_list.version,
+-                    database.storage_epoch,
++                    storageBackend(database).storage_epoch,
+                     0,
+                     read_entry.slot_ptr,
+                     contract_addr.bytes,
+@@ -208,10 +229,11 @@ pub fn Handlers(FrameType: type) type {
+                 }
+                 var s = N.StackView.init(sp, t0, t1, t2, t3);
+                 N.before(self, .SSTORE, cursor, s, gas);
+-                if (comptime has_fast_slot_update and @hasField(FrameType.config.DatabaseType, "storage_epoch")) {
++                if (comptime has_fast_slot_update and has_storage_epoch) {
+                     const evm = self.getEvm();
+                     if (evm.warm_slots) |ws| {
+                         const database = self.getDatabase();
++                        const sdb = storageBackend(database);
+                         if (evm.warm_slots_db_ptr == @intFromPtr(database)) {
+                             const slot = s.peek_unsafe();
+                             const value = s.sp[1];
+@@ -220,14 +242,14 @@ pub fn Handlers(FrameType: type) type {
+                             if (entry.has_original and
+                                 entry.journal_ver == evm.journal.version and
+                                 entry.access_ver == evm.access_list.version and
+-                                entry.db_epoch == database.storage_epoch and entry.slotU256() == slot and
++                                entry.db_epoch == sdb.storage_epoch and entry.slotU256() == slot and
+                                 slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes) and !evm.is_static_context())
+                             {
+                                 const slot_ptr = entry.slotPtr();
+                                 const current_value: u256 = if (slot_ptr) |p| p.* else 0;
+                                 const can_inplace = (value == current_value) or
+                                     (entry.writable and entry.original_recorded and slot_ptr != null and
+-                                        entry.undo_snapshot_ver == database.snapshot_epoch and
++                                        entry.undo_snapshot_ver == sdb.snapshot_epoch and
+                                         (current_value == 0) == (value == 0));
+                                 if (can_inplace) {
+                                     @branchHint(.likely);
+@@ -294,16 +316,21 @@ pub fn Handlers(FrameType: type) type {
+             const value = s.pop_unsafe();
+             const contract_addr = self.contract_address;
+             const evm = self.getEvm();
++            if (evm.is_static_context()) {
++                @branchHint(.cold);
++                return N.exit(self, .SSTORE, s, gas, .write_protection);
++            }
+             const database = self.getDatabase();
+             const hash = slot_hash.hash(contract_addr.bytes, slot);
+-            if (comptime has_fast_slot_update and @hasField(FrameType.config.DatabaseType, "storage_epoch")) {
++            if (comptime has_fast_slot_update and has_storage_epoch) {
+                 const ws = evm.getWarmSlotsFor(@intFromPtr(database)) catch {
+                     @branchHint(.cold);
+                     return N.exit(self, .SSTORE, s, gas, .allocation_error);
+                 };
++                const sdb = storageBackend(database);
+                 const jv = evm.journal.version;
+                 const av = evm.access_list.version;
+-                const de = database.storage_epoch;
++                const de = sdb.storage_epoch;
+                 const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
+                 if (entry.has_original and
+                     entry.journal_ver == jv and entry.access_ver == av and
+@@ -338,7 +365,7 @@ pub fn Handlers(FrameType: type) type {
+                             };
+                             entry.original_recorded = true;
+                         }
+-                        const snap_ep = database.snapshot_epoch;
++                        const snap_ep = sdb.snapshot_epoch;
+                         if (entry.writable) {
+                             if (entry.slotPtr()) |slot_ptr| {
+                                 const fast_ok = if (entry.undo_snapshot_ver == snap_ep and (current_value == 0) == (value == 0)) blk: {
+@@ -373,7 +400,7 @@ pub fn Handlers(FrameType: type) type {
+                             @branchHint(.cold);
+                             return N.exit(self, .SSTORE, s, gas_after, if (err == error.WriteProtection) .write_protection else .allocation_error);
+                         };
+-                        entry.db_epoch = database.storage_epoch;
++                        entry.db_epoch = sdb.storage_epoch;
+                         entry.undo_snapshot_ver = snap_ep;
+                         entry.setSlotPtr(new_ptr);
+                         entry.writable = true;
+@@ -394,9 +421,16 @@ pub fn Handlers(FrameType: type) type {
+                     return N.next(self, .SSTORE, cursor, s, gas_after);
+                 }
+             }
+-            const read_entry = if (comptime has_fast_slot_update)
+-                database.read_storage_entry_hashed(contract_addr.bytes, slot, hash)
+-            else if (comptime read_can_fail)
++            const read_entry = if (comptime has_fast_slot_update) blk: {
++                const re = database.read_storage_entry_hashed(contract_addr.bytes, slot, hash);
++                if (comptime @hasField(FrameType.config.DatabaseType, "failure")) {
++                    if (database.failure != null) {
++                        @branchHint(.cold);
++                        return N.exit(self, .SSTORE, s, gas, .allocation_error);
++                    }
++                }
++                break :blk re;
++            } else if (comptime read_can_fail)
+                 .{
+                     .value = database.read_storage_hashed(contract_addr.bytes, slot, hash) catch {
+                         @branchHint(.cold);
+@@ -476,20 +510,21 @@ pub fn Handlers(FrameType: type) type {
+                     }
+                 }
+             }
+-            if (comptime has_fast_slot_update and @hasField(FrameType.config.DatabaseType, "storage_epoch")) {
++            if (comptime has_fast_slot_update and has_storage_epoch) {
+                 if (final_slot_ptr != null or value == 0) {
+                     const ws = evm.getWarmSlotsFor(@intFromPtr(database)) catch {
+                         @branchHint(.cold);
+                         return N.exit(self, .SSTORE, s, gas_after, .allocation_error);
+                     };
++                    const sdb = storageBackend(database);
+                     const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
+                     entry.* = FrameType.Evm.WarmSlotEntry.make(
+                         slot,
+                         original_value,
+                         evm.journal.version,
+                         evm.access_list.version,
+-                        database.storage_epoch,
+-                        if (value != current_value) database.snapshot_epoch else 0,
++                        sdb.storage_epoch,
++                        if (value != current_value) sdb.snapshot_epoch else 0,
+                         final_slot_ptr,
+                         contract_addr.bytes,
+                         true,
+diff --git a/src/instructions/handlers_system.zig b/src/instructions/handlers_system.zig
+index 91925cf..a8b7287 100644
+--- a/src/instructions/handlers_system.zig
++++ b/src/instructions/handlers_system.zig
+@@ -75,6 +75,9 @@ pub fn Handlers(FrameType: type) type {
+             if (comptime @hasDecl(@TypeOf(db.*), "evmc_account_exists")) {
+                 if (db.evmc_account_exists(addr.bytes)) |exists| return !exists;
+             }
++            if (comptime @hasDecl(@TypeOf(db.*), "isDeadAccountHost")) {
++                return db.isDeadAccountHost(addr.bytes) catch return Error.AllocationError;
++            }
+             const account = db.get_account(addr.bytes) catch return Error.AllocationError;
+             if (account) |existing| return existing.is_empty();
+             return true;
+@@ -115,6 +118,14 @@ pub fn Handlers(FrameType: type) type {
+             if (comptime @hasDecl(@TypeOf(db.*), "cachedCode")) {
+                 if (db.cachedCode(addr.bytes) != null) return .{ .delegate = null, .empty = false };
+             }
++            if (comptime @hasDecl(@TypeOf(db.*), "resolveCodeTarget")) {
++                const resolved = db.resolveCodeTarget(addr.bytes) catch return Error.AllocationError;
++                if (resolved.delegate) |del| {
++                    return .{ .delegate = .{ .bytes = del }, .empty = false };
++                }
++                const empty = !resolved.has_code and (!isZeroHighAddressBytes(addr) or !isActiveBuiltinPrecompile(addr));
++                return .{ .delegate = null, .empty = empty };
++            }
+             const account = db.get_account(addr.bytes) catch return Error.AllocationError;
+             const existing = account orelse {
+                 const empty = !isZeroHighAddressBytes(addr) or !isActiveBuiltinPrecompile(addr);
+@@ -364,6 +375,13 @@ pub fn Handlers(FrameType: type) type {
+ 
+             var result = evm.inner_call(buildCallParams(self, kind, addr, value, input, forwarded));
+             defer if (result.trace) |*trace| trace.deinit();
++            if (comptime @hasField(@TypeOf(evm.database.*), "cancelled")) {
++                if (evm.database.cancelled) {
++                    @branchHint(.cold);
++                    self.afterComplete(opcode);
++                    return Error.AllocationError;
++                }
++            }
+ 
+             const returned = std.math.cast(FrameType.GasType, result.gas_left) orelse {
+                 @branchHint(.cold);
+@@ -546,6 +564,13 @@ pub fn Handlers(FrameType: type) type {
+                     forwarded,
+                     out_buf,
+                 );
++                if (comptime @hasField(@TypeOf(evm.database.*), "cancelled")) {
++                    if (evm.database.cancelled) {
++                        @branchHint(.cold);
++                        const s = N.StackView.init(sp, t0, t1, t2, t3);
++                        return N.exit(self, .CALL, s, gas, .allocation_error);
++                    }
++                }
+                 rem_gas += @intCast(outcome.gas_left);
+                 const next = cursor + 1;
+                 return @call(
+@@ -670,6 +695,13 @@ pub fn Handlers(FrameType: type) type {
+                             forwarded,
+                             out_buf,
+                         );
++                        if (comptime @hasField(@TypeOf(evm.database.*), "cancelled")) {
++                            if (evm.database.cancelled) {
++                                @branchHint(.cold);
++                                const s = N.StackView.init(sp, t0, t1, t2, t3);
++                                return N.exit(self, .DELEGATECALL, s, gas, .allocation_error);
++                            }
++                        }
+                         rem_gas += @intCast(outcome.gas_left);
+                         const next = cursor + 1;
+                         return @call(
+@@ -681,9 +713,14 @@ pub fn Handlers(FrameType: type) type {
+                 }
+                 if (comptime !hardfork.isAtLeast(.PRAGUE)) break :fast;
+                 if (sp[3] != 0 or sp[5] != 0) break :fast;
+-                const acc = evm.database.get_account(addr.bytes) catch break :fast;
+-                if (acc) |existing| {
+-                    if (existing.has_code() or existing.get_effective_code_address() != null) break :fast;
++                if (comptime @hasDecl(@TypeOf(evm.database.*), "resolveCodeTarget")) {
++                    const resolved = evm.database.resolveCodeTarget(addr.bytes) catch break :fast;
++                    if (resolved.has_code or resolved.delegate != null) break :fast;
++                } else {
++                    const acc = evm.database.get_account(addr.bytes) catch break :fast;
++                    if (acc) |existing| {
++                        if (existing.has_code() or existing.get_effective_code_address() != null) break :fast;
++                    }
+                 }
+                 const access_cost = evm.accessNonPrecompileAddress(addr) catch {
+                     @branchHint(.cold);
+@@ -810,6 +847,13 @@ pub fn Handlers(FrameType: type) type {
+                     forwarded,
+                     out_buf,
+                 );
++                if (comptime @hasField(@TypeOf(evm.database.*), "cancelled")) {
++                    if (evm.database.cancelled) {
++                        @branchHint(.cold);
++                        const s = N.StackView.init(sp, t0, t1, t2, t3);
++                        return N.exit(self, .STATICCALL, s, gas, .allocation_error);
++                    }
++                }
+                 rem_gas += @intCast(outcome.gas_left);
+                 const next = cursor + 1;
+                 return @call(
+@@ -932,6 +976,13 @@ pub fn Handlers(FrameType: type) type {
+             // Evm.inner_call maintains the EIP-211 return data buffer.
+             var result = evm.inner_call(params);
+             defer if (result.trace) |*trace| trace.deinit();
++            if (comptime @hasField(@TypeOf(evm.database.*), "cancelled")) {
++                if (evm.database.cancelled) {
++                    @branchHint(.cold);
++                    self.afterComplete(opcode);
++                    return Error.AllocationError;
++                }
++            }
+ 
+             self.gas_remaining = std.math.cast(FrameType.GasType, result.gas_left) orelse {
+                 self.afterComplete(opcode);
+@@ -1126,10 +1177,16 @@ pub fn Handlers(FrameType: type) type {
+             // that actually receives a balance. On Amsterdam+ (EIP-8037) charged as state gas.
+             if (comptime hardfork.isAtLeast(.TANGERINE_WHISTLE)) {
+                 const charge_new_account = if (comptime fork_gas.newAccountNeedsValue(hardfork)) blk: {
+-                    const balance = evm.database.get_balance(self.contract_address.bytes) catch {
+-                        self.afterComplete(.SELFDESTRUCT);
+-                        return Error.AllocationError;
+-                    };
++                    const balance = if (comptime @hasDecl(@TypeOf(evm.database.*), "readBalanceOnly"))
++                        evm.database.readBalanceOnly(self.contract_address.bytes) catch {
++                            self.afterComplete(.SELFDESTRUCT);
++                            return Error.AllocationError;
++                        }
++                    else
++                        evm.database.get_balance(self.contract_address.bytes) catch {
++                            self.afterComplete(.SELFDESTRUCT);
++                            return Error.AllocationError;
++                        };
+                     const dead = isDeadAccount(self, recipient) catch |err| {
+                         self.afterComplete(.SELFDESTRUCT);
+                         return err;
+diff --git a/src/instructions/keccak_cache.zig b/src/instructions/keccak_cache.zig
+index c4c417b..7501832 100644
+--- a/src/instructions/keccak_cache.zig
++++ b/src/instructions/keccak_cache.zig
+@@ -56,6 +56,16 @@ const CacheState = enum(u8) {
+ 
+ threadlocal var cache_state: CacheState = .uninitialized;
+ threadlocal var cache_table: ?[*]Entry = null;
++threadlocal var saw_hit: bool = false;
++
++/// Non-allocating observation of this thread only. No input or digest is exposed.
++pub fn status() c_int {
++    return switch (cache_state) {
++        .uninitialized => 0,
++        .active => if (saw_hit) 2 else 1,
++        .disabled => -1,
++    };
++}
+ 
+ inline fn tableAllocator() std.mem.Allocator {
+     return if (comptime is_wasm) std.heap.wasm_allocator else std.heap.page_allocator;
+@@ -124,6 +134,7 @@ noinline fn initTable() ?[*]Entry {
+             _ = pthread_setspecific(key, slice.ptr);
+         }
+     }
++    saw_hit = false;
+     cache_table = slice.ptr;
+     cache_state = .active;
+     return slice.ptr;
+@@ -189,6 +200,7 @@ pub inline fn keccak256Word(input: []const u8) u256 {
+         const entry = &table[@as(usize, @truncate(h)) & index_mask];
+         if (entry.len == 64 and entry.hash == h and eql64(&entry.data, input.ptr)) {
+             @branchHint(.likely);
++            saw_hit = true;
+             return entry.digest;
+         }
+         return fillMiss(entry, h, input);
+@@ -198,6 +210,7 @@ pub inline fn keccak256Word(input: []const u8) u256 {
+         const entry = &table[@as(usize, @truncate(h)) & index_mask];
+         if (entry.len == 32 and entry.hash == h and eql32(&entry.data, input.ptr)) {
+             @branchHint(.likely);
++            saw_hit = true;
+             return entry.digest;
+         }
+         return fillMiss(entry, h, input);
+@@ -219,6 +232,7 @@ noinline fn lookupGeneral(table: [*]Entry, input: []const u8) u256 {
+     const h = std.hash.Wyhash.hash(len, input);
+     const entry = &table[@as(usize, @truncate(h)) & index_mask];
+     if (entry.len == @as(u8, @intCast(len)) and entry.hash == h and std.mem.eql(u8, entry.data[0..len], input)) {
++        saw_hit = true;
+         return entry.digest;
+     }
+     return fillMiss(entry, h, input);
+diff --git a/src/jit/evm_bridge.zig b/src/jit/evm_bridge.zig
+index eb40a01..cf1614f 100644
+--- a/src/jit/evm_bridge.zig
++++ b/src/jit/evm_bridge.zig
+@@ -81,10 +81,22 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             !EvmType.tracing_enabled and
+             EvmType.Inspector == void;
+ 
++        const StorageDb = if (@hasDecl(EvmType.Db, "StorageBackend"))
++            EvmType.Db.StorageBackend
++        else
++            EvmType.Db;
++
++        inline fn storageBackend(db: *EvmType.Db) *StorageDb {
++            return if (comptime @hasDecl(EvmType.Db, "storageBackend"))
++                db.storageBackend()
++            else
++                db;
++        }
++
+         const inline_storage_supported = has_warm_slots and
+-            @hasField(EvmType.Db, "transient_cache") and
+-            @hasField(EvmType.Db, "transient_epoch") and
+-            @hasField(EvmType.Db, "snapshot_epoch") and
++            @hasField(StorageDb, "transient_cache") and
++            @hasField(StorageDb, "transient_epoch") and
++            @hasField(StorageDb, "snapshot_epoch") and
+             @hasDecl(EvmType.Db, "get_transient_storage") and
+             @hasDecl(EvmType.Db, "set_transient_storage") and
+             fork_gas.hasAccessLists(hardfork) and
+@@ -96,7 +108,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+ 
+         comptime {
+             if (inline_storage_supported) {
+-                const TEntry = EvmType.Db.TransientCacheEntry;
++                const TEntry = StorageDb.TransientCacheEntry;
+                 const TAbi = root.TransientCacheEntryAbi;
+                 if (@sizeOf(TEntry) != @sizeOf(TAbi) or
+                     @offsetOf(TEntry, "key_limbs") != @offsetOf(TAbi, "key_limbs") or
+@@ -122,7 +134,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+                     @offsetOf(WEntry, "original_recorded") != @offsetOf(WAbi, "original_recorded") or
+                     @offsetOf(WEntry, "writable") != @offsetOf(WAbi, "writable") or
+                     EvmType.warm_slots_bits != 8 or
+-                    EvmType.Db.transient_cache_len != 16)
++                    StorageDb.transient_cache_len != 16)
+                 {
+                     @compileError("EvmWarmSlotEntry drifted from WarmSlotEntryAbi");
+                 }
+@@ -141,6 +153,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+         };
+ 
+         cache: ?root.JitCache = null,
++            wide_chain: bool = false,
+         stats: Stats = .{},
+         last_compile_event: root.audit.CompileEvent = .{},
+ 
+@@ -651,7 +664,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+         const has_fast_slot_update = @hasDecl(EvmType.Db, "read_storage_entry_hashed") and
+             @hasDecl(EvmType.Db, "try_update_slot_fast");
+         const has_warm_slots = has_fast_slot_update and
+-            @hasField(EvmType.Db, "storage_epoch") and
++            @hasField(StorageDb, "storage_epoch") and
+             @hasField(EvmType, "warm_slots");
+ 
+         fn sloadDirect(raw: *anyopaque) callconv(.c) u32 {
+@@ -672,11 +685,12 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             if (comptime has_warm_slots) {
+                 if (evm.warm_slots) |ws| {
+                     const db = frame.getDatabase();
++                    const sdb = storageBackend(db);
+                     if (evm.warm_slots_db_ptr == @intFromPtr(db)) {
+                         const entry = &ws[EvmType.warmSlotIndex(addr.bytes, slot)];
+                         if (entry.journal_ver == evm.journal.version and
+                             entry.access_ver == evm.access_list.version and
+-                            entry.db_epoch == db.storage_epoch and entry.slotU256() == slot and
++                            entry.db_epoch == sdb.storage_epoch and entry.slotU256() == slot and
+                             slot_key.bytesEqual(20, &entry.address, &addr.bytes))
+                         {
+                             @branchHint(.likely);
+@@ -709,13 +723,14 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+                 state.exit = .allocation_error;
+                 return false;
+             };
++            const sdb = storageBackend(db);
+             const entry = &ws[EvmType.warmSlotIndex(addr.bytes, slot)];
+             entry.* = EvmType.WarmSlotEntry.make(
+                 slot,
+                 original_value,
+                 evm.journal.version,
+                 evm.access_list.version,
+-                db.storage_epoch,
++                sdb.storage_epoch,
+                 undo_snapshot_ver,
+                 slot_ptr,
+                 addr.bytes,
+@@ -724,7 +739,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+                 writable,
+             );
+             if (comptime inline_storage_supported) {
+-                const partition = if (comptime @hasField(EvmType.Db, "partition_storage")) db.partition_storage else false;
++                const partition = if (comptime @hasField(StorageDb, "partition_storage")) sdb.partition_storage else false;
+                 if (!partition) ctx.warm_slots = @ptrCast(&ws[0]);
+             }
+             return true;
+@@ -755,6 +770,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             const db = frame.getDatabase();
+             if (comptime has_warm_slots) {
+                 const read_entry = db.read_storage_entry_hashed(addr.bytes, slot, hash);
++                if (comptime @hasField(EvmType.Db, "failure")) {
++                    if (db.failure != null) {
++                        @branchHint(.cold);
++                        state.exit = .allocation_error;
++                        return haltCode(.allocation_error);
++                    }
++                }
+                 if (read_entry.slot_ptr != null or read_entry.value == 0) {
+                     const is_cold = if (comptime fork_gas.hasAccessLists(hardfork))
+                         access_cost == cold_sload_cost
+@@ -794,16 +816,16 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+             const frame = state.frame;
+             const evm = frame.getEvm();
+-            if (ctx.gas_remaining <= @as(i64, @intCast(fork_gas.sstore_sentry_gas))) {
+-                @branchHint(.cold);
+-                state.exit = .out_of_gas;
+-                return exitCode(.out_of_gas);
+-            }
+             if (evm.is_static_context()) {
+                 @branchHint(.cold);
+                 state.exit = .write_protection;
+                 return haltCode(.write_protection);
+             }
++            if (ctx.gas_remaining <= @as(i64, @intCast(fork_gas.sstore_sentry_gas))) {
++                @branchHint(.cold);
++                state.exit = .out_of_gas;
++                return exitCode(.out_of_gas);
++            }
+             const sp = ctx.stack_ptr;
+             const slot = sp[0];
+             const value = sp[1];
+@@ -811,19 +833,20 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             if (comptime has_warm_slots) {
+                 if (evm.warm_slots) |ws| {
+                     const db = frame.getDatabase();
++                    const sdb = storageBackend(db);
+                     if (evm.warm_slots_db_ptr == @intFromPtr(db)) {
+                         const entry = &ws[EvmType.warmSlotIndex(addr.bytes, slot)];
+                         if (entry.has_original and
+                             entry.journal_ver == evm.journal.version and
+                             entry.access_ver == evm.access_list.version and
+-                            entry.db_epoch == db.storage_epoch and entry.slotU256() == slot and
++                            entry.db_epoch == sdb.storage_epoch and entry.slotU256() == slot and
+                             slot_key.bytesEqual(20, &entry.address, &addr.bytes))
+                         {
+                             const slot_ptr = entry.slotPtr();
+                             const current: u256 = if (slot_ptr) |p| p.* else 0;
+                             const can_inplace = (value == current) or
+                                 (entry.writable and entry.original_recorded and slot_ptr != null and
+-                                    entry.undo_snapshot_ver == db.snapshot_epoch and
++                                    entry.undo_snapshot_ver == sdb.snapshot_epoch and
+                                     (current == 0) == (value == 0));
+                             if (can_inplace) {
+                                 @branchHint(.likely);
+@@ -862,9 +885,17 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             const evm = frame.getEvm();
+             const db = frame.getDatabase();
+             const hash = slot_hash.hash(addr.bytes, slot);
+-            const read_entry = if (comptime has_fast_slot_update)
+-                db.read_storage_entry_hashed(addr.bytes, slot, hash)
+-            else if (comptime read_can_fail)
++            const read_entry = if (comptime has_fast_slot_update) blk: {
++                const re = db.read_storage_entry_hashed(addr.bytes, slot, hash);
++                if (comptime @hasField(EvmType.Db, "failure")) {
++                    if (db.failure != null) {
++                        @branchHint(.cold);
++                        state.exit = .allocation_error;
++                        return haltCode(.allocation_error);
++                    }
++                }
++                break :blk re;
++            } else if (comptime read_can_fail)
+                 .{
+                     .value = db.read_storage_hashed(addr.bytes, slot, hash) catch {
+                         @branchHint(.cold);
+@@ -956,7 +987,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+                         true,
+                         true,
+                         final_writable,
+-                        if (value != current) db.snapshot_epoch else 0,
++                        if (value != current) storageBackend(db).snapshot_epoch else 0,
+                         original,
+                         final_slot_ptr,
+                     )) return haltCode(.allocation_error);
+@@ -1426,6 +1457,26 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+                 const addr_int: u160 = @truncate(sp[0]);
+                 var addr: primitives.Address = undefined;
+                 std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
++                if (comptime @hasDecl(EvmType.Db, "getExtCodeHash")) {
++                    const access_cost = evm.access_address(addr) catch {
++                        @branchHint(.cold);
++                        state.exit = .allocation_error;
++                        return haltCode(.allocation_error);
++                    };
++                    if (!hasGas(ctx.gas_remaining, access_cost)) {
++                        @branchHint(.cold);
++                        state.exit = .out_of_gas;
++                        return exitCode(.out_of_gas);
++                    }
++                    ctx.gas_remaining -= @intCast(access_cost);
++                    const host_hash = frame.getDatabase().getExtCodeHash(addr.bytes) catch {
++                        @branchHint(.cold);
++                        state.exit = .allocation_error;
++                        return haltCode(.allocation_error);
++                    };
++                    sp[0] = std.mem.readInt(u256, &host_hash, .big);
++                    return 0;
++                }
+                 const acc = frame.getDatabase().get_account(addr.bytes) catch {
+                     @branchHint(.cold);
+                     state.exit = .allocation_error;
+@@ -1484,12 +1535,22 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+                     return exitCode(.out_of_gas);
+                 }
+                 ctx.gas_remaining -= @intCast(access_cost);
+-                const acc = frame.getDatabase().get_account(addr.bytes) catch {
+-                    @branchHint(.cold);
+-                    state.exit = .allocation_error;
+-                    return haltCode(.allocation_error);
++                const db = frame.getDatabase();
++                const value = if (comptime @hasDecl(EvmType.Db, "readBalanceOnly"))
++                    db.readBalanceOnly(addr.bytes) catch {
++                        @branchHint(.cold);
++                        state.exit = .allocation_error;
++                        return haltCode(.allocation_error);
++                    }
++                else blk: {
++                    const acc = db.get_account(addr.bytes) catch {
++                        @branchHint(.cold);
++                        state.exit = .allocation_error;
++                        return haltCode(.allocation_error);
++                    };
++                    break :blk if (acc) |a| a.balance else 0;
+                 };
+-                sp[0] = if (acc) |a| a.balance else 0;
++                sp[0] = value;
+                 return 0;
+             }
+             return runOp(ctx, 0x31, true);
+@@ -1506,13 +1567,23 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+                     return exitCode(.out_of_gas);
+                 }
+                 ctx.gas_remaining -= 5;
+-                const acc = frame.getDatabase().get_account(frame.contract_address.bytes) catch {
+-                    @branchHint(.cold);
+-                    state.exit = .allocation_error;
+-                    return haltCode(.allocation_error);
++                const db = frame.getDatabase();
++                const value = if (comptime @hasDecl(EvmType.Db, "readBalanceOnly"))
++                    db.readBalanceOnly(frame.contract_address.bytes) catch {
++                        @branchHint(.cold);
++                        state.exit = .allocation_error;
++                        return haltCode(.allocation_error);
++                    }
++                else blk: {
++                    const acc = db.get_account(frame.contract_address.bytes) catch {
++                        @branchHint(.cold);
++                        state.exit = .allocation_error;
++                        return haltCode(.allocation_error);
++                    };
++                    break :blk if (acc) |a| a.balance else 0;
+                 };
+                 const new_sp = ctx.stack_ptr - 1;
+-                new_sp[0] = if (acc) |a| a.balance else 0;
++                new_sp[0] = value;
+                 ctx.stack_ptr = new_sp;
+                 return 0;
+             }
+@@ -1639,6 +1710,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             out_buf: []u8,
+         ) ?EvmType.NestedCallOutcome {
+             if (comptime !supported or EvmType.jit_audit_enabled) return null;
++            if (evm.jit_bridge.wide_chain) return null;
+             if (evm.depth >= EvmType.max_call_depth_const or code_bytes.len == 0) return null;
+             const gas_i64 = std.math.cast(i64, forwarded) orelse return null;
+             const cache = if (evm.jit_bridge.cache) |*c| c else return null;
+@@ -1676,6 +1748,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             const rc = prog.entry(&child_ctx);
+             if (rc == exitCode(.fallback)) return null;
+             evm.jit_bridge.stats.native_frames += 1;
++            if (comptime @hasField(@TypeOf(evm.database.*), "proof")) evm.database.proof += 1;
+ 
+             if (rc == exitCode(.return_ok) or rc == exitCode(.revert)) {
+                 const off = child_ctx.output_offset;
+@@ -1796,6 +1869,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+                     out_buf,
+                 );
+                 syncReturnDataToCtx(evm, ctx);
++                if (comptime @hasField(EvmType.Db, "cancelled")) {
++                    if (evm.database.cancelled) {
++                        @branchHint(.cold);
++                        state.exit = .allocation_error;
++                        return haltCode(.allocation_error);
++                    }
++                }
+                 ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
+                 sp[5] = @intFromBool(outcome.success);
+                 ctx.stack_ptr = sp + 5;
+@@ -1891,6 +1971,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+                     out_buf,
+                 );
+                 syncReturnDataToCtx(evm, ctx);
++                if (comptime @hasField(EvmType.Db, "cancelled")) {
++                    if (evm.database.cancelled) {
++                        @branchHint(.cold);
++                        state.exit = .allocation_error;
++                        return haltCode(.allocation_error);
++                    }
++                }
+                 ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
+                 sp[6] = @intFromBool(outcome.success);
+                 ctx.stack_ptr = sp + 6;
+@@ -1987,6 +2074,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+                     out_buf,
+                 );
+                 syncReturnDataToCtx(evm, ctx);
++                if (comptime @hasField(EvmType.Db, "cancelled")) {
++                    if (evm.database.cancelled) {
++                        @branchHint(.cold);
++                        state.exit = .allocation_error;
++                        return haltCode(.allocation_error);
++                    }
++                }
+                 ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
+                 sp[5] = @intFromBool(outcome.success);
+                 ctx.stack_ptr = sp + 5;
+@@ -2079,6 +2173,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             code_hash: ?[32]u8,
+         ) ?*const root.Program {
+             if (comptime !supported) return null;
++            if (self.wide_chain) return null;
+             if (comptime EvmType.jit_audit_enabled) {
+                 self.last_compile_event = .{};
+             }
+@@ -2211,6 +2306,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             }
+             const evm = frame.getEvm();
+             const db = frame.getDatabase();
++            const sdb = storageBackend(db);
+             const addr = frame.contract_address.bytes;
+             const a0 = std.mem.readInt(u64, addr[0..8], .little);
+             const a1 = std.mem.readInt(u64, addr[8..16], .little);
+@@ -2221,10 +2317,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             ctx.warm_addr_xor = a0 ^ a1 ^ a2;
+             ctx.storage_flags = @intFromBool(evm.is_static_context());
+             ctx._storage_pad = 0;
+-            ctx.transient_cache = @ptrCast(&db.transient_cache[0]);
+-            ctx.transient_epoch_ptr = &db.transient_epoch;
+-            ctx.snapshot_epoch_ptr = &db.snapshot_epoch;
+-            const partition = if (comptime @hasField(EvmType.Db, "partition_storage")) db.partition_storage else false;
++            ctx.transient_cache = @ptrCast(&sdb.transient_cache[0]);
++            ctx.transient_epoch_ptr = &sdb.transient_epoch;
++            ctx.snapshot_epoch_ptr = &sdb.snapshot_epoch;
++            const partition = if (comptime @hasField(StorageDb, "partition_storage")) sdb.partition_storage else false;
+             ctx.warm_slots = if (!partition) blk: {
+                 if (evm.warm_slots) |ws| {
+                     if (evm.warm_slots_db_ptr == @intFromPtr(db)) break :blk @ptrCast(&ws[0]);
+@@ -2233,7 +2329,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+             } else null;
+             ctx.journal_ver_ptr = &evm.journal.version;
+             ctx.access_ver_ptr = &evm.access_list.version;
+-            ctx.db_epoch_ptr = &db.storage_epoch;
++            ctx.db_epoch_ptr = &sdb.storage_epoch;
+         }
+ 
+         fn run(compiled: *const root.Program, frame: *Frame, code: []const u8) Frame.Error {
+diff --git a/src/root.zig b/src/root.zig
+index e791854..d155450 100644
+--- a/src/root.zig
++++ b/src/root.zig
+@@ -57,6 +57,8 @@ pub const CallbackHostDb = callback_host_db.CallbackHostDb;
+ pub const GuillotineHostAccount = callback_host_db.GuillotineHostAccount;
+ pub const GuillotineHostVTable = callback_host_db.GuillotineHostVTable;
+ pub const GuillotineHostVTableV2 = callback_host_db.GuillotineHostVTableV2;
++pub const nethermind_host_db = @import("nethermind_host_db.zig");
++pub const NethermindHostDb = nethermind_host_db.NethermindHostDb;
+ pub const layer2 = @import("layer2/mod.zig");
+ pub const chains = @import("chains/mod.zig");
+ pub const verified_evm = @import("core/verified_evm.zig");

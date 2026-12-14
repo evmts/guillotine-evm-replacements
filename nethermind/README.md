@@ -33,4 +33,8 @@ Nethermind's default EXPB workflow uses Docker, 100 superblocks, and the AMD64 r
 
 For sizing context, Nethermind documents a separate public Mainnet archive at block 26,032,570 with a 2.00 TB download, roughly 2.2 TB extracted, and 2.99 TB free required for restore. A whole-node Guillotine comparison needs the matching EXPB snapshot and payload corpus and a validated stateful integration. [Nethermind archive snapshot sizes](https://docs.nethermind.io/fundamentals/archive-snapshots/)
 
+## Stateful integration (Osaka / BPO2)
+
+The reproducible full-client stateful integration lives under [stateful/](stateful/README.md) with Linux x86_64 reproduction, prior-only PGO/BOLT (`26,607,930..26,608,029`), and scored EXPB (`26,608,030..26,609,029`) instructions in [LINUX.md](LINUX.md). It patches pinned canonical `evmts/guillotine` (`d2462d8c`) and `NethermindEth/nethermind` (`8b187c8c`) via `nm_execute_osaka_v4`, retaining Cold Tier 0, fused Tier 1, adaptive Tier 2 non-LLVM native JIT, `2^17` Keccak TLS caching, real `IWorldState` + non-opaque `FootprintRecorder` semantics, cooperative mid-execution cancellation, rollback, and multi-threaded worker pooling. Fair Linux x86_64 EXPB benchmarks are pending and are not reported in the root table yet.
+
 The earlier shared arithmetic benchmark and its raw samples are kept as a [secondary synthetic example](SYNTHETIC.md).

@@ -2,3 +2,6 @@
 BenchmarkDotNet.Artifacts/
 bin/
 obj/
+stateful/.build/
+stateful/tests/**/bin/
+stateful/tests/**/obj/

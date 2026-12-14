@@ -1,0 +1,22 @@
+{
+  "guillotine": {
+    "repository": "https://github.com/evmts/guillotine.git",
+    "branch": "main",
+    "commit": "d2462d8c634f966bce325cf2b49dcff12a3a80f7"
+  },
+  "nethermind": {
+    "repository": "https://github.com/NethermindEth/nethermind.git",
+    "tarball": "https://codeload.github.com/NethermindEth/nethermind/tar.gz/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e",
+    "version": "2.3.0",
+    "commit": "8b187c8ce01590ea60cfae0aa6cc0665bb70c74e"
+  },
+  "toolchains": {
+    "zig": "0.17.1",
+    "dotnet_sdk": "11.0.101",
+    "llvm_pgo_bolt": "23"
+  },
+  "expb_windows": {
+    "prior_only_training": [26607930, 26608029],
+    "scored_benchmark": [26608030, 26609029]
+  }
+}
