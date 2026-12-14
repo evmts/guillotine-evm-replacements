@@ -1,0 +1,86 @@
+--- a/src/evmc_c_api.zig
++++ b/src/evmc_c_api.zig
+@@ -228,6 +228,14 @@
+     inst.wb_stats.merge(counts);
+     wb_totals.merge(counts);
+ }
++const CodeDigests = @import("evmc_digest.zig");
++
++fn fullDigest(code: []const u8) [32]u8 {
++    var out: [32]u8 = undefined;
++    @import("crypto").keccak_fast.keccak256Bytes(code, &out);
++    return out;
++}
++
+ const GuillotineEvmcInstance = struct {
+     counters: ?*CounterSlot = null,
+     started: bool = false,
+@@ -247,6 +255,7 @@
+         fusion: bool,
+         data: *anyopaque,
+         bridge: *anyopaque,
++        digests: *CodeDigests,
+         destroy: *const fn (*anyopaque) void,
+     };
+
+@@ -261,11 +270,12 @@
+             cached.destroy(cached.data);
+             self.cache = null;
+         }
+-        const Saved = struct { dispatch: Vm.DispatchCache, bridge: Vm.JitBridge };
++        const Saved = struct { dispatch: Vm.DispatchCache, bridge: Vm.JitBridge, digests: CodeDigests };
+         const saved = try c_alloc.create(Saved);
++        saved.digests.reset();
+         saved.dispatch.initInPlace(c_alloc);
+         saved.bridge = .{ .evmc_eager = @atomicLoad(bool, &self.eager, .monotonic) };
+-        self.cache = .{ .fork = fork, .fusion = fusion, .data = &saved.dispatch, .bridge = &saved.bridge, .destroy = struct {
++        self.cache = .{ .fork = fork, .fusion = fusion, .data = &saved.dispatch, .bridge = &saved.bridge, .digests = &saved.digests, .destroy = struct {
+             fn destroy(data: *anyopaque) void {
+                 const cache: *Vm.DispatchCache = @ptrCast(@alignCast(data));
+                 const allocation: *Saved = @fieldParentPtr("dispatch", cache);
+@@ -467,22 +477,14 @@
+     if (is_create and is_static) return emptyResult(.static_mode_violation, 0);
+
+     var code_hash: ?[32]u8 = null;
+-    if (code_slice.len > 0 and !is_create) {
+-        const hash = if (host != null) blk: {
+-            // The host owns account code. Hash the actual bytes (including delegated
+-            // code), never a potentially different recipient's EXTCODEHASH.
+-            var digest: [32]u8 = undefined;
+-            @import("crypto").keccak_fast.keccak256Bytes(code_slice, &digest);
+-            break :blk digest;
+-        } else db.set_code(code_slice) catch return emptyResult(.out_of_memory, 0);
++    if (host == null and code_slice.len > 0 and !is_create) {
++        const hash = db.set_code(code_slice) catch return emptyResult(.out_of_memory, 0);
+         code_hash = hash;
+-        if (host == null) {
+-            const target_addr = if (msg.kind == .delegatecall or msg.kind == .callcode) msg.code_address else msg.recipient;
+-            const existing = db.get_account(target_addr.bytes) catch return emptyResult(.out_of_memory, 0);
+-            var acc = existing orelse evm.Account.zero();
+-            acc.code_hash = hash;
+-            db.set_account(target_addr.bytes, acc) catch return emptyResult(.out_of_memory, 0);
+-        }
++        const target_addr = if (msg.kind == .delegatecall or msg.kind == .callcode) msg.code_address else msg.recipient;
++        const existing = db.get_account(target_addr.bytes) catch return emptyResult(.out_of_memory, 0);
++        var acc = existing orelse evm.Account.zero();
++        acc.code_hash = hash;
++        db.set_account(target_addr.bytes, acc) catch return emptyResult(.out_of_memory, 0);
+     }
+
+     const env = buildBlockAndTx(db, host, ctx, msg);
+@@ -508,6 +510,15 @@
+     const enabled = @atomicLoad(bool, &inst.enable_jit, .monotonic);
+     const reusable = owner == inst and inst.cache != null and inst.cache.?.fork == hardfork and inst.cache.?.fusion == enable_fusion;
+     // JitContext.chainid is u64. Preserve the full word on larger chains.
++    // Only touch Saved under the worker's existing lock or synchronous
++    // reentry by its owning thread. No callback during lookup or insertion.
++    // No address, account state or host-supplied pointer is persisted.
++    if (host != null and code_slice.len > 0 and !is_create) {
++        code_hash = if (reusable)
++            inst.cache.?.digests.resolve(code_slice, fullDigest)
++        else
++            fullDigest(code_slice);
++    }
+     const use_native = enabled and reusable and (db.chain_id_word orelse 0) <= std.math.maxInt(u64);
+     vm.skip_next_jit_lookup = !use_native;
+     if (use_native) vm.evmc_bridge = @ptrCast(@alignCast(inst.cache.?.bridge));

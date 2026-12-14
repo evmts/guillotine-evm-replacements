@@ -1,0 +1,82 @@
+# Stateful EVMC build and bytecode reuse
+
+This directory recreates the shared EVMC v12 benchmark library from a pinned
+Guillotine revision. It is a build input for clients loading the stateful
+library. Building it does not switch any running node. The separate managed
+Nethermind integration and Guillotine-native ZEVM have their own entry points.
+
+The two variants use the same stateful writeback, adaptive execution, fusion,
+Keccak opcode cache, limits and counters. The control computes a fresh Keccak
+digest per hosted frame. The default variant reuses a digest only after checking
+the full executable byte sequence. Both variants are built from the same base
+and differ only by `reuse.patch` and `evmc_digest.zig`.
+
+## Build
+
+Use Bash, Git, Zig 0.17.1, the Rust toolchain required by Guillotine, and the
+usual native dependencies for the pinned revision. The first argument is an
+existing `evmts/guillotine` clone containing commit
+`d2462d8c634f966bce325cf2b49dcff12a3a80f7`. The script exports a new tree
+from that commit, excluding any local modifications. Choose an output path
+outside an existing Git checkout. The build uses normal compiler optimizations
+and disables Guillotine's research LLVM runtime JIT.
+
+```bash
+here=$PWD/evmc/stateful
+out=$(mktemp -d)
+for mode in control reuse; do
+    "$here/prepare.sh" "$GUILLOTINE_REPO" "$out/$mode" "$mode"
+    (cd "$out/$mode" && zig build evmc -Doptimize=ReleaseFast -Dllvm-jit=false)
+done
+zig test "$here/evmc_digest.zig"
+```
+
+## Correctness and local measurements
+
+Use the [EVMC 12.1.0 source](https://github.com/ethereum/evmc/tree/v12.1.0)
+for its C loader and C++ mock host. Run from the same shell with the cache
+bypass variable unset. Each process starts a fresh VM. Six alternating pairs
+per case check output, gas, native frame counts and storage effects and emit
+JSON Lines. The storage and account suites check nested execution, reversions,
+refunds, concurrent entry and account liveness first.
+
+```bash
+"$here/test/build.sh" "$EVMC_REPO" "$out/test"
+suffix=so
+if [[ $(uname) == Darwin ]]; then suffix=dylib; fi
+python3 "$here/test/compare.py" "$out/test" \
+    "$out/control/zig-out/lib/libguillotine_evmc.$suffix" \
+    "$out/reuse/zig-out/lib/libguillotine_evmc.$suffix"
+```
+
+These are adapter diagnostics. A client result requires a separate full replay
+with verified loaded-library hashes, zero fallback, matching canonical roots,
+gas and receipts, and identical workload, resource and timing rules. Train
+PGO and BOLT only on disjoint preceding blocks. Keep the time to populate the
+cache in the measured run. Report cold and single-use cases alongside hits.
+
+## Ownership and limits
+
+Each existing saved dispatch allocation owns 64 sets of four slots with
+least-recently-used eviction within a set. The cache reserves 6 MiB for code
+per active worker plus metadata. Only inserted bytes are copied. The caller
+retains its input and can replace it immediately after the call. An address,
+prefix, sampled fingerprint or hash hint alone can never authorize a hit.
+Changing bytes in the same buffer forces an exact comparison or a miss.
+The digest has no dependence on world state, storage, subcall success, or
+fork-specific analysis. No storage entries survive the frame.
+
+VM ownership serializes mutation. Synchronous reentry can use the same cache
+because lookup and insertion never call the host. A contending worker hashes
+directly. A fork or fusion change frees the saved allocation and its contents.
+VM teardown does the same. Native CREATE/CREATE2, empty inputs, hostless calls
+and oversized code retain their existing paths. Hosts that pass initcode as
+CALL receive the same exact-byte identity check as for any CALL.
+
+Stateful hosts must provide the complete EVMC host interface and journal all
+reversible effects. In host-journal mode, the client owns the checkpoint and
+must restore it on failure. The optional writeback extension publishes dirty
+values before nested calls and on success. Each client still owns fork
+selection, transaction validation, precompiles and deployment accounting.
+Use an adequate native worker stack and validate the maximum call depth in
+each embedding client before using a new binary.

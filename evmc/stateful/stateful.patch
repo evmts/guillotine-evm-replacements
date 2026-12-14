@@ -1,0 +1,1092 @@
+--- a/build.zig
++++ b/build.zig
+@@ -218,16 +218,21 @@
+     evmc_mod.addImport("build_options", options_mod);
+     if (llvm_link) |link| link.apply(evmc_mod);
+
++    const obj=b.option([]const u8,"evmc-object","prebuilt EVMC bitcode object");
++    const rt=b.option([]const u8,"evmc-runtime","profile runtime");
++    const relocs=b.option(bool,"evmc-relocs","retain relocation records") orelse false;
+     const evmc_lib = b.addLibrary(.{
+         .name = "guillotine_evmc",
+         .linkage = .dynamic,
+-        .root_module = evmc_mod,
++        .root_module = if(obj) |path| profileObjectModule(b,evmc_mod,.{.cwd_relative=path},if(rt)|r| .{.cwd_relative=r} else null) else evmc_mod,
+         .use_llvm = true,
+     });
+     if (bn254_lib) |bn254| evmc_lib.root_module.linkLibrary(bn254);
+     evmc_lib.root_module.link_libc = true;
+     if (target.result.os.tag == .linux) evmc_lib.root_module.linkSystemLibrary("unwind", .{});
+     evmc_lib.rdynamic = true;
++    evmc_lib.link_emit_relocs=relocs;
++    if(rt!=null) evmc_lib.forceUndefinedSymbol("__llvm_profile_runtime");
+     const evmc_step = b.step("evmc", "Build EVMC ABI v12 shared library (libguillotine_evmc)");
+     evmc_step.dependOn(&b.addInstallArtifact(evmc_lib, .{}).step);
+
+@@ -1833,3 +1838,16 @@
+         module.linkSystemLibrary("unwind", .{});
+     }
+ };
++
++fn profileObjectModule(b: *std.Build, source: *std.Build.Module, object: std.Build.LazyPath, profile_runtime: ?std.Build.LazyPath) *std.Build.Module {
++    const module = b.createModule(.{ .target = source.resolved_target, .optimize = source.optimize });
++    module.addObjectFile(object);
++    if (profile_runtime) |runtime| module.addObjectFile(runtime);
++    for (source.getGraph().modules) |dependency| {
++        for (dependency.link_objects.items) |link| switch (link) {
++            .static_path, .other_step, .system_lib => module.link_objects.append(b.allocator, link) catch @panic("out of memory copying benchmark links"),
++            .assembly_file, .c_source_file, .c_source_files, .win32_resource_file => @panic("bench-blocks object link does not rebuild C sources attached to modules"),
++        };
++    }
++    return module;
++}
+--- a/src/evm.zig
++++ b/src/evm.zig
+@@ -329,6 +329,7 @@
+             return @as(usize, @intCast(mix >> shift));
+         }
+         pub const Db = config.DatabaseType;
++        pub const KeccakCache = @import("instructions/keccak_cache.zig");
+         pub const Inspector = config.InspectorType;
+         pub const RuntimePrecompileOverride = @import("evm_config.zig").RuntimePrecompileOverride;
+
+@@ -595,6 +596,8 @@
+             if (config.InspectorType == void) {} else null,
+         /// Compiled programs and counters of the native JIT (0 bytes unless `config.enable_jit`).
+         jit_bridge: JitBridge = if (config.enable_jit) .{} else {},
++        evmc_bridge: ?*JitBridge = null,
++        evmc_native: bool = false,
+         /// Suppresses a duplicate JIT admission lookup when a nested fast path
+         /// already evaluated JIT admission and fell back to `inner_call`.
+         skip_next_jit_lookup: if (config.enable_jit) bool else void = if (config.enable_jit) false else {},
+@@ -807,6 +810,8 @@
+             self.stateful_precompile_dispatcher = null;
+             self.inspector = if (config.InspectorType == void) {} else null;
+             self.jit_bridge = if (config.enable_jit) .{} else {};
++            self.evmc_bridge = null;
++            self.evmc_native = false;
+             self.skip_next_jit_lookup = if (config.enable_jit) false else {};
+             self.jit_child_gas = if (config.enable_jit) 0 else {};
+             self.jit_child_ticks = if (config.enable_jit) 0 else {};
+@@ -3753,7 +3758,15 @@
+                     return CallResult.failed(split.kept + split.child);
+                 }
+             }
+-            const sub_msg = self.buildEvmcSubMessage(params, caller, value, split.child);
++            var sub_msg = self.buildEvmcSubMessage(params, caller, value, split.child);
++            if (!is_create) {
++                if (self.database.evmc_delegate) |delegate| {
++                    if (!std.mem.eql(u8, &delegate, &sub_msg.code_address.bytes)) {
++                        sub_msg.flags |= 2; // EVMC_DELEGATED
++                        sub_msg.code_address.bytes = delegate;
++                    }
++                }
++            }
+             const res = self.database.evmc_call(&sub_msg).?;
+             defer if (res.release) |rel| rel(&res);
+
+@@ -3765,7 +3778,18 @@
+                 self.failHost(error.DatabaseCorrupted);
+                 return CallResult.failedWithReason(0, .failure);
+             }
+-            const total_gas_left = split.kept +| (if (res.gas_left > 0) @as(u64, @intCast(res.gas_left)) else 0);
++            if (res.gas_left < 0 or res.gas_left > sub_msg.gas or
++                (res.status_code != .success and res.status_code != .revert and res.gas_left != 0) or
++                (res.status_code != .success and res.gas_refund != 0) or
++                (res.output_size != 0 and res.output_data == null))
++            {
++                self.failHost(error.DatabaseCorrupted);
++                return CallResult.failedWithReason(0, .failure);
++            }
++            if (comptime config.enable_jit) {
++                self.jit_child_gas +|= split.child - @as(u64, @intCast(res.gas_left));
++            }
++            const total_gas_left = split.kept + @as(u64, @intCast(res.gas_left));
+             const raw_out: []const u8 = if (res.output_data) |p| p[0..res.output_size] else &.{};
+             const arena_out: []const u8 = if (raw_out.len > 0)
+                 (self.getCallArenaAllocator().dupe(u8, raw_out) catch |err| {
+@@ -4528,6 +4552,7 @@
+         /// each entry just before its next call, and every call misses. With random
+         /// victims most of the cycle stays cached. The generator has a fixed seed:
+         /// the cache changes how fast a call runs, never its result.
++        pub fn tier1Entries() u64 { return evmc_tier1_entries; }
+         pub const DispatchCache = struct {
+             pub const max_entries = config.dispatch_cache_entries;
+
+@@ -5274,12 +5299,16 @@
+             timed: bool = false,
+         };
+
++        inline fn activeBridge(self: *Self) *JitBridge {
++            return self.evmc_bridge orelse &self.jit_bridge;
++        }
++
+         inline fn beginJitWorkBeforeLookup(self: *Self) JitWorkFrame {
+             if (comptime !config.enable_jit) return .{};
+             if (self.jit_uncompiled_ancestors > 0) {
+                 @branchHint(.unlikely);
+-                if (!self.jit_bridge.tracksWork()) return .{};
+-                const wf_timed = self.jit_bridge.tracksTicks();
++                if (!self.activeBridge().tracksWork()) return .{};
++                const wf_timed = self.activeBridge().tracksTicks();
+                 const wf = JitWorkFrame{
+                     .saved_child_gas = self.jit_child_gas,
+                     .saved_child_ticks = self.jit_child_ticks,
+@@ -5299,14 +5328,14 @@
+         inline fn enterUncompiledJitWork(self: *Self, wf: *JitWorkFrame, has_hash: bool, code_len: usize) void {
+             if (comptime !config.enable_jit) return;
+             if (!has_hash) return;
+-            if (!self.jit_bridge.eligibleForWorkTracking(code_len)) return;
++            if (!self.activeBridge().eligibleForWorkTracking(code_len)) return;
+             if (!wf.saved) {
+                 wf.saved_child_gas = self.jit_child_gas;
+                 wf.saved_child_ticks = self.jit_child_ticks;
+                 self.jit_child_gas = 0;
+                 self.jit_child_ticks = 0;
+                 wf.saved = true;
+-                if (self.jit_bridge.tracksTicks()) {
++                if (self.activeBridge().tracksTicks()) {
+                     wf.timed = true;
+                     wf.start_ticks = jit_cache_mod.readTicks();
+                 }
+@@ -5344,7 +5373,7 @@
+             wf.saved = false;
+             if (record_self) {
+                 if (code_hash) |hash| {
+-                    self.jit_bridge.recordInterpretedWork(self.allocator, hash, code_len, self_gas, self_ticks);
++                    self.activeBridge().recordInterpretedWork(self.allocator, hash, code_len, self_gas, self_ticks);
+                 }
+             }
+         }
+@@ -5472,7 +5501,8 @@
+                             }
+                         }
+                     } else {
+-                        if (self.jit_bridge.tryExecute(self, &frame, code.bytes, code.hash)) |jit_status| {
++                        if (self.activeBridge().tryExecute(self, &frame, code.bytes, code.hash)) |jit_status| {
++                            self.evmc_native = true;
+                             const halted = !(jit_status == error.Stop or jit_status == error.SelfDestruct or jit_status == error.Return or jit_status == error.REVERT);
+                             const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
+                             self.finishJitWork(&jit_work, null, 0, gas -| gleft);
+@@ -5495,7 +5525,7 @@
+                 } else if (comptime config.enable_jit_audit) {
+                     my_compile_event = self.jit_bridge.last_compile_event;
+                 }
+-                self.enterUncompiledJitWork(&jit_work, code.hash != null, code.bytes.len);
++                if (!skip_jit) self.enterUncompiledJitWork(&jit_work, code.hash != null, code.bytes.len);
+             }
+
+             // Analysis reports to the tracer only in builds that have one. Without it
+@@ -5552,6 +5582,7 @@
+                 if (cached) |entry| {
+                     if (entry.blocks.start) |head| {
+                         @branchHint(.likely);
++                        evmc_tier1_entries +%= 1;
+                         frame.database = @ptrCast(self.database);
+                         frame.code = code.bytes;
+                         frame.blocks = @ptrCast(&entry.blocks);
+@@ -5623,7 +5654,7 @@
+             const code_bytes: []const u8 = code.bytes;
+             if (comptime config.enable_jit) {
+                 const burned: u64 = gas -| @as(u64, @intCast(@max(frame.gas_remaining, 0)));
+-                self.jit_bridge.recordGas(code_bytes, code.hash, burned);
++                self.activeBridge().recordGas(code_bytes, code.hash, burned);
+             }
+
+             if (comptime config.enable_jit) {
+@@ -5894,7 +5925,7 @@
+                 const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
+                 const burned = gas -| gleft;
+                 self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, burned);
+-                if (jit_prog == null) self.jit_bridge.recordGas(code_bytes, code_hash, burned);
++                if (jit_prog == null) self.activeBridge().recordGas(code_bytes, code_hash, burned);
+             }
+             if (comptime config.enable_jit_audit) {
+                 if (self.jit_audit) |rec| {
+@@ -6189,7 +6220,7 @@
+                     const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
+                     const burned = gas -| gleft;
+                     self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, burned);
+-                    if (jit_prog == null) self.jit_bridge.recordGas(code_bytes, code_hash, burned);
++                    if (jit_prog == null) self.activeBridge().recordGas(code_bytes, code_hash, burned);
+                 }
+                 if (comptime config.enable_jit_audit) {
+                     if (self.jit_audit) |rec| {
+@@ -6317,7 +6348,7 @@
+                 const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
+                 const burned = gas -| gleft;
+                 self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, burned);
+-                if (jit_prog == null) self.jit_bridge.recordGas(code_bytes, code_hash, burned);
++                if (jit_prog == null) self.activeBridge().recordGas(code_bytes, code_hash, burned);
+             }
+             if (comptime config.enable_jit_audit) {
+                 if (self.jit_audit) |rec| {
+@@ -6498,7 +6529,7 @@
+             else
+                 false;
+             const jit_track_ticks: bool = if (comptime config.enable_jit)
+-                jit_track_precompile and self.jit_bridge.tracksTicks()
++                jit_track_precompile and self.activeBridge().tracksTicks()
+             else
+                 false;
+             const jit_t0: u64 = if (comptime config.enable_jit)
+@@ -6659,6 +6690,11 @@
+                     self.failHost(err);
+                     return 0;
+                 };
++            }
++            // Host owns every account. Never hydrate code or cache account state
++            // for BALANCE/SELFBALANCE, including negative lookups.
++            if (comptime @hasDecl(Db, "evmc_live_balance")) {
++                if (self.database.evmc_live_balance(address.bytes)) |value| return value;
+             }
+             const account = if (comptime @hasDecl(Db, "find_account"))
+                 self.database.find_account(address.bytes) orelse return 0
+@@ -7389,7 +7425,10 @@
+         }
+
+         /// Get chain ID
+-        pub fn get_chain_id(self: *Self) u64 {
++        pub fn get_chain_id(self: *Self) (if (@hasField(Db, "chain_id_word")) u256 else u64) {
++            if (comptime @hasField(Db, "chain_id_word")) {
++                if (self.database.chain_id_word) |word| return word;
++            }
+             return self.block_info.chain_id;
+         }
+         /// BLOCKHASH: the hash of one of the 256 blocks before the current block, read
+@@ -11945,3 +11984,6 @@
+     deinitThreadStackCache();
+     try testing.expect(TlsStackCache.thread_bucket == null);
+ }
++
++// Current thread only. Counts direct Tier 1 PC-zero dispatch, a subset of Tier 1.
++pub threadlocal var evmc_tier1_entries: u64 = 0;
+--- a/src/evmc_c_api.zig
++++ b/src/evmc_c_api.zig
+@@ -34,11 +34,211 @@
+ /// Each EVMC message gets fresh host-backed execution state. A VM instance can
+ /// retain one bounded dispatch cache for a particular hardfork and fusion mode.
+ const cold_tier0 = true;
+-const jit = false;
+-
++const node_policy: evm.jit.TierPolicy = .{};
++comptime {
++    if (evm.jit.llvm.enabled or MessageVm(.PRAGUE, true).JitBridge.tier3.mode != .off or MessageVm(.PRAGUE, true).JitBridge.tier3.standalone or @import("build_options").llvm_jit or node_policy.llvm_threshold != 0 or node_policy.llvm_workers != 0 or node_policy.llvm_standalone)
++        @compileError("runtime LLVM JIT forbidden in the node profile");
++    if (node_policy.admission != .self_gas or node_policy.call_threshold != 2)
++        @compileError("production self-gas Tier 2 required");
++    if (!MessageVm(.PRAGUE, true).cold_tier0_enabled or !supported)
++        @compileError("cold dispatch and native Tier 2 required");
++}
++pub export fn guillotine_evmc_nonllvm_v1() callconv(.c) c_int {
++    return @intFromBool(!evm.jit.llvm.enabled and MessageVm(.PRAGUE, true).JitBridge.tier3.mode == .off and !MessageVm(.PRAGUE, true).JitBridge.tier3.standalone and !@import("build_options").llvm_jit and node_policy.llvm_threshold == 0 and node_policy.llvm_workers == 0 and !node_policy.llvm_standalone);
++}
++pub export fn guillotine_evmc_tier1_entries_v1() callconv(.c) u64 {
++    return MessageVm(.PRAGUE, true).tier1Entries();
++}
++const NodeProfile = extern struct {
++    kc_entries: u64,
++    kc_entry_bytes: u64,
++    kc_input_limit: u64,
++    kc_enabled: u64,
++    jit_enabled: u64,
++    call_count: u64,
++    threshold: u64,
++    min_code_bytes: u64,
++    capacity: u64,
++    gas_min: u64,
++    gas_per_byte: u64,
++    compile_floor_bytes: u64,
++    fusion: u64,
++    cold_tier0: u64,
++    bg_workers: u64,
++    llvm_threshold: u64,
++};
++pub export fn guillotine_evmc_profile_v1(ptr: ?*EvmcVm, out: ?*NodeProfile) callconv(.c) c_int {
++    const vm = ptr orelse return 0;
++    const dest = out orelse return 0;
++    const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm);
++    const T = MessageVm(.PRAGUE, true);
++    const K = T.KeccakCache;
++    if (@atomicLoad(bool, &inst.eager, .monotonic)) return 0;
++    dest.* = .{
++        .kc_entries = K.num_entries,
++        .kc_entry_bytes = K.profile_entry_bytes,
++        .kc_input_limit = K.max_input_len,
++        .kc_enabled = @intFromBool(T.Frame.config.enable_keccak_cache and guillotine_evmc_keccak_cache_state() >= 0),
++        .jit_enabled = @intFromBool(supported and @atomicLoad(bool, &inst.enable_jit, .monotonic)),
++        .call_count = @intFromBool(node_policy.admission == .call_count),
++        .threshold = node_policy.call_threshold,
++        .min_code_bytes = node_policy.min_code_bytes,
++        .capacity = node_policy.cache_capacity,
++        .gas_min = node_policy.gas_min,
++        .gas_per_byte = node_policy.gas_per_byte,
++        .compile_floor_bytes = node_policy.compile_floor_bytes,
++        .fusion = @intFromBool(@atomicLoad(bool, &inst.enable_fusion, .monotonic)),
++        .cold_tier0 = @intFromBool(cold_tier0),
++        .bg_workers = switch (node_policy.compile) {
++            .sync => 0,
++            .background => |n| n,
++        },
++        .llvm_threshold = node_policy.llvm_threshold,
++    };
++    return 1;
++}
++const supported = MessageVm(.PRAGUE, true).JitBridge.supported;
++threadlocal var owner: ?*GuillotineEvmcInstance = null;
++const Stats = extern struct {
++    jit_supported: u64 = @intFromBool(supported),
++    jit_enabled: u64 = std.math.maxInt(u64),
++    keccak_cache: u64 = 1,
++    call_threshold: u64 = 2,
++    native_frames: u64 = 0,
++    compiled: u64 = 0,
++    interpreted_frames: u64 = 0,
++    compile_failures: u64 = 0,
++    unhashed_frames: u64 = 0,
++    contention_frames: u64 = 0,
++};
++
++// Monotone allocation keeps global counts after a VM or its thread exits.
++// Only a VM's creator may write this slot. Other callers retain the locked
++// RMW path using distinct storage. Reads are still atomic and never reset.
++const CounterSlot = struct {
++    creator: usize align(128) = 0,
++    tier: Stats = .{},
++    storage: wb.Stats = .{},
++};
++var slots: [4096]CounterSlot = @splat(.{});
++var assigned: usize = 0;
++threadlocal var creator_tag: u8 = 0;
++fn reserveCounters() ?*CounterSlot {
++    var n = @atomicLoad(usize, &assigned, .monotonic);
++    while (n < slots.len) {
++        if (@cmpxchgWeak(usize, &assigned, n, n + 1, .monotonic, .monotonic)) |actual| {
++            n = actual;
++        } else {
++            slots[n].creator = @intFromPtr(&creator_tag);
++            return &slots[n];
++        }
++    }
++    return null;
++}
++fn ownedCounters(v: *GuillotineEvmcInstance) ?*CounterSlot {
++    const slot = v.counters orelse return null;
++    return if (slot.creator == @intFromPtr(&creator_tag)) slot else null;
++}
++fn updateSingle(p: *u64, value: u64, comptime peak: bool) void {
++    if (value == 0) return;
++    const old = @atomicLoad(u64, p, .monotonic);
++    @atomicStore(u64, p, if (peak) @max(old, value) else old +% value, .monotonic);
++}
++fn mergeSingle(slot: *CounterSlot, src: *const wb.Stats) void {
++    inline for (@typeInfo(wb.Stats).@"struct".field_names) |f| {
++        updateSingle(&@field(slot.storage, f), @field(src, f), std.mem.eql(u8, f, "peak_slots"));
++    }
++}
++fn readSingle(slot: *const CounterSlot, dst: *wb.Stats) void {
++    inline for (@typeInfo(wb.Stats).@"struct".field_names) |f| {
++        const val = @atomicLoad(u64, &@field(slot.storage, f), .monotonic);
++        const field = &@field(dst, f);
++        field.* = if (comptime std.mem.eql(u8, f, "peak_slots")) @max(val, field.*) else field.* +% val;
++    }
++}
++fn sumSingle(v: ?*GuillotineEvmcInstance, comptime name: []const u8) u64 {
++    if (v) |inst| {
++        const slot = inst.counters orelse return 0;
++        return @atomicLoad(u64, &@field(slot.tier, name), .monotonic);
++    }
++    var n: u64 = 0;
++    for (slots[0..@atomicLoad(usize, &assigned, .monotonic)]) |*slot| {
++        n +%= @atomicLoad(u64, &@field(slot.tier, name), .monotonic);
++    }
++    return n;
++}
++
++var totals: Stats = .{};
++fn add(inst: *GuillotineEvmcInstance, comptime name: []const u8, count: u64) void {
++    if (count == 0) return;
++    if (ownedCounters(inst)) |slot| return updateSingle(&@field(slot.tier, name), count, false);
++    _ = @atomicRmw(u64, &@field(inst.stats, name), .Add, count, .monotonic);
++    _ = @atomicRmw(u64, &@field(totals, name), .Add, count, .monotonic);
++}
++pub export fn guillotine_evmc_get_stats(vm: ?*EvmcVm, dest: ?*Stats) callconv(.c) bool {
++    const out = dest orelse return false;
++    const inst: ?*GuillotineEvmcInstance = if (vm) |ptr| @fieldParentPtr("vm", ptr) else null;
++    const counters = if (inst) |v| &v.stats else &totals;
++    out.* = .{};
++    out.keccak_cache = @intFromBool(guillotine_evmc_keccak_cache_state() >= 0);
++    out.call_threshold = 0;
++    if (inst) |v| {
++        out.jit_enabled = @intFromBool(@atomicLoad(bool, &v.enable_jit, .monotonic));
++        out.call_threshold = if (@atomicLoad(bool, &v.eager, .monotonic)) 1 else node_policy.call_threshold;
++    }
++    inline for (.{ "native_frames", "compiled", "interpreted_frames", "compile_failures", "unhashed_frames", "contention_frames" }) |name| {
++        @field(out, name) = @atomicLoad(u64, &@field(counters, name), .monotonic) +% sumSingle(inst, name);
++    }
++    return true;
++}
++
++const wb = @import("writeback.zig");
++var wb_totals: wb.Stats = .{};
++pub export fn guillotine_evmc_writeback_v1(vm: ?*EvmcVm, load: ?wb.Load, apply: ?wb.Apply) callconv(.c) c_int {
++    const ptr = vm orelse return 0;
++    const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", ptr);
++    if (!inst.lock.tryLock()) return 0;
++    defer inst.lock.unlock();
++    if (@atomicLoad(bool, &inst.started, .acquire) or inst.writeback != null or !@atomicLoad(bool, &inst.host_journal, .monotonic)) return 0;
++    const first = load orelse return 0;
++    inst.writeback = .{ .load = first, .apply = apply };
++    return 1;
++}
++pub export fn guillotine_evmc_writeback_stats_v1(vm: ?*EvmcVm, out: ?*wb.Stats) callconv(.c) c_int {
++    const dest = out orelse return 0;
++    if (vm) |ptr| {
++        const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", ptr);
++        inst.wb_stats.read(dest);
++        if (inst.counters) |slot| readSingle(slot, dest);
++        dest.enabled = @intFromBool(inst.writeback != null);
++        dest.batched = @intFromBool(inst.writeback != null and inst.writeback.?.apply != null);
++    } else {
++        wb_totals.read(dest);
++        for (slots[0..@atomicLoad(usize, &assigned, .monotonic)]) |*slot| readSingle(slot, dest);
++    }
++    return 1;
++}
++fn finishWb(inst: *GuillotineEvmcInstance, db: *EvmcHostDb) void {
++    if (db.wb.config == null) return;
++    const counts = &db.wb.stats;
++    counts.frames = 1;
++    counts.discarded = db.wb.dirty;
++    counts.failures = @intFromBool(db.failure != null);
++    if (ownedCounters(inst)) |slot| return mergeSingle(slot, counts);
++    inst.wb_stats.merge(counts);
++    wb_totals.merge(counts);
++}
+ const GuillotineEvmcInstance = struct {
++    counters: ?*CounterSlot = null,
++    started: bool = false,
++    writeback: ?wb.Config = null,
++    wb_stats: wb.Stats = .{},
+     vm: EvmcVm,
+     enable_fusion: bool = true,
++    host_journal: bool = false,
++    enable_jit: bool = supported,
++    eager: bool = false,
++    stats: Stats = .{},
+     lock: std.atomic.Mutex = .unlocked,
+     cache: ?Cache = null,
+
+@@ -46,6 +246,7 @@
+         fork: evm.Hardfork,
+         fusion: bool,
+         data: *anyopaque,
++        bridge: *anyopaque,
+         destroy: *const fn (*anyopaque) void,
+     };
+
+@@ -60,16 +261,20 @@
+             cached.destroy(cached.data);
+             self.cache = null;
+         }
+-        const saved = try c_alloc.create(Vm.DispatchCache);
+-        saved.initInPlace(c_alloc);
+-        self.cache = .{ .fork = fork, .fusion = fusion, .data = saved, .destroy = struct {
++        const Saved = struct { dispatch: Vm.DispatchCache, bridge: Vm.JitBridge };
++        const saved = try c_alloc.create(Saved);
++        saved.dispatch.initInPlace(c_alloc);
++        saved.bridge = .{ .evmc_eager = @atomicLoad(bool, &self.eager, .monotonic) };
++        self.cache = .{ .fork = fork, .fusion = fusion, .data = &saved.dispatch, .bridge = &saved.bridge, .destroy = struct {
+             fn destroy(data: *anyopaque) void {
+                 const cache: *Vm.DispatchCache = @ptrCast(@alignCast(data));
++                const allocation: *Saved = @fieldParentPtr("dispatch", cache);
++                allocation.bridge.deinit();
+                 cache.deinit();
+-                c_alloc.destroy(cache);
++                c_alloc.destroy(allocation);
+             }
+         }.destroy };
+-        return saved;
++        return &saved.dispatch;
+     }
+ };
+
+@@ -98,7 +303,7 @@
+     };
+ }
+
+-fn buildBlockAndTx(host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext, msg: *const EvmcMessage) struct {
++fn buildBlockAndTx(db: *EvmcHostDb, host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext, msg: *const EvmcMessage) struct {
+     block: evm.BlockInfo,
+     tx: evm.TransactionContext,
+     gas_price: u256,
+@@ -118,7 +323,8 @@
+         block.gas_limit = if (tc.block_gas_limit >= 0) @intCast(tc.block_gas_limit) else 0;
+         block.difficulty = bytes32ToU256(tc.block_prev_randao);
+         block.prev_randao = tc.block_prev_randao.bytes;
+-        block.chain_id = @truncate(bytes32ToU256(tc.chain_id));
++        db.chain_id_word = bytes32ToU256(tc.chain_id);
++        block.chain_id = @truncate(db.chain_id_word.?);
+         block.base_fee = @truncate(bytes32ToU256(tc.block_base_fee));
+         block.blob_base_fee = @truncate(bytes32ToU256(tc.blob_base_fee));
+         if (tc.blob_hashes) |bh_ptr| {
+@@ -195,12 +401,23 @@
+     return evm.Evm(.{
+         .eips = .{ .hardfork = hardfork },
+         .enable_fusion = enable_fusion,
++        .enable_keccak_cache = true,
++        .tier_policy = node_policy,
++        .enable_jit = true,
+         .enable_cold_tier0 = cold_tier0,
+         .DatabaseType = EvmcHostDb,
++        .memory_limit = 100 * 1024 * 1024,
+         .borrow_dispatch_cache = true,
+         .enable_beacon_roots = false,
+         .enable_historical_block_hashes = false,
+     });
++}
++
++/// Returns -1 for a forbidden bypass or disabled worker, 0 before the first
++/// eligible input, 1 after allocation and 2 after a verified byte-equal hit.
++pub export fn guillotine_evmc_keccak_cache_state() callconv(.c) c_int {
++    if (std.c.getenv("GUILLOTINE_NO_KECCAK_CACHE") != null) return -1;
++    return MessageVm(.PRAGUE, true).KeccakCache.status();
+ }
+
+ fn executeForFork(
+@@ -214,19 +431,34 @@
+     code_size: usize,
+ ) EvmcResult {
+     if (msg.gas < 0) return emptyResult(.out_of_gas, 0);
+-    if (msg.depth < 0) return emptyResult(.rejected, msg.gas);
++    if (msg.depth < 0) return emptyResult(.rejected, 0);
+     if (msg.depth > 1024) return emptyResult(.call_depth_exceeded, 0);
+-    if (code_ptr == null and code_size > 0) return emptyResult(.rejected, msg.gas);
+-    if (msg.input_data == null and msg.input_size > 0) return emptyResult(.rejected, msg.gas);
++    if (code_ptr == null and code_size > 0) return emptyResult(.rejected, 0);
++    if (msg.input_data == null and msg.input_size > 0) return emptyResult(.rejected, 0);
+     switch (msg.kind) {
+         .call, .delegatecall, .callcode, .create, .create2 => {},
+-        else => return emptyResult(.rejected, msg.gas),
++        else => return emptyResult(.rejected, 0),
+     }
+
+     const EvmType = MessageVm(hardfork, enable_fusion);
+-
+-    var db = EvmcHostDb.init(c_alloc, host, ctx);
++    if (comptime !EvmType.Frame.config.enable_keccak_cache)
++        @compileError("Stateful EVMC requires Keccak caching on every fork");
++
++    // Avoid a large native stack frame for every synchronous host re-entry.
++    // A single aligned allocation is private to this call and all its callbacks.
++    const Scratch = struct {
++        db: EvmcHostDb,
++        vm: EvmType,
++        roots: [2]struct { words: [EvmType.Frame.Stack.buffer_len]EvmType.Frame.WordType align(64) },
++    };
++    const scratch = c_alloc.create(Scratch) catch return emptyResult(.out_of_memory, 0);
++    defer c_alloc.destroy(scratch);
++    const db = &scratch.db;
++    db.* = EvmcHostDb.init(c_alloc, host, ctx);
+     defer db.deinit();
++    db.wb.config = inst.writeback;
++    defer finishWb(inst, db);
++    db.host_journal = host != null and @atomicLoad(bool, &inst.host_journal, .monotonic);
+
+     const code_slice: []const u8 = if (code_ptr) |p| p[0..code_size] else &.{};
+     const input_slice: []const u8 = if (msg.input_data) |p| p[0..msg.input_size] else &.{};
+@@ -236,7 +468,13 @@
+
+     var code_hash: ?[32]u8 = null;
+     if (code_slice.len > 0 and !is_create) {
+-        const hash = db.set_code(code_slice) catch return emptyResult(.out_of_memory, 0);
++        const hash = if (host != null) blk: {
++            // The host owns account code. Hash the actual bytes (including delegated
++            // code), never a potentially different recipient's EXTCODEHASH.
++            var digest: [32]u8 = undefined;
++            @import("crypto").keccak_fast.keccak256Bytes(code_slice, &digest);
++            break :blk digest;
++        } else db.set_code(code_slice) catch return emptyResult(.out_of_memory, 0);
+         code_hash = hash;
+         if (host == null) {
+             const target_addr = if (msg.kind == .delegatecall or msg.kind == .callcode) msg.code_address else msg.recipient;
+@@ -247,17 +485,44 @@
+         }
+     }
+
+-    const env = buildBlockAndTx(host, ctx, msg);
+-    var vm = EvmType.init(c_alloc, &db, env.block, env.tx, env.gas_price, env.origin) catch {
++    const env = buildBlockAndTx(db, host, ctx, msg);
++    const vm = &scratch.vm;
++    vm.initInPlace(c_alloc, db, env.block, env.tx, env.gas_price, env.origin) catch {
+         return emptyResult(.internal_error, 0);
+     };
+     defer vm.deinit();
++    vm.frame_stacks.roots = .{ &scratch.roots[0].words, &scratch.roots[1].words };
+     // Host callbacks may reenter this instance. Contending executions use
+     // their own bounded cache and never wait on an outer message.
+     const locked = inst.lock.tryLock();
+     defer if (locked) inst.lock.unlock();
+     if (locked) vm.borrowed_dispatch = inst.acquire(EvmType, hardfork, enable_fusion) catch return emptyResult(.out_of_memory, 0);
+
++    // A pinned synchronous program may reenter on this same thread. No
++    // other thread or different fork can touch its mutable cache.
++    const prior_owner = owner;
++    if (locked) owner = inst;
++    defer if (locked) {
++        owner = prior_owner;
++    };
++    const enabled = @atomicLoad(bool, &inst.enable_jit, .monotonic);
++    const reusable = owner == inst and inst.cache != null and inst.cache.?.fork == hardfork and inst.cache.?.fusion == enable_fusion;
++    // JitContext.chainid is u64. Preserve the full word on larger chains.
++    const use_native = enabled and reusable and (db.chain_id_word orelse 0) <= std.math.maxInt(u64);
++    vm.skip_next_jit_lookup = !use_native;
++    if (use_native) vm.evmc_bridge = @ptrCast(@alignCast(inst.cache.?.bridge));
++    const bridge: ?*EvmType.JitBridge = if (locked) @ptrCast(@alignCast(inst.cache.?.bridge)) else null;
++    const compiles = if (bridge) |b| (if (b.cache) |*c| c.compiles else 0) else 0;
++    const failures = if (bridge) |b| b.stats.compile_failures else 0;
++    defer {
++        if (bridge) |b| {
++            if (b.cache) |*c| add(inst, "compiled", c.compiles -% compiles);
++            add(inst, "compile_failures", b.stats.compile_failures -% failures);
++        }
++        if (vm.evmc_native) add(inst, "native_frames", 1) else add(inst, "interpreted_frames", 1);
++        if (code_hash == null) add(inst, "unhashed_frames", 1);
++        if (enabled and !reusable) add(inst, "contention_frames", 1);
++    }
+     var call_res = vm.executePreFundedCode(
+         .{ .bytes = code_slice, .hash = code_hash },
+         if (is_create) &.{} else input_slice,
+@@ -268,6 +533,10 @@
+         is_static,
+         @intCast(msg.depth),
+     );
++    if (EvmType.KeccakCache.status() < 0) {
++        db.rollbackAllHostWrites();
++        return emptyResult(.internal_error, 0);
++    }
+     if (vm.host_failure != null or db.failure != null) {
+         db.rollbackAllHostWrites();
+         const vm_oom = if (vm.host_failure) |err| err == error.OutOfMemory else false;
+@@ -291,6 +560,11 @@
+         null;
+
+     if (call_res.success) {
++        if (!db.syncStorage(false)) {
++            if (out_dup) |bytes| c_alloc.free(bytes);
++            db.rollbackAllHostWrites();
++            return emptyResult(.internal_error, 0);
++        }
+         db.flushToHost();
+     } else {
+         db.rollbackAllHostWrites();
+@@ -325,7 +599,7 @@
+         .cancun => executeForFork(.CANCUN, enable_fusion, inst, host, ctx, msg, code, code_size),
+         .prague => executeForFork(.PRAGUE, enable_fusion, inst, host, ctx, msg, code, code_size),
+         .osaka => executeForFork(.OSAKA, enable_fusion, inst, host, ctx, msg, code, code_size),
+-        _ => emptyResult(.rejected, msg.gas),
++        _ => emptyResult(.rejected, 0),
+     };
+ }
+
+@@ -344,17 +618,48 @@
+     return EVMC_CAPABILITY_EVM1;
+ }
+
+-fn evmcSetOption(vm_ptr: *EvmcVm, name_z: [*:0]const u8, value_z: [*:0]const u8) callconv(.c) EvmcSetOptionResult {
++fn evmcSetOption(vm_ptr: *EvmcVm, name_z: [*:0]const u8, value_z: ?[*:0]const u8) callconv(.c) EvmcSetOptionResult {
+     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
+     const name = std.mem.span(name_z);
+-    const value = std.mem.span(value_z);
++    const value = if (value_z) |v| std.mem.span(v) else "";
++    if (std.mem.eql(u8, name, "keccak_cache_entries")) {
++        if (guillotine_evmc_keccak_cache_state() < 0) return .invalid_value;
++        const n = std.fmt.parseInt(usize, value, 10) catch return .invalid_value;
++        return if (n == MessageVm(.PRAGUE, true).KeccakCache.num_entries) .success else .invalid_value;
++    }
++    if (std.mem.eql(u8, name, "keccak_cache")) {
++        if (guillotine_evmc_keccak_cache_state() < 0) return .invalid_value;
++        return fixedSwitch(value, MessageVm(.PRAGUE, true).Frame.config.enable_keccak_cache);
++    }
++    if (std.mem.eql(u8, name, "writeback")) return fixedSwitch(value, inst.writeback != null);
++    if (std.mem.eql(u8, name, "writeback_batch")) return fixedSwitch(value, inst.writeback != null and inst.writeback.?.apply != null);
++    if (std.mem.eql(u8, name, "host_journal")) {
++        if (inst.writeback != null) return fixedSwitch(value, true);
++        @atomicStore(bool, &inst.host_journal, parseSwitch(value) orelse return .invalid_value, .monotonic);
++        return .success;
++    }
++    if (std.mem.eql(u8, name, "writeback_empty")) return fixedSwitch(value, false);
+     if (std.mem.eql(u8, name, "fusion")) {
+         @atomicStore(bool, &inst.enable_fusion, parseSwitch(value) orelse return .invalid_value, .monotonic);
+         return .success;
+     }
+     // The fixed tiers accept the value they have, so a host can assert its setup.
+     if (std.mem.eql(u8, name, "cold_tier0")) return fixedSwitch(value, cold_tier0);
+-    if (std.mem.eql(u8, name, "jit")) return fixedSwitch(value, jit);
++    if (std.mem.eql(u8, name, "jit")) {
++        const on = parseSwitch(value) orelse return .invalid_value;
++        if (on and !supported) return .invalid_value;
++        @atomicStore(bool, &inst.enable_jit, on, .monotonic);
++        return .success;
++    }
++    if (std.mem.eql(u8, name, "jit_eager")) {
++        if (parseSwitch(value) orelse return .invalid_value) return .invalid_value;
++        const on = parseSwitch(value) orelse return .invalid_value;
++        if (!inst.lock.tryLock()) return .invalid_value;
++        defer inst.lock.unlock();
++        if (inst.cache != null and @atomicLoad(bool, &inst.eager, .monotonic) != on) return .invalid_value;
++        @atomicStore(bool, &inst.eager, on, .monotonic);
++        return .success;
++    }
+     return .invalid_name;
+ }
+
+@@ -380,7 +685,25 @@
+     code: ?[*]const u8,
+     code_size: usize,
+ ) callconv(.c) EvmcResult {
++    const r = executeChecked(vm_ptr, host, ctx, rev, msg, code, code_size);
++    // Fail closed even if an in-thread adapter masks a negative child result.
++    if (@backingInt(r.status_code) < 0) {
++        if (EvmcHostDb.calling_parent) |db| db.failure = error.DatabaseCorrupted;
++    }
++    return r;
++}
++fn executeChecked(
++    vm_ptr: *EvmcVm,
++    host: ?*const EvmcHostInterface,
++    ctx: ?*EvmcHostContext,
++    rev: EvmcRevision,
++    msg: *const EvmcMessage,
++    code: ?[*]const u8,
++    code_size: usize,
++) callconv(.c) EvmcResult {
+     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
++    if (!@atomicLoad(bool, &inst.started, .acquire)) @atomicStore(bool, &inst.started, true, .release);
++    if (inst.writeback != null and (host == null or !@atomicLoad(bool, &inst.host_journal, .monotonic) or @backingInt(rev) < 8 or @backingInt(rev) > 14)) return emptyResult(.rejected, 0);
+     if (@atomicLoad(bool, &inst.enable_fusion, .monotonic)) {
+         return dispatchRevision(true, inst, host, ctx, rev, msg, code, code_size);
+     }
+@@ -394,8 +717,10 @@
+
+ /// Factory for clients linking Guillotine directly.
+ pub export fn evmc_create_guillotine() callconv(.c) ?*EvmcVm {
++    if (guillotine_evmc_keccak_cache_state() < 0) return null;
+     const inst = c_alloc.create(GuillotineEvmcInstance) catch return null;
+     inst.* = .{
++        .counters = reserveCounters(),
+         .vm = .{
+             .abi_version = EVMC_ABI_VERSION,
+             .name = "guillotine",
+@@ -427,7 +752,7 @@
+     try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "cold_tier0", "0"));
+     try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "cold_tier0", "2"));
+     try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "jit", "0"));
+-    try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "jit", "1"));
++    try std.testing.expectEqual(if (supported) EvmcSetOptionResult.success else EvmcSetOptionResult.invalid_value, set(vm, "jit", "1"));
+     try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "jit", "on"));
+     try std.testing.expectEqual(EvmcSetOptionResult.invalid_name, set(vm, "tier9", "1"));
+ }
+@@ -536,3 +861,7 @@
+     const val: u256 = 0x1234_5678_9abc_def0;
+     try std.testing.expectEqual(val, bytes32ToU256(u256ToBytes32(val)));
+ }
++
++pub export fn guillotine_evmc_memory_limit_v1() callconv(.c) u64 {
++    return MessageVm(.PRAGUE, true).Frame.config.memory_limit;
++}
+--- a/src/evmc_host_db.zig
++++ b/src/evmc_host_db.zig
+@@ -43,8 +43,28 @@
+     host_transient_undo: std.ArrayList(HostStorageUndo) = .empty,
+     snap_marks: std.ArrayList(SnapMark) = .empty,
+     host_refund: i64 = 0,
++    // Explicitly opted-in snapshotting clients own all rollback including live writes.
++    host_journal: bool = false,
++    // A child may touch ANY account, directly or through reentry. A rollback
++    // can also restore a different view. Never use a parent snapshot afterwards.
++    host_called: bool = false,
++    wb: @import("writeback.zig").Segment = .{},
++
++    chain_id_word: ?u256 = null,
++    evmc_delegate: ?[20]u8 = null,
+     failure: ?Error = null,
+
++    pub threadlocal var calling_parent: ?*EvmcHostDb = null;
++
++    pub fn syncStorage(self: *EvmcHostDb, barrier: bool) bool {
++        if (self.wb.config == null) return true;
++        if (self.failure != null) return false;
++        self.wb.flush(self.ctx, self.host.?, barrier) catch |err| {
++            self.recordFailure(err);
++            return false;
++        };
++        return true;
++    }
+     const SlotKey = struct { address: [20]u8, key: u256 };
+     const DirtyUndo = struct { key: SlotKey, prev: ?u256 };
+     const HostStorageUndo = struct { key: SlotKey, prev: u256 };
+@@ -74,6 +94,7 @@
+     }
+
+     pub fn deinit(self: *EvmcHostDb) void {
++        self.wb.deinit(self.inner.allocator);
+         self.snap_marks.deinit(self.inner.allocator);
+         self.host_storage_undo.deinit(self.inner.allocator);
+         self.host_transient_undo.deinit(self.inner.allocator);
+@@ -216,9 +237,13 @@
+     fn ensureAccountLoaded(self: *EvmcHostDb, address: [20]u8) Error!void {
+         if (self.loaded_accounts.contains(address)) return;
+         try self.markAccountLoaded(address);
+-        const host = self.host orelse return;
+-        const c_addr = EvmcAddress{ .bytes = address };
+-        if (!host.account_exists(self.ctx, &c_addr)) return;
++        if (try self.liveAccount(address)) |account| try self.inner.set_account(address,account);
++    }
++
++    fn liveAccount(self: *EvmcHostDb, address: [20]u8) Error!?evm.Account {
++        const host = self.host orelse return null;
++        const c_addr = EvmcAddress{ .bytes = address };
++        if (!host.account_exists(self.ctx, &c_addr)) return null;
+         const bal = bytes32ToU256(host.get_balance(self.ctx, &c_addr));
+         const code_len = host.get_code_size(self.ctx, &c_addr);
+         var code_hash: [32]u8 = @splat(0);
+@@ -228,15 +253,23 @@
+             const copied = @min(host.copy_code(self.ctx, &c_addr, 0, buf.ptr, code_len), code_len);
+             code_hash = try self.inner.set_code(buf[0..copied]);
+         }
+-        try self.inner.set_account(address, .{
++        return .{
+             .balance = bal,
+             .nonce = 0,
+             .code_hash = code_hash,
+             .storage_root = @splat(0),
+-        });
++        };
++    }
++
++    pub fn evmc_live_balance(self: *EvmcHostDb, address: [20]u8) ?u256 {
++        const host = self.host orelse return null;
++        const addr=EvmcAddress{.bytes=address};
++        return bytes32ToU256(host.get_balance(self.ctx,&addr));
+     }
+
+     pub fn get_account(self: *EvmcHostDb, address: [20]u8) Error!?evm.Account {
++        if (self.host != null and (self.host_journal or self.host_called))
++            return self.liveAccount(address);
+         try self.ensureAccountLoaded(address);
+         return self.inner.get_account(address);
+     }
+@@ -280,6 +313,11 @@
+     }
+
+     pub fn get_storage(self: *EvmcHostDb, address: [20]u8, key: u256) Error!u256 {
++        if (self.wb.config != null) {
++            if (self.failure) |err| return err;
++            const e = self.wb.find(address, key) catch |err| return self.noteFailure(err);
++            return e.current;
++        }
+         const sk = SlotKey{ .address = address, .key = key };
+         if (self.dirty_storage.get(sk)) |val| return val;
+         if (self.host) |host| {
+@@ -340,6 +378,7 @@
+         for (topics[0..n], 0..) |t, i| topics_buf[i] = u256ToBytes32(t);
+         const data_ptr: ?[*]const u8 = if (data.len > 0) data.ptr else null;
+         const topics_ptr: ?[*]const EvmcBytes32 = if (n > 0) &topics_buf else null;
++        if (!self.syncStorage(true)) return true;
+         host.emit_log(self.ctx, &c_addr, data_ptr, data.len, topics_ptr, n);
+         return true;
+     }
+@@ -349,18 +388,42 @@
+         const host = self.host orelse return null;
+         const c_addr = EvmcAddress{ .bytes = address };
+         const c_benef = EvmcAddress{ .bytes = beneficiary };
++        if (!self.syncStorage(true)) return false;
+         return host.selfdestruct(self.ctx, &c_addr, &c_benef);
+     }
+
+     /// Delegate nested CALL/CALLCODE/DELEGATECALL/STATICCALL/CREATE/CREATE2 to `host.call`.
+     pub fn evmc_call(self: *EvmcHostDb, msg: *const types.EvmcMessage) ?types.EvmcResult {
+         const host = self.host orelse return null;
+-        return host.call(self.ctx, msg);
++        if (!self.syncStorage(true)) {
++            var r = std.mem.zeroes(types.EvmcResult);
++            r.status_code = .internal_error;
++            return r;
++        }
++        const prev = calling_parent;
++        if (self.wb.config != null) calling_parent = self;
++        defer calling_parent = prev;
++        self.host_called = true;
++        var result = host.call(self.ctx, msg);
++        if (self.wb.config != null and (self.failure != null or @backingInt(result.status_code) < 0)) {
++            self.recordFailure(error.DatabaseCorrupted);
++            if (result.release) |release| release(&result);
++            result = std.mem.zeroes(types.EvmcResult);
++            result.status_code = .internal_error;
++        }
++        return result;
+     }
+
+     /// Delegate Berlin+ storage warm/cold tracking to the EVMC host.
+     /// Returns `true` when cold, `false` when warm, or `null` when no host is attached.
+     pub fn evmc_access_storage(self: *EvmcHostDb, address: [20]u8, key: u256) ?bool {
++        if (self.wb.config != null) {
++            if (self.failure != null) return false;
++            return self.wb.access(self.inner.allocator, self.ctx, address, key) catch |err| {
++                self.recordFailure(err);
++                return false;
++            };
++        }
+         const host = self.host orelse return null;
+         const c_addr = EvmcAddress{ .bytes = address };
+         const c_key = u256ToBytes32(key);
+@@ -372,9 +435,17 @@
+     /// slot state (required for nested EVMC messages and reused hosts).
+     /// Records the previous value so nested reverts or top-level failures restore it.
+     pub fn evmc_set_storage(self: *EvmcHostDb, address: [20]u8, key: u256, value: u256) Error!?c_int {
++        if (self.wb.config != null) {
++            if (self.failure) |err| return err;
++            return self.wb.store(address, key, value) catch |err| return self.noteFailure(err);
++        }
+         const host = self.host orelse return null;
+         const c_addr = EvmcAddress{ .bytes = address };
+         const c_key = u256ToBytes32(key);
++        if (self.host_journal) {
++            const word = u256ToBytes32(value);
++            return @backingInt(host.set_storage(self.ctx, &c_addr, &c_key, &word));
++        }
+         const host_prev = bytes32ToU256(host.get_storage(self.ctx, &c_addr, &c_key));
+         const sk = SlotKey{ .address = address, .key = key };
+         self.host_storage_undo.append(self.inner.allocator, .{ .key = sk, .prev = host_prev }) catch |err| {
+@@ -464,6 +535,11 @@
+         if (self.host) |host| {
+             const c_addr = EvmcAddress{ .bytes = address };
+             const c_key = u256ToBytes32(key);
++            if (self.host_journal) {
++                const word = u256ToBytes32(value);
++                host.set_transient_storage(self.ctx, &c_addr, &c_key, &word);
++                return;
++            }
+             const prev = bytes32ToU256(host.get_transient_storage(self.ctx, &c_addr, &c_key));
+             const sk = SlotKey{ .address = address, .key = key };
+             self.host_transient_undo.append(self.inner.allocator, .{ .key = sk, .prev = prev }) catch |err| {
+--- a/src/evmc_types.zig
++++ b/src/evmc_types.zig
+@@ -195,7 +195,7 @@
+         usize,
+     ) callconv(.c) EvmcResult,
+     get_capabilities: *const fn (*EvmcVm) callconv(.c) u32,
+-    set_option: ?*const fn (*EvmcVm, [*:0]const u8, [*:0]const u8) callconv(.c) EvmcSetOptionResult,
++    set_option: ?*const fn (*EvmcVm, [*:0]const u8, ?[*:0]const u8) callconv(.c) EvmcSetOptionResult,
+ };
+
+ test "EVMC ABI v12 struct sizes match C specification" {
+--- a/src/instructions/handlers_system.zig
++++ b/src/instructions/handlers_system.zig
+@@ -149,6 +149,9 @@
+                     self.afterComplete(opcode);
+                     return err;
+                 };
++                if (comptime @hasField(@TypeOf(evm.database.*), "evmc_delegate")) {
++                    evm.database.evmc_delegate = if (resolved.delegate) |d| d.bytes else null;
++                }
+                 if (resolved.delegate) |delegate| {
+                     extra_gas +|= evm.access_address(delegate) catch {
+                         @branchHint(.cold);
+--- a/src/instructions/keccak_cache.zig
++++ b/src/instructions/keccak_cache.zig
+@@ -36,6 +36,11 @@
+ pub const max_input_len: usize = 87;
+ pub const num_entries: usize = 1 << 17; // 131,072 entries (16 MiB demand-paged)
+ const index_mask: usize = num_entries - 1;
++pub const profile_entry_bytes = @sizeOf(Entry);
++comptime {
++    if (num_entries != 131072 or max_input_len != 87 or profile_entry_bytes != 128)
++        @compileError("unexpected Keccak table geometry");
++}
+
+ const Entry = struct {
+     hash: u64,
+@@ -56,6 +61,16 @@
+
+ threadlocal var cache_state: CacheState = .uninitialized;
+ threadlocal var cache_table: ?[*]Entry = null;
++threadlocal var saw_hit: bool = false;
++
++/// Non-allocating observation of this thread only. No input or digest is exposed.
++pub fn status() c_int {
++    return switch (cache_state) {
++        .uninitialized => 0,
++        .active => if (saw_hit) 2 else 1,
++        .disabled => -1,
++    };
++}
+
+ inline fn tableAllocator() std.mem.Allocator {
+     return if (comptime is_wasm) std.heap.wasm_allocator else std.heap.page_allocator;
+@@ -124,6 +139,7 @@
+             _ = pthread_setspecific(key, slice.ptr);
+         }
+     }
++    saw_hit = false;
+     cache_table = slice.ptr;
+     cache_state = .active;
+     return slice.ptr;
+@@ -189,6 +205,7 @@
+         const entry = &table[@as(usize, @truncate(h)) & index_mask];
+         if (entry.len == 64 and entry.hash == h and eql64(&entry.data, input.ptr)) {
+             @branchHint(.likely);
++            saw_hit = true;
+             return entry.digest;
+         }
+         return fillMiss(entry, h, input);
+@@ -198,6 +215,7 @@
+         const entry = &table[@as(usize, @truncate(h)) & index_mask];
+         if (entry.len == 32 and entry.hash == h and eql32(&entry.data, input.ptr)) {
+             @branchHint(.likely);
++            saw_hit = true;
+             return entry.digest;
+         }
+         return fillMiss(entry, h, input);
+@@ -219,6 +237,7 @@
+     const h = std.hash.Wyhash.hash(len, input);
+     const entry = &table[@as(usize, @truncate(h)) & index_mask];
+     if (entry.len == @as(u8, @intCast(len)) and entry.hash == h and std.mem.eql(u8, entry.data[0..len], input)) {
++        saw_hit = true;
+         return entry.digest;
+     }
+     return fillMiss(entry, h, input);
+--- a/src/jit/evm_bridge.zig
++++ b/src/jit/evm_bridge.zig
+@@ -141,6 +141,7 @@
+         };
+
+         cache: ?root.JitCache = null,
++        evmc_eager: bool = false,
+         stats: Stats = .{},
+         last_compile_event: root.audit.CompileEvent = .{},
+
+@@ -1157,6 +1158,10 @@
+             table.host.codecopy = &codecopyDirect;
+             table.host.returndatasize = &returndatasizeDirect;
+             table.host.returndatacopy = &returndatacopyDirect;
++            // EVMC owns original values, warmth, logs, call semantics and
++            // refunds. Use canonical stateful opcode handlers, keeping native
++            // arithmetic, control flow, memory and Keccak on the Tier 2 path.
++            if (@hasDecl(EvmType.Db, "evmc_call")) break :blk table;
+             table.host.sload = &sloadDirect;
+             table.host.sstore = &sstoreDirect;
+             table.host.tload = &tloadDirect;
+@@ -1997,7 +2002,10 @@
+
+         fn ensureCache(self: *Self, allocator: std.mem.Allocator) ?*root.JitCache {
+             if (self.cache) |*cache| return cache;
+-            var cache_config = root.jit_cache.Config.fromPolicy(policy, options);
++            var cache_config = if (self.evmc_eager)
++                root.jit_cache.Config.fromPolicy(.{ .call_threshold = 1 }, options)
++            else
++                root.jit_cache.Config.fromPolicy(policy, options);
+             // The database stores code under its keccak256.
+             cache_config.content_addressed = true;
+             cache_config.record_compile_timing = comptime EvmType.jit_audit_enabled;
