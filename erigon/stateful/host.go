@@ -102,6 +102,8 @@ type HostStack struct {
 	arg          C.ExecArg
 	hashes       []Word
 	deep         bool
+	borrowDepth  uint16
+	borrowOwner  uint16
 	// The active native call is synchronous. No sibling can run concurrently.
 	// A panic (including a versioned state conflict) poisons the complete tree.
 	// Re-raise it in Go on each return, after native cleanup and synchronous return.
@@ -127,6 +129,8 @@ func (stack *HostStack) pop() {
 	if n == 0 {
 		stack.fault = nil
 		stack.hashes = nil
+		stack.borrowDepth = 0
+		stack.borrowOwner = 0
 		id := stack.id
 		stack.id = 0
 		releaseHandle(id)
@@ -140,6 +144,7 @@ type Message struct {
 	Value, Salt           Word
 	Gas                   uint64
 	Static, Delegated     bool
+	BorrowOutput          bool
 	Kind, Depth           int
 	Input                 []byte
 }
@@ -291,9 +296,15 @@ func (st *HostStack) poison(x any, kind string) {
 	}
 }
 
-func (st *HostStack) guardQuery(q *C.Query) {
+func (st *HostStack) guardQuery(q *C.Query, prevBorrow uint16, isCall bool) {
 	if x := recover(); x != nil {
 		st.poison(x, fmt.Sprintf("query_%d", int(q.op)))
+	}
+	if isCall {
+		if n := len(st.active); n > 0 && n <= 0xffff && st.borrowOwner == uint16(n) {
+			st.borrowOwner = 0
+		}
+		st.borrowDepth = prevBorrow
 	}
 	if st.fault != nil {
 		// No callback after the first fault may mutate the host. The native
@@ -312,15 +323,22 @@ func (st *HostStack) guardQuery(q *C.Query) {
 //export goState
 func goState(id C.uintptr_t, q *C.Query) {
 	stack := lookupHandle(uintptr(id))
-	defer stack.guardQuery(q)
+	prevBorrow := stack.borrowDepth
+	isCall := q.op == C.CALL
+	defer stack.guardQuery(q, prevBorrow, isCall)
 	if stack.fault != nil {
 		return
 	}
 	h := stack.active[len(stack.active)-1].h
-	if q.op == C.CALL {
+	if isCall {
 		m := q.msg
 		if m.gas < 0 {
 			panic("negative child gas")
+		}
+		if (m.kind == C.EVMC_CALL || m.kind == C.EVMC_DELEGATECALL || m.kind == C.EVMC_CALLCODE) && len(stack.active) <= 0xffff {
+			stack.borrowDepth = uint16(len(stack.active))
+		} else {
+			stack.borrowDepth = 0
 		}
 		r := h.Call(Message{
 			From:        address(m.sender),
@@ -335,6 +353,9 @@ func goState(id C.uintptr_t, q *C.Query) {
 			Delegated:   m.flags&2 != 0,
 			Input:       copyCBytes(m.input_data, m.input_size),
 		})
+		if stack.fault != nil {
+			return
+		}
 		q.result.status_code = C.enum_evmc_status_code(r.Status)
 		q.result.gas_left = C.int64_t(r.Left)
 		q.result.gas_refund = C.int64_t(r.Refund)
@@ -511,6 +532,11 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 		flags:        C.uint32_t(Bool(m.Static)),
 	}
 	stack.arg.copied = 0
+	if stack.borrowOwner != 0 {
+		stack.arg.no_inline = 1
+	} else {
+		stack.arg.no_inline = 0
+	}
 	r := C.execute_host(C.uintptr_t(id), &stack.arg, ptr(code), C.size_t(len(code)), ptr(m.Input), C.size_t(len(m.Input)), (*C.W)(unsafe.Pointer(unsafe.SliceData(stack.hashes))), C.int(m.Revision))
 	if r.status_code == C.EVMC_NEED_DEEP_STACK {
 		return Result{}, true
@@ -548,8 +574,14 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 		out = emptyBytes
 	} else if copied {
 		n := int(r.output_size)
-		out = make([]byte, n)
-		copy(out, unsafe.Slice((*byte)(unsafe.Pointer(&stack.arg.out[0])), n))
+		if m.BorrowOutput && len(stack.active) > 1 && len(stack.active)-1 <= 0xffff &&
+			stack.borrowDepth == uint16(len(stack.active)-1) && stack.borrowOwner == 0 {
+			stack.borrowOwner = uint16(len(stack.active) - 1)
+			out = unsafe.Slice((*byte)(unsafe.Pointer(&stack.arg.out[0])), n)
+		} else {
+			out = make([]byte, n)
+			copy(out, unsafe.Slice((*byte)(unsafe.Pointer(&stack.arg.out[0])), n))
+		}
 	} else {
 		out = takeBigOutput(r)
 	}

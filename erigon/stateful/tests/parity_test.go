@@ -273,6 +273,136 @@ func TestDifferentialStateParity(t *testing.T) {
 		}
 		t.Logf("parity wb-hooks ok=1")
 	}
+
+	// 6. Borrowed nested return ownership: sequential CALL/STATICCALL(REVERT)/DELEGATECALL/CALLCODE
+	// across 32B/48B/512B/513B + nested CREATE deploying <=512B code + OnExit tracer retention.
+	{
+		cfg := newErigonOsakaCfg(t)
+		mkRet := func(tag byte, sz int, rev bool) []byte {
+			op := "f3"
+			if rev {
+				op = "fd"
+			}
+			b, _ := hex.DecodeString(fmt.Sprintf("60%02x5f5360%02x61%04x5361%04x5f%s", tag, tag^0x5a, sz-1, sz, op))
+			return b
+		}
+		aAddr := common.HexToAddress("0xf101")
+		bAddr := common.HexToAddress("0xf102")
+		cAddr := common.HexToAddress("0xf103")
+		dAddr := common.HexToAddress("0xf104")
+		for _, item := range []struct {
+			addr common.Address
+			code []byte
+		}{
+			{aAddr, mkRet(0xa1, 32, false)},
+			{bAddr, mkRet(0xb2, 48, true)},
+			{cAddr, mkRet(0xc3, 512, false)},
+			{dAddr, mkRet(0xd4, 513, false)},
+		} {
+			ia := accounts.InternAddress(item.addr)
+			if err := cfg.State.CreateAccount(ia, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.State.SetCode(ia, item.code, tracing.CodeChangeUnspecified); err != nil {
+				t.Fatal(err)
+			}
+		}
+		parentHex := fmt.Sprintf(
+			"5f5f5f5f5f73%x5af15060205f5f3e"+
+				"5f5f5f5f73%x5afa5060305f60203e"+
+				"5f5f5f5f73%x5af4506102005f60503e"+
+				"5f5f5f5f5f73%x5af2506102015f6102503e"+
+				"6104515ff3",
+			aAddr[:], bAddr[:], cAddr[:], dAddr[:],
+		)
+		parentBytes, _ := hex.DecodeString(parentHex)
+		parent := accounts.InternAddress(common.HexToAddress("0xf110"))
+		if err := cfg.State.CreateAccount(parent, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.State.SetCode(parent, parentBytes, tracing.CodeChangeUnspecified); err != nil {
+			t.Fatal(err)
+		}
+		out, left, err := Call(parent, nil, cfg)
+		if err != nil || len(out) != 1105 {
+			t.Fatalf("borrow sibling sequence failed: err=%v len=%d", err, len(out))
+		}
+		if out[0] != 0xa1 || out[31] != (0xa1^0x5a) ||
+			out[32] != 0xb2 || out[79] != (0xb2^0x5a) ||
+			out[80] != 0xc3 || out[591] != (0xc3^0x5a) ||
+			out[592] != 0xd4 || out[1104] != (0xd4^0x5a) {
+			t.Fatalf("borrow sibling sequence corrupted edges")
+		}
+		t.Logf("parity borrow-siblings left=%d len=%d edges=%02x%02x%02x%02x", left.Execution, len(out), out[0], out[32], out[80], out[592])
+
+		// Nested CREATE with inner STATICCALL deploying 8B runtime code, followed immediately by CALL returning 0xfe bytes.
+		helperAddr := common.HexToAddress("0xf201")
+		helperCode, _ := hex.DecodeString("6760425f5260205ff35f5260086018f3")
+		overAddr := common.HexToAddress("0xf202")
+		overCode, _ := hex.DecodeString("60fe5f5360fe601f5360205ff3")
+		factoryAddr := common.HexToAddress("0xf210")
+		factoryCode, _ := hex.DecodeString("6e60085f5f5f61f2015afa5060085ff35f52600f60115ff0805f525f5f5f5f5f61f2025af150602060205f5f845afa5060405ff3")
+		for _, item := range []struct {
+			addr common.Address
+			code []byte
+		}{
+			{helperAddr, helperCode},
+			{overAddr, overCode},
+			{factoryAddr, factoryCode},
+		} {
+			ia := accounts.InternAddress(item.addr)
+			if err := cfg.State.CreateAccount(ia, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.State.SetCode(ia, item.code, tracing.CodeChangeUnspecified); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fout, fleft, ferr := Call(accounts.InternAddress(factoryAddr), nil, cfg)
+		if ferr != nil || len(fout) != 64 || fout[63] != 0x42 {
+			t.Fatalf("borrow create-retain failed: err=%v out=%x", ferr, fout)
+		}
+		deployed := accounts.InternAddress(common.BytesToAddress(fout[:32]))
+		wantCode, _ := hex.DecodeString("60425f5260205ff3")
+		if gotCode, err := cfg.State.GetCode(deployed); err != nil || !bytes.Equal(gotCode, wantCode) {
+			t.Fatalf("deployed code clobbered: err=%v got=%x want=%x", err, gotCode, wantCode)
+		}
+		t.Logf("parity borrow-create-retain left=%d val=%d codelen=%d", fleft.Execution, fout[63], len(wantCode))
+
+		// Erigon OnExit tracer retaining nested output slices directly without copying.
+		var retained [][]byte
+		cfg.EVMConfig.Tracer = &tracing.Hooks{
+			OnExit: func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+				retained = append(retained, output)
+			},
+		}
+		tout, tleft, terr := Call(parent, nil, cfg)
+		if terr != nil || len(tout) != 1105 || len(retained) != 5 {
+			t.Fatalf("tracer OnExit failed: err=%v len=%d frames=%d", terr, len(tout), len(retained))
+		}
+		// Verify all 5 frames (4 nested + root) retained their exact bytes across the entire tx.
+		wantLens := []int{32, 48, 512, 513, 1105}
+		wantTags := []byte{0xa1, 0xb2, 0xc3, 0xd4, 0xa1}
+		for i, wl := range wantLens {
+			got := retained[i]
+			if len(got) != wl || got[0] != wantTags[i] {
+				t.Fatalf("tracer retained frame %d corrupted: len=%d want=%d first=%x want=%x", i, len(got), wl, got[0], wantTags[i])
+			}
+			if i < 4 && got[wl-1] != (wantTags[i]^0x5a) {
+				t.Fatalf("tracer retained frame %d tail corrupted: got=%x want=%x", i, got[wl-1], wantTags[i]^0x5a)
+			}
+		}
+		// Run a second tx (which invokes Prepare and overwrites inline buffers); nested frames 0..3 must remain intact.
+		_, _, _ = Call(accounts.InternAddress(overAddr), nil, cfg)
+		for i := 0; i < 4; i++ {
+			wl := wantLens[i]
+			got := retained[i]
+			if len(got) != wl || got[0] != wantTags[i] || got[wl-1] != (wantTags[i]^0x5a) {
+				t.Fatalf("tracer retained nested frame %d corrupted after next tx: len=%d first=%x last=%x", i, len(got), got[0], got[wl-1])
+			}
+		}
+		t.Logf("parity tracer-onexit-retain left=%d frames=%d", tleft.Execution, len(retained))
+	}
 }
 
 func BenchmarkStatefulWorkloads(b *testing.B) {

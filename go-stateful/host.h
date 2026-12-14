@@ -17,6 +17,7 @@ typedef struct {
  Msg msg;
  uint8_t out[HOST_INLINE_OUT];
  int copied;
+ int no_inline;
 } ExecArg;
 typedef struct {
  int op; A a,b; W k,v; uint64_t n; uint8_t *data; size_t len; W *topics;

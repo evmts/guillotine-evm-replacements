@@ -135,13 +135,14 @@ static Res invoke(uintptr_t id,ExecArg *arg,uint8_t *code,size_t len,uint8_t *in
  Msg msg=arg->msg;
  msg.input_data=input;
  msg.input_size=n;
+ int no_inline=arg->no_inline;
  Res result=vm->execute(vm,&callbacks,&h,rev,&msg,code,len);
  if(h.failed){
   if(result.release)result.release(&result);
   arg->copied=0;
   return (Res){.status_code=-1};
  }
- if(result.output_size>0 && result.output_size<=HOST_INLINE_OUT && result.output_data!=NULL){
+ if(!no_inline && result.output_size>0 && result.output_size<=HOST_INLINE_OUT && result.output_data!=NULL){
   memcpy(arg->out,result.output_data,result.output_size);
   if(result.release)result.release(&result);
   result.output_data=NULL;

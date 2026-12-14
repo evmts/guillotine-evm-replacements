@@ -287,6 +287,89 @@ func TestDifferentialStateParity(t *testing.T) {
 		cfg.State.GuillotinePopSnapshot(snap2)
 		t.Logf("parity wb-hooks ok=1")
 	}
+
+	// 6. Borrowed nested return ownership: sequential CALL/STATICCALL(REVERT)/DELEGATECALL/CALLCODE
+	// across 32B/48B/512B/513B + nested CREATE deploying <=512B code followed by overwrite CALL.
+	{
+		cfg := newOsakaTestCfg(t)
+		mkRet := func(tag byte, sz int, rev bool) []byte {
+			op := "f3"
+			if rev {
+				op = "fd"
+			}
+			b, _ := hex.DecodeString(fmt.Sprintf("60%02x5f5360%02x61%04x5361%04x5f%s", tag, tag^0x5a, sz-1, sz, op))
+			return b
+		}
+		aAddr := common.HexToAddress("0xf101")
+		bAddr := common.HexToAddress("0xf102")
+		cAddr := common.HexToAddress("0xf103")
+		dAddr := common.HexToAddress("0xf104")
+		for _, item := range []struct {
+			addr common.Address
+			code []byte
+		}{
+			{aAddr, mkRet(0xa1, 32, false)},
+			{bAddr, mkRet(0xb2, 48, true)},
+			{cAddr, mkRet(0xc3, 512, false)},
+			{dAddr, mkRet(0xd4, 513, false)},
+		} {
+			cfg.State.CreateAccount(item.addr)
+			cfg.State.SetCode(item.addr, item.code, tracing.CodeChangeUnspecified)
+		}
+		// Parent calls A (CALL), B (STATICCALL revert), C (DELEGATECALL), D (CALLCODE), copying each returndata sequentially.
+		parentHex := fmt.Sprintf(
+			"5f5f5f5f5f73%x5af15060205f5f3e"+
+				"5f5f5f5f73%x5afa5060305f60203e"+
+				"5f5f5f5f73%x5af4506102005f60503e"+
+				"5f5f5f5f5f73%x5af2506102015f6102503e"+
+				"6104515ff3",
+			aAddr[:], bAddr[:], cAddr[:], dAddr[:],
+		)
+		parentBytes, _ := hex.DecodeString(parentHex)
+		parent := common.HexToAddress("0xf110")
+		cfg.State.CreateAccount(parent)
+		cfg.State.SetCode(parent, parentBytes, tracing.CodeChangeUnspecified)
+		out, left, err := Call(parent, nil, cfg)
+		if err != nil || len(out) != 1105 {
+			t.Fatalf("borrow sibling sequence failed: err=%v len=%d", err, len(out))
+		}
+		if out[0] != 0xa1 || out[31] != (0xa1^0x5a) ||
+			out[32] != 0xb2 || out[79] != (0xb2^0x5a) ||
+			out[80] != 0xc3 || out[591] != (0xc3^0x5a) ||
+			out[592] != 0xd4 || out[1104] != (0xd4^0x5a) {
+			t.Fatalf("borrow sibling sequence corrupted edges: %x %x %x %x", out[0:2], out[32:34], out[80:82], out[592:594])
+		}
+		t.Logf("parity borrow-siblings left=%d len=%d edges=%02x%02x%02x%02x", left, len(out), out[0], out[32], out[80], out[592])
+
+		// Nested CREATE with inner STATICCALL deploying 8B runtime code, followed immediately by CALL returning 0xfe bytes.
+		helperAddr := common.HexToAddress("0xf201")
+		helperCode, _ := hex.DecodeString("6760425f5260205ff35f5260086018f3")
+		overAddr := common.HexToAddress("0xf202")
+		overCode, _ := hex.DecodeString("60fe5f5360fe601f5360205ff3")
+		factoryAddr := common.HexToAddress("0xf210")
+		factoryCode, _ := hex.DecodeString("6e60085f5f5f61f2015afa5060085ff35f52600f60115ff0805f525f5f5f5f5f61f2025af150602060205f5f845afa5060405ff3")
+		for _, item := range []struct {
+			addr common.Address
+			code []byte
+		}{
+			{helperAddr, helperCode},
+			{overAddr, overCode},
+			{factoryAddr, factoryCode},
+		} {
+			cfg.State.CreateAccount(item.addr)
+			cfg.State.SetCode(item.addr, item.code, tracing.CodeChangeUnspecified)
+		}
+		fout, fleft, ferr := Call(factoryAddr, nil, cfg)
+		if ferr != nil || len(fout) != 64 || fout[63] != 0x42 {
+			t.Fatalf("borrow create-retain failed: err=%v out=%x", ferr, fout)
+		}
+		deployed := common.BytesToAddress(fout[:32])
+		wantCode, _ := hex.DecodeString("60425f5260205ff3")
+		if gotCode := cfg.State.GetCode(deployed); !bytes.Equal(gotCode, wantCode) {
+			t.Fatalf("deployed code clobbered: got=%x want=%x", gotCode, wantCode)
+		}
+		t.Logf("parity borrow-create-retain left=%d val=%d codelen=%d", fleft, fout[63], len(wantCode))
+	}
 }
 
 func BenchmarkStatefulWorkloads(b *testing.B) {

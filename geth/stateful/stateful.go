@@ -255,7 +255,7 @@ func (e *EVM) Run(c *Contract, input []byte, readOnly bool) (out []byte, err err
 				t.Price = e.GasPrice.Bytes32()
 			}
 		}
-		m := s.Message{Stack: &e.workerHosts, From: c.Caller(), To: c.Address(), Gas: gas, Depth: depth, Static: e.readOnly, Input: input}
+		m := s.Message{Stack: &e.workerHosts, From: c.Caller(), To: c.Address(), Gas: gas, Depth: depth, Static: e.readOnly, BorrowOutput: depth > 0 && !c.IsDeployment && e.Config.Tracer == nil, Input: input}
 		if c.Value() != nil {
 			m.Value = c.Value().Bytes32()
 		}

@@ -272,7 +272,7 @@ func (e *EVM) Run(c Contract, gas mdgas.MdGas, input []byte, readOnly bool) (out
 				t.Random = *x.PrevRanDao
 			}
 		}
-		m := s.Message{Stack: &e.workerHosts, From: c.Caller().Value(), To: c.Address().Value(), Gas: gas.Execution, Depth: depth, Static: e.readOnly, Input: input, Value: word256(c.Value())}
+		m := s.Message{Stack: &e.workerHosts, From: c.Caller().Value(), To: c.Address().Value(), Gas: gas.Execution, Depth: depth, Static: e.readOnly, BorrowOutput: depth > 0 && tr == nil, Input: input, Value: word256(c.Value())}
 		m.Revision = 12
 		if e.chainRules.IsPrague {
 			m.Revision = 13
