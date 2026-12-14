@@ -58,3 +58,12 @@ GUILLOTINE_SOURCE=/path/to/guillotine NETHERMIND_SOURCE=/path/to/nethermind \
 ```
 
 See [../LINUX.md](../LINUX.md) for full Linux x86_64 reproduction, prior-only PGO/BOLT instructions (`26,607,930..26,608,029`), and scored EXPB (`26,608,030..26,609,029`) readiness.
+
+### Linux BOLT output checks
+
+BOLT must preserve the ELF stack program header on the training library and
+the optimized library. Both invocations use `--use-gnu-stack=false` so BOLT
+allocates space for its new program headers separately. The build checks
+the input and both outputs for exactly one read/write, non-executable stack
+header. Run `python3 -B tests/native/test_verify_stack.py` from this
+directory to test the check without a node or mainnet data.

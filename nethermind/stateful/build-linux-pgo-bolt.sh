@@ -104,10 +104,12 @@ PY
             python3 "$src_tree/scripts/bolt-sanitize-symbols.py" "$work/input.so"
         fi
         mkdir -p "$work/bolt-train/lib"
-        "$LLVM_BIN/llvm-bolt" "$work/input.so" -instrument \
+        "$LLVM_BIN/llvm-bolt" "$work/input.so" --use-gnu-stack=false -instrument \
             -o "$work/bolt-train/lib/libguillotine_stateful.so" \
             --instrumentation-file="$work/profile" -instrumentation-file-append-pid \
             > "$work/bolt-instrument.log" 2>&1
+        python3 -B "$here/tests/native/verify_stack.py" \
+            "$work/input.so" "$work/bolt-train/lib/libguillotine_stateful.so"
         echo "Stage 2 complete:"
         echo "  PGO DSO:        $work/pgo/lib/libguillotine_stateful.so"
         echo "  BOLT-train DSO: $work/bolt-train/lib/libguillotine_stateful.so"
@@ -122,7 +124,8 @@ PY
         "$LLVM_BIN/llvm-bolt" "$work/input.so" -data="$work/direct.fdata" \
             -o "$work/final/lib/libguillotine_stateful.so" \
             -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions -split-all-cold \
-            -icf=1 -use-gnu-stack -dyno-stats > "$work/bolt-optimize.log" 2>&1
+            -icf=1 --use-gnu-stack=false -dyno-stats > "$work/bolt-optimize.log" 2>&1
+        python3 -B "$here/tests/native/verify_stack.py" "$work/final/lib/libguillotine_stateful.so"
         if "$LLVM_BIN/llvm-readelf" -d "$work/final/lib/libguillotine_stateful.so" | grep -iq llvm; then
             echo "ERROR: final DSO links runtime LLVM!" >&2
             exit 1
