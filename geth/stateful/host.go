@@ -237,6 +237,23 @@ func copyCBytes(p *C.uint8_t, n C.size_t) []byte {
 	return out
 }
 
+func borrowCBytes(p *C.uint8_t, n C.size_t) []byte {
+	if n > 0x7fffffff {
+		panic("oversize EVMC input")
+	}
+	if n == 0 {
+		return emptyBytes
+	}
+	if p == nil {
+		panic("nil EVMC input")
+	}
+	return unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n))
+}
+
+type inputBorrower interface {
+	AllowsBorrowedInput() bool
+}
+
 // Keep callbacks from unwinding through Zig and bypassing its frame cleanup.
 // The first panic poisons this synchronous tree, including handled child errors.
 func (stack *HostStack) guardQuery(q *C.Query, prevBorrow uint16, isCall bool) {
@@ -275,10 +292,23 @@ func goState(id C.uintptr_t, q *C.Query) {
 		if m.gas < 0 {
 			panic("negative child gas")
 		}
-		if (m.kind == C.EVMC_CALL || m.kind == C.EVMC_DELEGATECALL || m.kind == C.EVMC_CALLCODE) && len(stack.active) <= 0xffff {
+		canBorrowCall := m.kind == C.EVMC_CALL || m.kind == C.EVMC_DELEGATECALL || m.kind == C.EVMC_CALLCODE
+		if canBorrowCall && len(stack.active) <= 0xffff {
 			stack.borrowDepth = uint16(len(stack.active))
 		} else {
 			stack.borrowDepth = 0
+		}
+		var input []byte
+		if m.input_size == 0 {
+			input = emptyBytes
+		} else if canBorrowCall {
+			if ib, ok := h.(inputBorrower); ok && ib.AllowsBorrowedInput() {
+				input = borrowCBytes(m.input_data, m.input_size)
+			} else {
+				input = copyCBytes(m.input_data, m.input_size)
+			}
+		} else {
+			input = copyCBytes(m.input_data, m.input_size)
 		}
 		r := h.Call(Message{
 			From:        address(m.sender),
@@ -291,7 +321,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 			Depth:       int(m.depth),
 			Static:      m.flags&1 != 0,
 			Delegated:   m.flags&2 != 0,
-			Input:       copyCBytes(m.input_data, m.input_size),
+			Input:       input,
 		})
 		if stack.fault != nil {
 			return

@@ -403,6 +403,68 @@ func TestDifferentialStateParity(t *testing.T) {
 		}
 		t.Logf("parity tracer-onexit-retain left=%d frames=%d", tleft.Execution, len(retained))
 	}
+
+	// 7. Nested non-empty calldata across contract echo (68B), precompiles (0x04 identity + 0x02 sha256),
+	// and OnEnter tracer retaining input slices across subsequent memory overwrites.
+	{
+		cfg := newErigonOsakaCfg(t)
+		echoAddr := common.HexToAddress("0xf301")
+		echoCode, _ := hex.DecodeString("365f5f37365ff3")
+		ie := accounts.InternAddress(echoAddr)
+		if err := cfg.State.CreateAccount(ie, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.State.SetCode(ie, echoCode, tracing.CodeChangeUnspecified); err != nil {
+			t.Fatal(err)
+		}
+		// Parent writes 68B pattern at mem[0..68], calls echoAddr (ret->mem[128..196]),
+		// calls identity precompile 0x04 with 64B (ret->mem[196..260]),
+		// calls sha256 precompile 0x02 with 64B (ret->mem[260..292]),
+		// overwrites mem[0] with 0xee, then returns mem[128..292] (164 bytes).
+		callerHex := fmt.Sprintf(
+			"60425f536099604353"+
+				"6044608060445f5f73%x5af150"+
+				"604060c460405f60045afa50"+
+				"602061010460405f60025afa50"+
+				"60ee5f53"+
+				"60a46080f3",
+			echoAddr[:],
+		)
+		callerCode, _ := hex.DecodeString(callerHex)
+		callerAddr := accounts.InternAddress(common.HexToAddress("0xf310"))
+		if err := cfg.State.CreateAccount(callerAddr, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.State.SetCode(callerAddr, callerCode, tracing.CodeChangeUnspecified); err != nil {
+			t.Fatal(err)
+		}
+		out, left, err := Call(callerAddr, nil, cfg)
+		if err != nil || len(out) != 164 || out[0] != 0x42 || out[67] != 0x99 || out[68] != 0x42 {
+			t.Fatalf("borrowed-input parity failed: err=%v len=%d out=%x", err, len(out), out)
+		}
+		t.Logf("parity borrow-calldata left=%d len=%d sha0=%02x", left.Execution, len(out), out[132])
+
+		// Verify OnEnter tracer receives owned input copies (unaffected when parent overwrites mem[0]=0xee).
+		var entered [][]byte
+		cfg.EVMConfig.Tracer = &tracing.Hooks{
+			OnEnter: func(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas uint64, value uint256.Int, code []byte) {
+				if depth > 0 {
+					entered = append(entered, input)
+				}
+			},
+		}
+		tout, tleft, terr := Call(callerAddr, nil, cfg)
+		if terr != nil || len(tout) != 164 || len(entered) != 3 {
+			t.Fatalf("tracer OnEnter failed: err=%v len=%d calls=%d", terr, len(tout), len(entered))
+		}
+		if len(entered[0]) != 68 || entered[0][67] != 0x99 || len(entered[1]) != 64 || len(entered[2]) != 64 {
+			t.Fatalf("tracer OnEnter bad lens: %d %d %d", len(entered[0]), len(entered[1]), len(entered[2]))
+		}
+		if os.Getenv("BENCH_MODE") == "guillotine" && entered[0][0] != 0x42 {
+			t.Fatalf("guillotine tracer OnEnter aliased parent memory: got %x want 42", entered[0][0])
+		}
+		t.Logf("parity tracer-onenter-calldata left=%d calls=%d", tleft.Execution, len(entered))
+	}
 }
 
 func BenchmarkStatefulWorkloads(b *testing.B) {

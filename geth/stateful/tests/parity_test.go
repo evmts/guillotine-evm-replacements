@@ -370,6 +370,36 @@ func TestDifferentialStateParity(t *testing.T) {
 		}
 		t.Logf("parity borrow-create-retain left=%d val=%d codelen=%d", fleft, fout[63], len(wantCode))
 	}
+
+	// 7. Nested non-empty calldata across contract echo (68B) and precompiles (0x04 identity + 0x02 sha256).
+	{
+		cfg := newOsakaTestCfg(t)
+		echoAddr := common.HexToAddress("0xf301")
+		echoCode, _ := hex.DecodeString("365f5f37365ff3")
+		cfg.State.CreateAccount(echoAddr)
+		cfg.State.SetCode(echoAddr, echoCode, tracing.CodeChangeUnspecified)
+		// Parent writes 68B pattern at mem[0..68], calls echoAddr (ret->mem[128..196]),
+		// calls identity precompile 0x04 with 64B (ret->mem[196..260]),
+		// calls sha256 precompile 0x02 with 64B (ret->mem[260..292]),
+		// then returns mem[128..292] (164 bytes).
+		callerHex := fmt.Sprintf(
+			"60425f536099604353"+
+				"6044608060445f5f73%x5af150"+
+				"604060c460405f60045afa50"+
+				"602061010460405f60025afa50"+
+				"60a46080f3",
+			echoAddr[:],
+		)
+		callerCode, _ := hex.DecodeString(callerHex)
+		callerAddr := common.HexToAddress("0xf310")
+		cfg.State.CreateAccount(callerAddr)
+		cfg.State.SetCode(callerAddr, callerCode, tracing.CodeChangeUnspecified)
+		out, left, err := Call(callerAddr, nil, cfg)
+		if err != nil || len(out) != 164 || out[0] != 0x42 || out[67] != 0x99 || out[68] != 0x42 {
+			t.Fatalf("borrowed-input parity failed: err=%v len=%d out=%x", err, len(out), out)
+		}
+		t.Logf("parity borrow-calldata left=%d len=%d sha0=%02x", left, len(out), out[132])
+	}
 }
 
 func BenchmarkStatefulWorkloads(b *testing.B) {

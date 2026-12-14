@@ -41,10 +41,13 @@
  	code := evm.StateDB.GetCode(addr)
  	if !evm.chainRules.IsPrague {
  		return code
-@@ -726,6 +737,9 @@
+@@ -726,6 +737,12 @@
  // delegation designator. Although this is not accessible in the EVM it is used
  // internally to associate jumpdest analysis to code.
  func (evm *EVM) resolveCodeHash(addr common.Address) common.Hash {
++	if fulltrace.Replacement {
++		return common.Hash{}
++	}
 +	if evm.evmcDelegate != nil {
 +		return evm.StateDB.GetCodeHash(*evm.evmcDelegate)
 +	}

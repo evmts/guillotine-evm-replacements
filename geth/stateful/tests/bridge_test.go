@@ -500,7 +500,56 @@ func TestBorrowOutputOwnershipAndAliasing(t *testing.T) {
 			t.Fatalf("nested revert sz=%d bad edges %x/%x", sz, r.Output[0], r.Output[sz-1])
 		}
 	}
+
+	// 8. Opt-in borrowed input: default Host receives owned copy (mutating m.Input must NOT corrupt caller memory);
+	// inputBorrower opting in receives cap==len view for CALL (incl. depth 64) and owned copy when disabled or CREATE.
+	{
+		// Caller writes 0x42 at mem[0], 0x99 at mem[67], CALL(0x44, input=mem[0..68]), then returns mem[0..68] (unchanged!).
+		// PUSH1 0x42 PUSH0 MSTORE8 PUSH1 0x99 PUSH1 67 MSTORE8
+		// PUSH0 PUSH0 PUSH1 68 PUSH0 PUSH0 PUSH1 0x44 GAS CALL POP
+		// PUSH1 68 PUSH0 RETURN
+		callWith68 := unhex("60425f5360996043535f5f60445f5f60445af15060445ff3")
+		h := &borrowTestHost{}
+		h.onCall = func(h *borrowTestHost, m Message) Result {
+			if len(m.Input) != 68 || m.Input[0] != 0x42 || m.Input[67] != 0x99 {
+				t.Errorf("default host bad input: len=%d", len(m.Input))
+			}
+			// Mutate m.Input in-place; default Host owns this slice so caller EVM memory MUST stay 0x42.
+			m.Input[0] = 0xfe
+			return Result{Status: 0, Left: m.Gas}
+		}
+		r := Execute(h, Tx{Number: 1}, Message{Stack: &h.stack, Revision: 14, Gas: 2000000, Depth: 0}, callWith68)
+		if r.Status != 0 || len(r.Output) != 68 || r.Output[0] != 0x42 || r.Output[67] != 0x99 {
+			t.Fatalf("default host input mutation leaked into caller memory: %x", r.Output)
+		}
+	}
+	{
+		// Opt-in inputBorrower echoing 68B calldata across inline (depth 0->1) and deep worker (depth 63->64).
+		callEcho68 := unhex("60425f5360996043535f5f60445f5f60445af1503d5f5f3e3d5ff3")
+		for _, parentDepth := range []int{0, 63} {
+			for _, allow := range []bool{true, false} {
+				bh := &optInInputHost{allow: allow}
+				bh.onCall = func(h *borrowTestHost, m Message) Result {
+					if len(m.Input) != 68 || cap(m.Input) != 68 || m.Input[0] != 0x42 || m.Input[67] != 0x99 {
+						t.Errorf("optIn allow=%v depth=%d bad input len=%d cap=%d", allow, parentDepth, len(m.Input), cap(m.Input))
+					}
+					return Execute(bh, Tx{Reuse: true}, Message{Stack: &bh.stack, Revision: 14, Gas: m.Gas, Depth: m.Depth, BorrowOutput: true, Input: m.Input}, echoCalldata)
+				}
+				r := Execute(bh, Tx{Number: 1}, Message{Stack: &bh.stack, Revision: 14, Gas: 2000000, Depth: parentDepth}, callEcho68)
+				if r.Status != 0 || len(r.Output) != 68 || r.Output[0] != 0x42 || r.Output[67] != 0x99 {
+					t.Fatalf("optIn allow=%v depth=%d echo failed: %+v", allow, parentDepth, r)
+				}
+			}
+		}
+	}
 }
+
+type optInInputHost struct {
+	borrowTestHost
+	allow bool
+}
+
+func (h *optInInputHost) AllowsBorrowedInput() bool { return h.allow }
 
 func BenchmarkBridge(b *testing.B) {
 	for _, tc := range []struct {

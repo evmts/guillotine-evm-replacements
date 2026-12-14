@@ -147,6 +147,7 @@ type Message struct {
 	BorrowOutput          bool
 	Kind, Depth           int
 	Input                 []byte
+	OutputBuf             *[]byte
 }
 
 type Tx struct {
@@ -243,6 +244,23 @@ func copyCBytes(p *C.uint8_t, n C.size_t) []byte {
 	return out
 }
 
+func borrowCBytes(p *C.uint8_t, n C.size_t) []byte {
+	if n > 0x7fffffff {
+		panic("oversize EVMC input")
+	}
+	if n == 0 {
+		return emptyBytes
+	}
+	if p == nil {
+		panic("nil EVMC input")
+	}
+	return unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n))
+}
+
+type inputBorrower interface {
+	AllowsBorrowedInput() bool
+}
+
 var poisonedTrees, poisonedFrames, poisonedStorage, cancelledInternal, cancelledOther uint64
 
 // stdout and stderr are duped to the same private regular file. Sample
@@ -335,10 +353,23 @@ func goState(id C.uintptr_t, q *C.Query) {
 		if m.gas < 0 {
 			panic("negative child gas")
 		}
-		if (m.kind == C.EVMC_CALL || m.kind == C.EVMC_DELEGATECALL || m.kind == C.EVMC_CALLCODE) && len(stack.active) <= 0xffff {
+		canBorrowCall := m.kind == C.EVMC_CALL || m.kind == C.EVMC_DELEGATECALL || m.kind == C.EVMC_CALLCODE
+		if canBorrowCall && len(stack.active) <= 0xffff {
 			stack.borrowDepth = uint16(len(stack.active))
 		} else {
 			stack.borrowDepth = 0
+		}
+		var input []byte
+		if m.input_size == 0 {
+			input = emptyBytes
+		} else if canBorrowCall {
+			if ib, ok := h.(inputBorrower); ok && ib.AllowsBorrowedInput() {
+				input = borrowCBytes(m.input_data, m.input_size)
+			} else {
+				input = copyCBytes(m.input_data, m.input_size)
+			}
+		} else {
+			input = copyCBytes(m.input_data, m.input_size)
 		}
 		r := h.Call(Message{
 			From:        address(m.sender),
@@ -351,7 +382,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 			Depth:       int(m.depth),
 			Static:      m.flags&1 != 0,
 			Delegated:   m.flags&2 != 0,
-			Input:       copyCBytes(m.input_data, m.input_size),
+			Input:       input,
 		})
 		if stack.fault != nil {
 			return
@@ -468,9 +499,15 @@ func releaseOnly(r C.Res) {
 }
 
 //go:noinline
-func takeBigOutput(r C.Res) []byte {
+func takeBigOutput(r C.Res, dst *[]byte) []byte {
 	if r.release != nil {
 		defer C.release_host(&r)
+	}
+	if dst != nil && r.output_size > 0 && r.output_size <= 0x7fffffff {
+		n := int(r.output_size)
+		buf := append((*dst)[:0], unsafe.Slice((*byte)(unsafe.Pointer(r.output_data)), n)...)
+		*dst = buf
+		return buf[:n:n]
 	}
 	return copyCBytes(r.output_data, r.output_size)
 }
@@ -578,12 +615,16 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 			stack.borrowDepth == uint16(len(stack.active)-1) && stack.borrowOwner == 0 {
 			stack.borrowOwner = uint16(len(stack.active) - 1)
 			out = unsafe.Slice((*byte)(unsafe.Pointer(&stack.arg.out[0])), n)
+		} else if m.OutputBuf != nil {
+			buf := append((*m.OutputBuf)[:0], unsafe.Slice((*byte)(unsafe.Pointer(&stack.arg.out[0])), n)...)
+			*m.OutputBuf = buf
+			out = buf[:n:n]
 		} else {
 			out = make([]byte, n)
 			copy(out, unsafe.Slice((*byte)(unsafe.Pointer(&stack.arg.out[0])), n))
 		}
 	} else {
-		out = takeBigOutput(r)
+		out = takeBigOutput(r, m.OutputBuf)
 	}
 	return Result{Status: int(r.status_code), Left: uint64(r.gas_left), Refund: int64(r.gas_refund), Output: out}, false
 }

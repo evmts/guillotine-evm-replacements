@@ -500,7 +500,70 @@ func TestBorrowOutputOwnershipAndAliasing(t *testing.T) {
 			t.Fatalf("nested revert sz=%d bad edges %x/%x", sz, r.Output[0], r.Output[sz-1])
 		}
 	}
+
+	// 8. Opt-in borrowed input: default Host receives owned copy (mutating m.Input must NOT corrupt caller memory);
+	// inputBorrower opting in receives cap==len view for CALL (incl. depth 64) and owned copy when disabled.
+	{
+		callWith68 := unhex("60425f5360996043535f5f60445f5f60445af15060445ff3")
+		h := &borrowTestHost{}
+		h.onCall = func(h *borrowTestHost, m Message) Result {
+			if len(m.Input) != 68 || m.Input[0] != 0x42 || m.Input[67] != 0x99 {
+				t.Errorf("default host bad input: len=%d", len(m.Input))
+			}
+			m.Input[0] = 0xfe
+			return Result{Status: 0, Left: m.Gas}
+		}
+		r := Execute(h, Tx{Number: 1}, Message{Stack: &h.stack, Revision: 14, Gas: 2000000, Depth: 0}, callWith68)
+		if r.Status != 0 || len(r.Output) != 68 || r.Output[0] != 0x42 || r.Output[67] != 0x99 {
+			t.Fatalf("default host input mutation leaked into caller memory: %x", r.Output)
+		}
+	}
+	{
+		callEcho68 := unhex("60425f5360996043535f5f60445f5f60445af1503d5f5f3e3d5ff3")
+		for _, parentDepth := range []int{0, 63} {
+			for _, allow := range []bool{true, false} {
+				bh := &optInInputHost{allow: allow}
+				bh.onCall = func(h *borrowTestHost, m Message) Result {
+					if len(m.Input) != 68 || cap(m.Input) != 68 || m.Input[0] != 0x42 || m.Input[67] != 0x99 {
+						t.Errorf("optIn allow=%v depth=%d bad input len=%d cap=%d", allow, parentDepth, len(m.Input), cap(m.Input))
+					}
+					return Execute(bh, Tx{Reuse: true}, Message{Stack: &bh.stack, Revision: 14, Gas: m.Gas, Depth: m.Depth, BorrowOutput: true, Input: m.Input}, echoCalldata)
+				}
+				r := Execute(bh, Tx{Number: 1}, Message{Stack: &bh.stack, Revision: 14, Gas: 2000000, Depth: parentDepth}, callEcho68)
+				if r.Status != 0 || len(r.Output) != 68 || r.Output[0] != 0x42 || r.Output[67] != 0x99 {
+					t.Fatalf("optIn allow=%v depth=%d echo failed: %+v", allow, parentDepth, r)
+				}
+			}
+		}
+	}
+
+	// 9. Opt-in root OutputBuf reuse (both inline <=512B and big >512B) clips cap==len and reuses backing storage.
+	{
+		h := &borrowTestHost{}
+		var reusable []byte
+		r1 := Execute(h, Tx{Number: 1}, Message{Stack: &h.stack, Revision: 14, Gas: 2000000, Depth: 0, OutputBuf: &reusable}, makeReturnCode(0x21, 64, false))
+		if r1.Status != 0 || len(r1.Output) != 64 || cap(r1.Output) != 64 || r1.Output[0] != 0x21 || r1.Output[63] != (0x21^0x5a) {
+			t.Fatalf("OutputBuf small bad: %+v cap=%d", r1, cap(r1.Output))
+		}
+		r2 := Execute(h, Tx{Number: 1}, Message{Stack: &h.stack, Revision: 14, Gas: 2000000, Depth: 0, OutputBuf: &reusable}, makeReturnCode(0x22, 600, false))
+		if r2.Status != 0 || len(r2.Output) != 600 || cap(r2.Output) != 600 || r2.Output[0] != 0x22 || r2.Output[599] != (0x22^0x5a) {
+			t.Fatalf("OutputBuf big bad: len=%d cap=%d", len(r2.Output), cap(r2.Output))
+		}
+		// Subsequent small return reuses the 600B+ backing array without allocating.
+		ptrBefore := &reusable[:1][0]
+		r3 := Execute(h, Tx{Number: 1}, Message{Stack: &h.stack, Revision: 14, Gas: 2000000, Depth: 0, OutputBuf: &reusable}, makeReturnCode(0x23, 32, false))
+		if r3.Status != 0 || len(r3.Output) != 32 || cap(r3.Output) != 32 || &r3.Output[0] != ptrBefore || r3.Output[0] != 0x23 || r3.Output[31] != (0x23^0x5a) {
+			t.Fatalf("OutputBuf did not reuse backing array cleanly: len=%d cap=%d", len(r3.Output), cap(r3.Output))
+		}
+	}
 }
+
+type optInInputHost struct {
+	borrowTestHost
+	allow bool
+}
+
+func (h *optInInputHost) AllowsBorrowedInput() bool { return h.allow }
 
 func BenchmarkBridge(b *testing.B) {
 	for _, tc := range []struct {

@@ -273,6 +273,10 @@ func (e *EVM) Run(c Contract, gas mdgas.MdGas, input []byte, readOnly bool) (out
 			}
 		}
 		m := s.Message{Stack: &e.workerHosts, From: c.Caller().Value(), To: c.Address().Value(), Gas: gas.Execution, Depth: depth, Static: e.readOnly, BorrowOutput: depth > 0 && tr == nil, Input: input, Value: word256(c.Value())}
+		if depth == 0 && tr == nil && e.txOutput != nil {
+			m.OutputBuf = e.txOutput
+			e.txOutput = nil
+		}
 		m.Revision = 12
 		if e.chainRules.IsPrague {
 			m.Revision = 13
@@ -335,6 +339,10 @@ func frameError(status int) error {
 	default:
 		panic("unhandled EVMC status")
 	}
+}
+
+func (h *stateHost) AllowsBorrowedInput() bool {
+	return h.e.config.Tracer == nil
 }
 
 func (h *stateHost) ReadSlot(addr s.Address, key s.Word) (orig, cur s.Word, warm, ok bool) {

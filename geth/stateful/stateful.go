@@ -324,6 +324,10 @@ func frameError(status int) error {
 	}
 }
 
+func (h *stateHost) AllowsBorrowedInput() bool {
+	return h.e.Config.Tracer == nil
+}
+
 func (h *stateHost) ReadSlot(a s.Address, k s.Word) (orig, cur s.Word, warm, ok bool) {
 	db := h.e.StateDB.(*state.StateDB)
 	return db.GuillotineReadSlot(a, k)
