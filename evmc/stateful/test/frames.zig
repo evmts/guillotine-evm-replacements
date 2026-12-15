@@ -187,6 +187,34 @@ const WbStats = extern struct {
 
 const WbLoadFn = *const fn (?*EvmcHostContext, *const [20]u8, *const [32]u8, *[32]u8, *[32]u8) callconv(.c) c_int;
 const WbApplyFn = *const fn (?*EvmcHostContext, *const [20]u8, [*]const u8, usize) callconv(.c) c_int;
+const ExecuteIntoFn = *const fn (*EvmcVm, ?*const EvmcHostInterface, ?*EvmcHostContext, EvmcRevision, *const EvmcMessage, ?[*]const u8, usize, ?[*]u8, usize) callconv(.c) EvmcResult;
+const FastCallReqV1 = extern struct {
+    kind: EvmcCallKind,
+    flags: u32,
+    depth: i32,
+    prague_delegation: u32,
+    available_gas: u64,
+    requested_gas: u64,
+    cold_surcharge: u64,
+    warm_delegate_cost: u64,
+    cold_delegate_cost: u64,
+    recipient: EvmcAddress,
+    sender: EvmcAddress,
+    code_address: EvmcAddress,
+    _addr_pad: [4]u8 = .{ 0, 0, 0, 0 },
+    value: EvmcBytes32,
+    input_data: ?[*]const u8,
+    input_size: usize,
+    extra_gas: u64 = 0,
+    forwarded_gas: u64 = 0,
+    oog: u8 = 0,
+    _pad: [7]u8 = .{ 0, 0, 0, 0, 0, 0, 0 },
+};
+comptime {
+    if (@sizeOf(FastCallReqV1) != 192) @compileError("FastCallReqV1 ABI size mismatch");
+}
+const FastCallFnV1 = *const fn (?*EvmcHostContext, *FastCallReqV1) callconv(.c) EvmcResult;
+const BindFastCallFn = *const fn (?*EvmcVm, ?FastCallFnV1) callconv(.c) c_int;
 const CreateFn = *const fn () callconv(.c) ?*EvmcVm;
 const GetStatsFn = *const fn (?*EvmcVm, ?*TierStats) callconv(.c) bool;
 const BindWbFn = *const fn (?*EvmcVm, ?WbLoadFn, ?WbApplyFn) callconv(.c) c_int;
@@ -198,6 +226,8 @@ const LoadedLib = struct {
     get_stats: GetStatsFn,
     bind_wb: BindWbFn,
     wb_stats: WbStatsFn,
+    execute_into: ?ExecuteIntoFn = null,
+    bind_fast_call: ?BindFastCallFn = null,
 
     fn open(path: [*:0]const u8) !LoadedLib {
         const h = std.c.dlopen(path, if (@hasField(std.c.RTLD, "LOCAL")) .{ .NOW = true, .LOCAL = true } else .{ .NOW = true }) orelse return error.DlOpenFailed;
@@ -207,6 +237,8 @@ const LoadedLib = struct {
             .get_stats = @ptrCast(@alignCast(std.c.dlsym(h, "guillotine_evmc_get_stats") orelse return error.MissingSymbol)),
             .bind_wb = @ptrCast(@alignCast(std.c.dlsym(h, "guillotine_evmc_writeback_v1") orelse return error.MissingSymbol)),
             .wb_stats = @ptrCast(@alignCast(std.c.dlsym(h, "guillotine_evmc_writeback_stats_v1") orelse return error.MissingSymbol)),
+            .execute_into = if (std.c.dlsym(h, "guillotine_evmc_execute_into_v1")) |p| @ptrCast(@alignCast(p)) else null,
+            .bind_fast_call = if (std.c.dlsym(h, "guillotine_evmc_fast_call_v1")) |p| @ptrCast(@alignCast(p)) else null,
         };
     }
 
@@ -260,6 +292,8 @@ const Host = struct {
     balances: std.AutoHashMap([20]u8, u64),
     logs: std.ArrayList(LogRec) = .empty,
     blob_hashes: [2]EvmcBytes32,
+    chain_id_override: ?EvmcBytes32 = null,
+    execute_into: ?ExecuteIntoFn = null,
     host_journal: bool = true,
     call_count: u64 = 0,
     log_count: u64 = 0,
@@ -375,19 +409,75 @@ const Host = struct {
         return if (gop.found_existing) 1 else 0;
     }
 
-    fn wbApply(ctx: ?*EvmcHostContext, addr: *const [20]u8, pairs: [*]const u8, count: usize) callconv(.c) c_int {
+    fn wbApply(ctx: ?*EvmcHostContext, addr: *const [20]u8, records: [*]const u8, count: usize) callconv(.c) c_int {
         const self = fromCtx(ctx);
         for (0..count) |i| {
-            const off = i * 64;
+            const off = i * 96;
             var k: [32]u8 = undefined;
+            var expected: [32]u8 = undefined;
             var v: [32]u8 = undefined;
-            @memcpy(&k, pairs[off .. off + 32]);
-            @memcpy(&v, pairs[off + 32 .. off + 64]);
+            @memcpy(&k, records[off .. off + 32]);
+            @memcpy(&expected, records[off + 32 .. off + 64]);
+            @memcpy(&v, records[off + 64 .. off + 96]);
             const sk = SlotKey{ .addr = addr.*, .key = k };
             const gop = self.storage.getOrPut(sk) catch return 0;
+            const cur: [32]u8 = if (gop.found_existing) gop.value_ptr.cur else @splat(0);
+            if (!std.mem.eql(u8, &cur, &expected)) return 0;
             if (!gop.found_existing) gop.value_ptr.* = .{ .orig = @splat(0), .cur = v } else gop.value_ptr.cur = v;
         }
         return 1;
+    }
+
+    fn fastCall(ctx: ?*EvmcHostContext, req: *FastCallReqV1) callconv(.c) EvmcResult {
+        const self = fromCtx(ctx);
+        const warm = self.warm_accounts.getOrPut(req.code_address.bytes) catch unreachable;
+        var extra: u64 = if (warm.found_existing) 0 else req.cold_surcharge;
+        var exec_addr = req.code_address;
+        if (req.prague_delegation != 0) {
+            if (self.codes.get(req.code_address.bytes)) |c| {
+                if (c.len == 23 and c[0] == 0xef and c[1] == 0x01 and c[2] == 0x00) {
+                    var del_addr: [20]u8 = undefined;
+                    @memcpy(&del_addr, c[3..23]);
+                    const del_warm = self.warm_accounts.getOrPut(del_addr) catch unreachable;
+                    extra +|= if (del_warm.found_existing) req.warm_delegate_cost else req.cold_delegate_cost;
+                    exec_addr = .{ .bytes = del_addr };
+                }
+            }
+        }
+        req.extra_gas = extra;
+        if (extra > req.available_gas) {
+            req.oog = 1;
+            req.forwarded_gas = 0;
+            return .{
+                .status_code = .out_of_gas,
+                .gas_left = 0,
+                .gas_refund = 0,
+                .output_data = null,
+                .output_size = 0,
+                .release = null,
+                .create_address = .{ .bytes = @splat(0) },
+            };
+        }
+        const rem = req.available_gas - extra;
+        const fwd = @min(req.requested_gas, rem - rem / 64);
+        req.oog = 0;
+        req.forwarded_gas = fwd;
+        const msg = EvmcMessage{
+            .kind = req.kind,
+            .flags = req.flags,
+            .depth = req.depth,
+            .gas = @intCast(fwd),
+            .recipient = req.recipient,
+            .sender = req.sender,
+            .input_data = req.input_data,
+            .input_size = req.input_size,
+            .value = req.value,
+            .create2_salt = .{ .bytes = @splat(0) },
+            .code_address = exec_addr,
+            .code = null,
+            .code_size = 0,
+        };
+        return call(ctx, &msg);
     }
 
     fn accountExists(ctx: ?*EvmcHostContext, addr: *const EvmcAddress) callconv(.c) bool {
@@ -450,7 +540,7 @@ const Host = struct {
     fn call(ctx: ?*EvmcHostContext, msg: *const EvmcMessage) callconv(.c) EvmcResult {
         const self = fromCtx(ctx);
         self.call_count += 1;
-        const code_addr = if (msg.kind == .delegatecall or msg.kind == .callcode) msg.code_address.bytes else msg.recipient.bytes;
+        const code_addr = if (msg.kind == .delegatecall or msg.kind == .callcode or (msg.flags & 2) != 0) msg.code_address.bytes else msg.code_address.bytes;
         const code = self.codes.get(code_addr) orelse &.{};
 
         // Snapshot storage/transient/logs/warm sets if host_journal so reverts roll back cleanly.
@@ -465,7 +555,20 @@ const Host = struct {
         const saved_logs_len = self.logs.items.len;
 
         const child_rev = self.cross_fork_child_rev orelse self.rev;
-        const res = self.vm.execute(self.vm, &iface, ctx, child_rev, msg, if (code.len > 0) code.ptr else null, code.len);
+        const res = if (self.execute_into) |ei| blk: {
+            var scratch: [512]u8 = undefined;
+            var r = ei(self.vm, &iface, ctx, child_rev, msg, if (code.len > 0) code.ptr else null, code.len, &scratch, scratch.len);
+            if (r.release == null and r.output_size > 0 and r.output_data == &scratch) {
+                const copy = self.alloc.dupe(u8, scratch[0..r.output_size]) catch unreachable;
+                r.output_data = copy.ptr;
+                r.release = struct {
+                    fn rel(rr: *const EvmcResult) callconv(.c) void {
+                        if (rr.output_data) |p| std.heap.c_allocator.free(p[0..rr.output_size]);
+                    }
+                }.rel;
+            }
+            break :blk r;
+        } else self.vm.execute(self.vm, &iface, ctx, child_rev, msg, if (code.len > 0) code.ptr else null, code.len);
         if (res.status_code != .success) {
             self.storage.deinit();
             self.storage = saved_storage.clone() catch unreachable;
@@ -490,7 +593,7 @@ const Host = struct {
             .block_timestamp = 1_750_000_000,
             .block_gas_limit = 36_000_000,
             .block_prev_randao = u64ToBytes32(0xDEAD_BEEF_CAFE_BABE),
-            .chain_id = u64ToBytes32(1),
+            .chain_id = self.chain_id_override orelse u64ToBytes32(1),
             .block_base_fee = u64ToBytes32(10_000_000_000),
             .blob_base_fee = u64ToBytes32(42),
             .blob_hashes = &self.blob_hashes,
@@ -1006,6 +1109,124 @@ fn runDifferential(alloc: std.mem.Allocator, base: LoadedLib, cand: LoadedLib) !
         started = 0;
         if (failed.load(.monotonic) != 0) return error.ConcurrentStressFailed;
         checks += 1600;
+    }
+
+    // 6. Optional additive ABI v1 extensions (execute_into_v1 + fast_call_v1) vs standard EVMC v12 baseline
+    if (cand.execute_into) |ei| {
+        const v_a = try base.makeVm(2, true, true);
+        defer v_a.destroy(v_a);
+        const v_b = try cand.makeVm(2, true, true);
+        defer v_b.destroy(v_b);
+        if (cand.bind_fast_call) |bind_fc| {
+            if (bind_fc(v_b, Host.fastCall) != 1) return error.BindFastCallFailed;
+            // Locking host_journal=0 after binding fast_call must fail closed.
+            if (v_b.set_option.?(v_b, "host_journal", "0") != .invalid_value) return error.FastCallLockFailed;
+        }
+        var h_a = Host.init(alloc, v_a, .osaka, true);
+        defer h_a.deinit();
+        var h_b = Host.init(alloc, v_b, .osaka, true);
+        defer h_b.deinit();
+        h_b.execute_into = ei;
+
+        // 6a. Inline buffer fit (32B, 512B), overflow (513B, 8192B), revert inline/overflow, and invalid null+nonzero cap
+        const ret_32 = [_]u8{ 0x60, 0xAB, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+        const ret_512 = [_]u8{ 0x60, 0xCD, 0x61, 0x01, 0xE0, 0x52, 0x61, 0x02, 0x00, 0x60, 0x00, 0xF3 };
+        const ret_513 = [_]u8{ 0x60, 0xEF, 0x61, 0x01, 0xE0, 0x52, 0x61, 0x02, 0x01, 0x60, 0x00, 0xF3 };
+        const rev_32 = [_]u8{ 0x60, 0x55, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xFD };
+        const rev_600 = [_]u8{ 0x60, 0x66, 0x61, 0x02, 0x00, 0x52, 0x61, 0x02, 0x58, 0x60, 0x00, 0xFD };
+        const chainid_code = [_]u8{ 0x46, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+        var big_chain: EvmcBytes32 = .{ .bytes = @splat(0) };
+        big_chain.bytes[15] = 0x12;
+        big_chain.bytes[31] = 0x34;
+        h_a.chain_id_override = big_chain;
+        h_b.chain_id_override = big_chain;
+
+        const into_cases = [_]struct { name: []const u8, code: []const u8, expect_inline: bool }{
+            .{ .name = "into_32", .code = &ret_32, .expect_inline = true },
+            .{ .name = "into_512", .code = &ret_512, .expect_inline = true },
+            .{ .name = "into_513", .code = &ret_513, .expect_inline = false },
+            .{ .name = "into_rev32", .code = &rev_32, .expect_inline = true },
+            .{ .name = "into_rev600", .code = &rev_600, .expect_inline = false },
+            .{ .name = "into_big_chainid", .code = &chainid_code, .expect_inline = true },
+        };
+        var inline_buf: [512]u8 = undefined;
+        for (into_cases) |tc| {
+            h_a.clearTx();
+            h_b.clearTx();
+            const msg = EvmcMessage{ .gas = 500_000, .recipient = addrTag(0x40), .sender = addrTag(0x99), .code_address = addrTag(0x40) };
+            const ra = v_a.execute(v_a, &Host.iface, @ptrCast(&h_a), .osaka, &msg, tc.code.ptr, tc.code.len);
+            defer releaseRes(&ra);
+            const rb = ei(v_b, &Host.iface, @ptrCast(&h_b), .osaka, &msg, tc.code.ptr, tc.code.len, &inline_buf, inline_buf.len);
+            defer releaseRes(&rb);
+            try assertSameResult(tc.name, ra, rb, &h_a, &h_b);
+            if (tc.expect_inline) {
+                if (rb.release != null or rb.output_data != &inline_buf) return error.ExpectedInlineOutput;
+            } else {
+                if (rb.release == null) return error.ExpectedOwnedOutput;
+            }
+            checks += 1;
+        }
+        // Null out_buf with non-zero out_cap must reject.
+        const rej_msg = EvmcMessage{ .gas = 100_000, .recipient = addrTag(0x40), .sender = addrTag(0x99), .code_address = addrTag(0x40) };
+        const rej = ei(v_b, &Host.iface, @ptrCast(&h_b), .osaka, &rej_msg, &ret_32, ret_32.len, null, 64);
+        defer releaseRes(&rej);
+        if (rej.status_code != .rejected) return error.ExpectedRejectedNullBuf;
+        checks += 1;
+
+        // 6b. Nested recursion + writeback + EIP-7702 delegate + revert + OOG through fast_call_v1 vs baseline execute
+        try h_a.codes.put(addrTag(0x10).bytes, rec_code);
+        try h_b.codes.put(addrTag(0x10).bytes, rec_code);
+        for ([_]u64{ 0, 1, 4, 8, 16 }) |depth| {
+            h_a.clearTx();
+            h_b.clearTx();
+            const inp = u64ToBytes32(depth);
+            const msg = EvmcMessage{
+                .gas = 4_000_000,
+                .recipient = addrTag(0x10),
+                .sender = addrTag(0x99),
+                .code_address = addrTag(0x10),
+                .input_data = &inp.bytes,
+                .input_size = 32,
+            };
+            const ra = v_a.execute(v_a, &Host.iface, @ptrCast(&h_a), .osaka, &msg, rec_code.ptr, rec_code.len);
+            defer releaseRes(&ra);
+            const rb = ei(v_b, &Host.iface, @ptrCast(&h_b), .osaka, &msg, rec_code.ptr, rec_code.len, &inline_buf, inline_buf.len);
+            defer releaseRes(&rb);
+            try assertSameResult("fast_call_nested", ra, rb, &h_a, &h_b);
+            if (rb.release != null or rb.output_data != &inline_buf) return error.ExpectedInlineOutput;
+            checks += 1;
+        }
+        // EIP-7702 delegation: 0x50 delegates to 0x51 (SSTORE + RETURN), called twice (cold then warm)
+        var del_designator: [23]u8 = @splat(0);
+        del_designator[0] = 0xef;
+        del_designator[1] = 0x01;
+        del_designator[2] = 0x00;
+        del_designator[22] = 0x51;
+        const del_impl = [_]u8{
+            0x60, 0x01, 0x54, 0x60, 0x01, 0x01, 0x60, 0x01, 0x55, // SSTORE(1, SLOAD(1)+1)
+            0x60, 0x01, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+        };
+        const del_caller = [_]u8{
+            // Two calls to 0x50: first cold (target+delegate), second warm
+            0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x50, 0x62, 0x05, 0x00, 0x00, 0xF1, 0x50,
+            0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x50, 0x62, 0x05, 0x00, 0x00, 0xF1, 0x50,
+            0x60, 0x20, 0x60, 0x00, 0xF3,
+        };
+        try h_a.codes.put(addrTag(0x50).bytes, &del_designator);
+        try h_b.codes.put(addrTag(0x50).bytes, &del_designator);
+        try h_a.codes.put(addrTag(0x51).bytes, &del_impl);
+        try h_b.codes.put(addrTag(0x51).bytes, &del_impl);
+        for ([_]i64{ 500_000, 4_000, 1_500 }) |g| {
+            h_a.clearTx();
+            h_b.clearTx();
+            const msg = EvmcMessage{ .gas = g, .recipient = addrTag(0x4F), .sender = addrTag(0x99), .code_address = addrTag(0x4F) };
+            const ra = v_a.execute(v_a, &Host.iface, @ptrCast(&h_a), .osaka, &msg, &del_caller, del_caller.len);
+            defer releaseRes(&ra);
+            const rb = ei(v_b, &Host.iface, @ptrCast(&h_b), .osaka, &msg, &del_caller, del_caller.len, &inline_buf, inline_buf.len);
+            defer releaseRes(&rb);
+            try assertSameResult("fast_call_eip7702", ra, rb, &h_a, &h_b);
+            checks += 1;
+        }
     }
 
     return checks;
