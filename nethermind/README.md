@@ -27,6 +27,39 @@ taskset -c 2 nethermind/upstream/run.sh
 
 The setup downloads the pinned Nethermind source and pins `Microsoft.Bcl.Cryptography` 10.0.16 for both variants. BenchmarkDotNet 0.15.8 uses its in-process toolchain for .NET 11, with separate invocations and JSON exports under `nethermind/upstream/.build/results/`. [Microsoft advisory](https://github.com/advisories/GHSA-jhxf-6qff-p2jg)
 
+## Hosted JIT comparison
+
+The default build retains the interpreter configuration used in the table above.
+For a separate hosted JIT run, use the [frame build](../evmc/stateful/README.md)
+on Linux x86-64 or Apple silicon. Start in the repository root with the same
+.NET SDK and a Guillotine checkout containing the pinned commit.
+
+```bash
+set -eu
+work=$(mktemp -d)
+evmc/stateful/prepare.sh "$GUILLOTINE_REPO" "$work/frame" frame
+(cd "$work/frame" && zig build evmc -Doptimize=ReleaseFast -Dllvm-jit=false)
+suffix=so
+if [[ $(uname) == Darwin ]]; then suffix=dylib; fi
+export GUILLOTINE_EVMC_LIB="$work/frame/zig-out/lib/libguillotine_evmc.$suffix"
+export NETHERMIND_FRAME_MODE=hosted
+export BENCH_BUILD_DIR="$work/benchmark"
+nethermind/upstream/run.sh --verify
+nethermind/upstream/run.sh
+```
+
+The frame library uses Guillotine’s native JIT. The build flag disables the
+separate LLVM runtime JIT. The adapter passes a caller-owned output word and
+a host whose callbacks abort on any unexpected access. It supports only the
+prevalidated pure fixtures. A compilation failure, missing code hash or
+contended VM fails verification. The tier counts include warmup. Check the
+native count before interpreting a result as JIT performance.
+
+Both modes compare the first and last warmup receipts before timing. The
+runner checks that Guillotine completed every selected frame. The additional
+STOP calls used for CLR warmup are outside the selected chains. This harness
+does not measure execution of arbitrary contracts or full blocks.
+
 ## Whole-node EXPB suite
 
 Nethermind's default EXPB workflow uses Docker, 100 superblocks, and the AMD64 runner's staged `/mnt/sda/nethermind-flat-snapshot` plus `/mnt/sda/expb-data/github-action-compressed-mainnet-flat.yaml`. The block-pinned flat fixture lives at `/mnt/sda/nethermind-flat-25490000`. The exact staged snapshot and payload sizes are unavailable in the public workflow. Its campaign preflight checks for 2 GiB free at root and 10 GiB beyond staged data, and the job has a 12-hour limit. [Upstream EXPB workflow](https://github.com/NethermindEth/nethermind/blob/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e/.github/workflows/run-expb-reproducible-benchmarks.yml) · [EXPB tool](https://github.com/NethermindEth/execution-payloads-benchmarks)

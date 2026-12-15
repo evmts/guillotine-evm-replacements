@@ -44,6 +44,15 @@ text = replace(text, "        _code = BuildCode();", """        _code = BuildCod
 text = replace(text, "        ReadOnlyMemory<byte> output = ExecuteContract();", """        _captureParity = true;
         ReadOnlyMemory<byte> output = ExecuteContract();
         _captureParity = false;""")
+# Check the last warmup execution too, after any JIT transition.
+text = replace(text, "        for (int i = 0; i < 100_000; i++) ExecuteContract();", """
+        string firstReceipt = ParityReceipt;
+        for (int i = 0; i < 99_999; i++) ExecuteContract();
+        _captureParity = true;
+        ExecuteContract();
+        _captureParity = false;
+        if (ParityReceipt != firstReceipt)
+            throw new InvalidOperationException($"Warm execution differs for {Engine} {Chain}");""")
 text = replace(text, "        _codePool = codePool;", "        _codePool = codePool;\n        _setupComplete = true;")
 text = replace(text, "        _state.Reset();", """        if (_captureParity)
         {

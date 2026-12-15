@@ -2,13 +2,17 @@
 set -euo pipefail
 
 here="$(dirname "$(realpath "$0")")"
-build="$(realpath -m "${BENCH_BUILD_DIR:-$here/.build}")"
+mkdir -p "${BENCH_BUILD_DIR:-$here/.build}"
+build="$(realpath "${BENCH_BUILD_DIR:-$here/.build}")"
 mkdir -p "$build/native"
 # Reuse the standalone setup's pinned archive and dependency preparation.
 export BENCH_BUILD_DIR="$build"
 export NethermindSource="${NethermindSource:-$build/source/nethermind-8b187c8ce01590ea60cfae0aa6cc0665bb70c74e}"
 "$here/../run.sh" --prepare > "$build/setup.log" 2>&1 || { cat "$build/setup.log"; exit 1; }
 export LD_LIBRARY_PATH="$build/native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [[ $(uname) == Darwin ]]; then
+    export DYLD_LIBRARY_PATH="$build/native${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+fi
 export DOTNET_TieredPGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
 export OfficialSource="$build/OpcodeChainBenchmarks.cs"
 python3 "$here/inject.py" \

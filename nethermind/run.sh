@@ -3,7 +3,8 @@ set -euo pipefail
 
 here="$(dirname "$(realpath "$0")")"
 cd "$here"
-build="$(realpath -m "${BENCH_BUILD_DIR:-.build}")"
+mkdir -p "${BENCH_BUILD_DIR:-.build}"
+build="$(realpath "${BENCH_BUILD_DIR:-.build}")"
 source_revision=8b187c8ce01590ea60cfae0aa6cc0665bb70c74e
 export NethermindSource="${NethermindSource:-$build/source/nethermind-$source_revision}"
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
@@ -38,7 +39,12 @@ PY
     mv "$scratch/nethermind-$source_revision" "$NethermindSource"
 fi
 
-"$here/build-native.sh" "$build/native/libpure_evm.so"
+suffix=so
+if [[ $(uname) == Darwin ]]; then
+    suffix=dylib
+    export DYLD_LIBRARY_PATH="$build/native${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+fi
+"$here/build-native.sh" "$build/native/libpure_evm.$suffix"
 if [ "${1:-}" = "--prepare" ]; then
     exit 0
 fi
