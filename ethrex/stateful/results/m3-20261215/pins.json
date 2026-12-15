@@ -1,0 +1,10 @@
+{
+  "m3/libguillotine_evmc.dylib": "35709696254f90bfda5c1a72b07e3429a3d968bd3299f9241839b2221f80702e",
+  "m3max/libguillotine_evmc.dylib": "30d3fad6329e4fb7e132637af64afd00686db52efdce8791caeab9ff405f7af7",
+  "stock-bench": "bff2ab875da9e9bb866f6e01030c015b1ab6ea799016613fbdc4f81380520245",
+  "adapter-bench": "acf38be02257297832988c4f5a65f423c34d02ce744ec330b0188935c8ddb4d9",
+  "stock-core": "6d14b901ae6fa9dfa128ec7166395cb6dfbd112f3d83ca46131a5350275d6a74",
+  "adapter8-core": "dd326891bb651d4580b3fbf97253737a22408489196191b0b3b507bf55169ef6",
+  "run-workloads.py": "2b217672e81d4fe1412defa5fcd0e6da172fb6eba77aef714697fd8768e456aa",
+  "compare.py": "92c331d3797e431ba6831e6a0c2cfa7ddc559a69319a0cdaa59a0c651d3dd8ed"
+}

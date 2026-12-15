@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Build the repository index from per-client benchmark summaries."""
 
+import csv
+from itertools import permutations
 import json
 import math
 from pathlib import Path
+from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENTS = (
@@ -28,6 +31,72 @@ def display_times(baseline, guillotine, unit):
             if tick >= threshold:
                 return baseline / threshold, guillotine / threshold, prefix + unit[2:]
     return baseline, guillotine, unit
+
+
+ETHREX_RESULTS = Path("ethrex/stateful/results/m3-20261215")
+ETHREX_CASES = {
+    "core": {"return", "large", "write", "revert", "nested", "deep", "caught"},
+    "extra": {"erc20_transfer", "dex_swap", "multicall_8", "nested8_4slots",
+              "nested8_each_rw", "compute_storage_jit", "precompile_and_state"},
+}
+
+
+def ethrex_results(directory):
+    """Keep stateful synthetic measurements separate from upstream timings."""
+    samples = {}
+    orders = list(permutations(("stock", "before", "after")))
+    with (directory / "samples.csv").open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            suite, name, i = row["suite"], row["workload"], int(row["round"])
+            key = (suite, name, i)
+            times = tuple(float(row[k]) for k in ("stock_ns", "before_ns", "after_ns"))
+            if (row["client"] != "ethrex" or name not in ETHREX_CASES.get(suite, ())
+                    or key in samples or not 0 <= i < 12 or row["transactions"] != "10000"
+                    or tuple(row["order"].split()) != orders[min(i, 11 - i)]
+                    or not all(math.isfinite(t) and t > 0 for t in times)):
+                raise ValueError(f"invalid ethrex sample {key}")
+            samples[key] = times
+    if len(samples) != 168:
+        raise ValueError("expected twelve rounds of fourteen ethrex workloads")
+
+    expected = {(suite, i, arm): counts
+                for suite, counts in (("core", (230000, 30000, 20000)), ("extra", (350000, 330000, 0)))
+                for i in range(12) for arm in ("before", "after")}
+    for arm in ("before", "after"):
+        expected["extra", "parity", arm] = (55, 49, 17)
+        expected["extra", "journal", arm] = (1734, 492, 480)
+    for line in (directory / "receipts.jsonl").read_text().splitlines():
+        record = json.loads(line)
+        key = (record["suite"], record["round"], record["arm"])
+        counts = tuple(record[k] for k in ("frames", "published", "discarded"))
+        if (counts != expected.pop(key, None)
+                or record["native"] + record["interpreted"] != record["frames"]
+                or min(record["native"], record["interpreted"]) < 0
+                or any(record[k] for k in ("failures", "compile_failures", "contention", "unhashed"))):
+            raise ValueError(f"invalid ethrex engine counters {key}")
+    if expected:
+        raise ValueError("missing ethrex engine counters")
+
+    lines = [
+        "## Stateful ethrex transactions",
+        "",
+        "Stock LEVM and guillotine-ethrex ran the same synthetic transactions on ethrex v34.0.0 "
+        "on an Apple M3 Max. Each sample covers 10,000 transactions. These timings exclude node I/O "
+        "and consensus. [Method and samples](" + ETHREX_RESULTS.as_posix() + "/README.md)",
+        "",
+        "Times are medians in ns/transaction. Speedup is the median of the twelve paired ratios.",
+        "",
+        "| Workload | Stock LEVM | guillotine-ethrex | Speedup | Pairs won |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for suite, names in ETHREX_CASES.items():
+        for name in sorted(names):
+            stock, _, after = zip(*(samples[suite, name, i] for i in range(12)))
+            ratios = [x / y for x, y in zip(stock, after)]
+            wins = sum(r > 1 for r in ratios)
+            lines.append(f"| {name} | {median(stock):,.1f} | {median(after):,.1f} | "
+                         f"{median(ratios):.2f}× | {wins}/12 |")
+    return lines
 
 
 def render():
@@ -73,6 +142,7 @@ def render():
             "",
             "Compare timings within each row.",
         ])
+    lines.extend(["", *ethrex_results(ROOT / ETHREX_RESULTS)])
     forks = json.loads((ROOT / "forks.json").read_text())
     links = [
         f"[{name} fork]({forks[directory]['repository'].removesuffix('.git')}/tree/{forks[directory]['commit']})"

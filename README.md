@@ -24,4 +24,27 @@ Runnable integrations and paired upstream benchmark results. [Benchmark method](
 
 Compare timings within each row.
 
+## Stateful ethrex transactions
+
+Stock LEVM and guillotine-ethrex ran the same synthetic transactions on ethrex v34.0.0 on an Apple M3 Max. Each sample covers 10,000 transactions. These timings exclude node I/O and consensus. [Method and samples](ethrex/stateful/results/m3-20261215/README.md)
+
+Times are medians in ns/transaction. Speedup is the median of the twelve paired ratios.
+
+| Workload | Stock LEVM | guillotine-ethrex | Speedup | Pairs won |
+| --- | ---: | ---: | ---: | ---: |
+| caught | 3,811.7 | 1,442.5 | 2.64× | 12/12 |
+| deep | 8,626.2 | 2,788.6 | 3.09× | 12/12 |
+| large | 1,192.8 | 781.8 | 1.54× | 12/12 |
+| nested | 5,058.1 | 1,569.7 | 3.23× | 12/12 |
+| return | 1,238.2 | 762.8 | 1.63× | 12/12 |
+| revert | 1,494.4 | 444.6 | 3.36× | 12/12 |
+| write | 1,678.4 | 514.0 | 3.27× | 12/12 |
+| compute_storage_jit | 10,638.3 | 980.9 | 10.84× | 12/12 |
+| dex_swap | 8,065.5 | 2,426.3 | 3.33× | 12/12 |
+| erc20_transfer | 2,949.1 | 1,174.3 | 2.48× | 12/12 |
+| multicall_8 | 8,820.5 | 2,683.5 | 3.30× | 12/12 |
+| nested8_4slots | 11,196.7 | 3,094.2 | 3.63× | 12/12 |
+| nested8_each_rw | 18,331.9 | 3,530.6 | 5.20× | 12/12 |
+| precompile_and_state | 2,308.8 | 1,070.5 | 2.16× | 12/12 |
+
 [Geth fork](https://github.com/roninjin10/go-ethereum-guillotine/tree/dda80f11f66d0ad3437454bd90863ab6aca6e829) · [Foundry fork](https://github.com/roninjin10/foundry/tree/555d17060b27f905e6c07a512be86889c6696f23) · [Erigon fork](https://github.com/evmts/erigon/tree/2c36b4da4254ea52d47878e9a9edad7e98abf5dd) · [ethrex fork](https://github.com/evmts/ethrex/tree/d2773095a552db559c447dea387f3b7611cbdb41)

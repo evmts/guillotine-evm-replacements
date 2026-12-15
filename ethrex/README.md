@@ -1,5 +1,9 @@
 # ethrex
 
+See the [stateful v34 transaction measurements](stateful/results/m3-20261215/README.md) for the 14-workload guillotine-ethrex comparison.
+
+## v33 example
+
 The v33.0.0 fork adds a per-VM runner to LEVM's top-level Osaka frame
 dispatcher. The example wires it to Guillotine for two allowlisted, zero-value
 arithmetic contracts. The same ethrex transaction path handles admission,
