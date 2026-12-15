@@ -9,6 +9,11 @@
     "repository": "https://github.com/besu-eth/besu.git",
     "version": "26.11.3",
     "commit": "88978bb4849f97fc0413636d243bbbe0b90c47f1",
+    "blobs": {
+      "evm/src/main/java/org/hyperledger/besu/evm/EVM.java": "012a7059ca4ae65f4a3904db6d5795dc65de4da7",
+      "evm/src/main/java/org/hyperledger/besu/evm/processor/MessageCallProcessor.java": "77957da0f579401ca94a65185106fc8be6a3a3aa",
+      "evm/src/main/java/org/hyperledger/besu/evm/processor/ContractCreationProcessor.java": "38e4c89e38057286c5a215c52be87e056246c136"
+    },
     "provenance_note": "C JNI host derived from verified Osaka-era besu/verified-host.c; upstream Besu 26.11.3 Java injection targets verified against EVM.java, MessageCallProcessor.java, and ContractCreationProcessor.java. Historical Java archive in host-audit was Prague-era; Java files here are updated for Cancun/Prague/Osaka with strict wire parity and require OpenJDK 25 compilation on the Linux build host."
   },
   "headers": "../../c-stateful",

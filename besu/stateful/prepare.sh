@@ -16,14 +16,26 @@ if [[ -e "$OUT" ]]; then
 fi
 mkdir -p "$OUT"
 
-if [[ -d "$SRC/.git" ]]; then
-    git -C "$SRC" archive HEAD | tar -x -C "$OUT"
+if [[ -e "$SRC/.git" ]]; then
+    pin=$(python3 -E -c 'import json, sys; print(json.load(open(sys.argv[1]))["besu"]["commit"])' "$HERE/pins.json")
+    git -C "$SRC" archive "$pin" | tar -x -C "$OUT"
 elif [[ -f "$SRC" ]]; then
     tar -xf "$SRC" --strip-components=1 -C "$OUT"
 else
     cp -a "$SRC/." "$OUT/"
     rm -rf "$OUT/.git"
 fi
+
+python3 -E - "$HERE/pins.json" "$OUT" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+blobs = json.load(open(sys.argv[1]))["besu"]["blobs"]
+out = Path(sys.argv[2])
+for rel, want in blobs.items():
+    got = subprocess.check_output(["git", "hash-object", "--no-filters", str(out / rel)], text=True).strip()
+    if got != want:
+        raise SystemExit(f"Unexpected Besu 26.11.3 blob for {rel}: {got} != {want}")
+PY
 
 EVM_PKG="$OUT/evm/src/main/java/org/hyperledger/besu/evm"
 PROC_PKG="$EVM_PKG/processor"
@@ -33,7 +45,7 @@ trap 'rm -rf "$TMP_INJ"' EXIT
 cp "$EVM_PKG/EVM.java" "$TMP_INJ/EVM.java"
 cp "$PROC_PKG/MessageCallProcessor.java" "$TMP_INJ/MessageCallProcessor.java"
 cp "$PROC_PKG/ContractCreationProcessor.java" "$TMP_INJ/ContractCreationProcessor.java"
-python3 "$HERE/inject.py" "$TMP_INJ"
+python3 -E "$HERE/inject.py" "$TMP_INJ"
 cp "$TMP_INJ/EVM.java" "$EVM_PKG/EVM.java"
 cp "$TMP_INJ/MessageCallProcessor.java" "$PROC_PKG/MessageCallProcessor.java"
 cp "$TMP_INJ/ContractCreationProcessor.java" "$PROC_PKG/ContractCreationProcessor.java"
