@@ -48,3 +48,27 @@ Pass a client name to fetch just that fork.
 The six actively maintained L1 execution clients listed by Ethereum.org define
 the L1 comparison set. The repository also includes EthereumJS, Foundry,
 Py-EVM, and a standalone EVMC host. [Ethereum execution clients](https://ethereum.org/developers/docs/nodes-and-clients/#execution-clients)
+
+## Frozen Osaka mainnet replay
+
+Use Python 3.9 or later. Run this once on the replay machine before launching
+the clients, then repeat with each completed result directory appended.
+
+```sh
+python3 scripts/check_expb.py chronology-v2/prior-26607930-26608029 \
+  expb-26608029-1000 ref/1000 stock-run guillotine-run
+```
+
+The input directories contain the unmodified `payloads.jsonl` and `fcus.jsonl`
+from the mainnet replay using NethermindEth/execution-payloads-benchmarks
+revision `880f4dc7523224b011a8d5526b0cc77d259bde94`. The reference and each
+result directory contain `canonical.jsonl` and `receipts.jsonl` in the Reth
+and ZEVM export format. Each receipt row contains block height, transaction
+count and the SHA-256 digest of the normalized RPC receipts for that block.
+
+The checker pins the files for training blocks 26,607,930–26,608,029 and
+scoring blocks 26,608,030–26,609,029 plus the reference records. It checks
+chain continuity across both ranges, signed transaction disjointness, and
+every scored header and receipt record. A partial run fails. A passing
+record comparison still requires separate evidence of client dispatch,
+absence of fallback, profile provenance, matched cold starts and timing.
