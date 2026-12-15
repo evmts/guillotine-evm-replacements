@@ -34,6 +34,7 @@ def main():
 
     # 2. Exact JNI method signatures C <-> Java
     for sig in (
+        'private static native boolean hasExecuteInto();',
         'private native long executeFast(long gas, long packedMeta);',
         'private native byte[] takeLargeOutput();',
         'private native byte[] executePacked(byte[] largeCode, int inlineCodeLen,',
@@ -52,7 +53,9 @@ def main():
     ):
         assert c_sig in host_c, f"Missing C JNI lookup: {c_sig}"
 
+    assert "Java_org_hyperledger_besu_evm_FullHost_hasExecuteInto(" in host_c
     assert "Java_org_hyperledger_besu_evm_FullHost_executeFast(" in host_c
+    assert "guillotine_evmc_execute_into_v1" in host_c
     assert "Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(" in host_c
     assert "Java_org_hyperledger_besu_evm_FullHost_executePacked(" in host_c
     assert "int IO_CAP = 32768;" in full_java
@@ -95,7 +98,7 @@ def main():
         "int outLen = (int) io.getLong(40);",
         "int wbPending = (int) io.getLong(48);",
         "io.get(off, inlineOut, 0, outLen);",
-        "s.io.get(16, out, 0, outLen);",
+        "readInlineOut(s.io, 16, outLen);",
         "io.get(56, inlineOut, 0, outLen);",
         "io.putInt(0, status);",
         "io.putLong(4, child.getRemainingGas());",

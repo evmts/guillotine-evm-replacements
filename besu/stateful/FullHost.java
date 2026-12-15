@@ -5,8 +5,10 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.LongBuffer;
 import java.util.*;
+import org.apache.tuweni.bytes.AbstractBytes;
 import org.apache.tuweni.bytes.Bytes;
 import org.apache.tuweni.bytes.Bytes32;
+import org.apache.tuweni.bytes.MutableBytes32;
 import org.apache.tuweni.units.bigints.UInt256;
 import org.hyperledger.besu.datatypes.*;
 import org.hyperledger.besu.evm.account.*;
@@ -20,6 +22,7 @@ import static org.hyperledger.besu.evm.frame.ExceptionalHaltReason.*;
 final class FullHost {
   static { System.load(System.getenv("BESU_JNI")); }
   static native long[] processStats();
+  private static native boolean hasExecuteInto();
   private native long executeFast(long gas, long packedMeta);
   private native byte[] takeLargeOutput();
   private native byte[] executePacked(byte[] largeCode, int inlineCodeLen,
@@ -39,6 +42,7 @@ final class FullHost {
   private static final int CHILD_INLINE_OUT_CAP = 512;
   private static final long LOADWB_PACKED = 1L << 62;
   private static final long LOADWB_MAX_PACKED = (1L << 60) - 1L;
+  private static final long FAST_LAZY_TX_BIT = 1L << 54;
   private static final boolean NATIVE_LE = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
   private static final byte[] EMPTY = {};
   private static final byte[] ZERO64 = new byte[64];
@@ -64,6 +68,8 @@ final class FullHost {
     final Bytes32 word32Wrap = Bytes32.wrap(word32);
     boolean arenaBound;
     boolean hdrDirty = true;
+    long lazyTxBit;
+    long fastMetaBase;
 
     Address lastRec, lastSnd, lastCtr;
     long recLo, recHi;
@@ -131,7 +137,26 @@ final class FullHost {
       if (inSize > 0) {
         io.put(0, exact(inputBytes), 0, inSize);
       }
-      syncTxFixed(evm, frame);
+      if (evm != lastEvm) {
+        tx.put(128, evm.chainId32(), 0, 32);
+        lastEvm = evm;
+        lastEvmRev = evm.evmcRev();
+        lastEvmRevShift = ((long) lastEvmRev) << 32;
+        fastMetaBase = lastEvmRevShift | lazyTxBit;
+      }
+      if (lazyTxBit == 0L) syncTxFixed(evm, frame);
+    }
+
+    void syncTxEagerIfChanged(EVM evm, MessageFrame f) {
+      if (f.getGasPrice() != lastGasPrice
+          || f.getOriginatorAddress() != lastOrigin
+          || f.getMiningBeneficiary() != lastCoinbase
+          || f.getBlobGasPrice() != lastBlobFee) {
+        syncTxFixed(evm, f);
+        return;
+      }
+      BlockValues block = f.getBlockValues();
+      if (block != lastBlock) syncBlock(block);
     }
 
     void syncTxFixed(EVM evm, MessageFrame f) {
@@ -157,6 +182,7 @@ final class FullHost {
         lastEvm = evm;
         lastEvmRev = evm.evmcRev();
         lastEvmRevShift = ((long) lastEvmRev) << 32;
+        fastMetaBase = lastEvmRevShift | lazyTxBit;
       }
       Wei bgp = f.getBlobGasPrice();
       if (bgp != lastBlobFee) {
@@ -261,20 +287,15 @@ final class FullHost {
         || frame.getApparentValue() != s.lastVal
         || codeObj != s.lastCode
         || inSize > 0
-        || frame.getGasPrice() != s.lastGasPrice
-        || frame.getOriginatorAddress() != s.lastOrigin
-        || frame.getMiningBeneficiary() != s.lastCoinbase
-        || evm != s.lastEvm
-        || frame.getBlobGasPrice() != s.lastBlobFee) {
+        || evm != s.lastEvm) {
       dirtyBit = stageRootChanged(evm, frame, codeObj, codeLen, inputBytes, inSize);
     }
-    BlockValues block = frame.getBlockValues();
-    if (block != s.lastBlock) s.syncBlock(block);
+    if (s.lazyTxBit == 0L) s.syncTxEagerIfChanged(evm, frame);
     this.f = frame;
     this.tracer = tracer;
     return (long) codeLen
         | ((long) inSize << 16)
-        | s.lastEvmRevShift
+        | s.fastMetaBase
         | (frame.isStatic() ? (1L << 52) : 0L)
         | dirtyBit;
   }
@@ -294,7 +315,7 @@ final class FullHost {
     c.active = true;
     c.frames = 1L;
     c.evmcFrames = 0L;
-    c.cacheState = 0L;
+    Totals.ThreadTotals tt = c.totals;
     try {
       long gas = frame.getRemainingGas();
       long res = h.executeFast(gas, meta);
@@ -303,7 +324,8 @@ final class FullHost {
       if (res >= 0L) {
         int wbCode = (int) ((res >>> 41) & 0x7fL);
         if (wbCode != 0) h.applyWritebackFast(wbCode);
-        c.cacheState = (res >>> 48) & 3L;
+        long cs = (res >>> 48) & 3L;
+        if (cs > tt.cache) tt.cache = cs;
         frame.setGasRemaining(gas - (res & 0x3ffffffL));
         frame.setOutputData(readFastOut(h.scratch, (int) ((res >>> 26) & 0x7fffL)));
         frame.setState(State.CODE_SUCCESS);
@@ -317,7 +339,7 @@ final class FullHost {
         finishTimedRootSlow(c, frame);
       } else {
         c.active = false;
-        c.totals.record(c.frames, c.evmcFrames, c.cacheState);
+        tt.record(c.frames, c.evmcFrames);
       }
     } catch (Throwable failure) {
       onTimedFailure(c, failure);
@@ -726,15 +748,44 @@ final class FullHost {
     throw new IllegalStateException(t != null ? t : new IllegalStateException("Host callback failure"));
   }
 
-  private static Bytes readFastOut(Scratch s, int outLen) {
-    if (outLen == 0) return Bytes.EMPTY;
-    byte[] out = new byte[outLen];
-    if (outLen == 32 && NATIVE_LE) {
-      LongBuffer iol = s.iol;
-      long w0 = iol.get(2);
-      long w1 = iol.get(3);
-      long w2 = iol.get(4);
-      long w3 = iol.get(5);
+  private static final class Word32 extends AbstractBytes implements Bytes32 {
+    private final long w0;
+    private final long w1;
+    private final long w2;
+    private final long w3;
+
+    Word32(long w0, long w1, long w2, long w3) {
+      this.w0 = w0;
+      this.w1 = w1;
+      this.w2 = w2;
+      this.w3 = w3;
+    }
+
+    @Override
+    public int size() {
+      return 32;
+    }
+
+    @Override
+    public boolean isZero() {
+      return (w0 | w1 | w2 | w3) == 0L;
+    }
+
+    @Override
+    public byte get(int i) {
+      if ((i & ~31) != 0) throw new IndexOutOfBoundsException(i);
+      long w = switch (i >>> 3) {
+        case 0 -> w0;
+        case 1 -> w1;
+        case 2 -> w2;
+        default -> w3;
+      };
+      return (byte) (w >>> ((i & 7) << 3));
+    }
+
+    @Override
+    public byte[] toArray() {
+      byte[] out = new byte[32];
       for (int i = 0; i < 8; i++) {
         int sh = i << 3;
         out[i] = (byte) (w0 >>> sh);
@@ -742,10 +793,41 @@ final class FullHost {
         out[16 + i] = (byte) (w2 >>> sh);
         out[24 + i] = (byte) (w3 >>> sh);
       }
-      return Bytes.wrap(out);
+      return out;
     }
-    s.io.get(16, out, 0, outLen);
-    return Bytes.wrap(out);
+
+    @Override
+    public byte[] toArrayUnsafe() {
+      return toArray();
+    }
+
+    @Override
+    public Bytes slice(int i, int length) {
+      if (i == 0 && length == 32) return this;
+      return Bytes.wrap(toArray()).slice(i, length);
+    }
+
+    @Override
+    public Bytes32 copy() {
+      return this;
+    }
+
+    @Override
+    public MutableBytes32 mutableCopy() {
+      return MutableBytes32.wrap(toArray());
+    }
+  }
+
+  private static Bytes readFastOutOther(Scratch s, int outLen) {
+    return outLen == 0 ? Bytes.EMPTY : readInlineOut(s.io, 16, outLen);
+  }
+
+  private static Bytes readFastOut(Scratch s, int outLen) {
+    if (outLen == 32 && NATIVE_LE) {
+      LongBuffer iol = s.iol;
+      return new Word32(iol.get(2), iol.get(3), iol.get(4), iol.get(5));
+    }
+    return readFastOutOther(s, outLen);
   }
 
   private static Bytes readInlineOut(ByteBuffer io, int off, int outLen) {
@@ -768,6 +850,9 @@ final class FullHost {
     if (rootCounts != null) {
       if (cacheState < 0) throwCacheDisabled();
       rootCounts.cacheState = cacheState;
+      if (rootCounts.totals != null && cacheState > rootCounts.totals.cache) {
+        rootCounts.totals.cache = cacheState;
+      }
     }
     if (status == 0 && left >= 0 && left <= gas && outLen >= 0) {
       Bytes data = outLen == 0 ? Bytes.EMPTY
@@ -871,7 +956,11 @@ final class FullHost {
         arenaArg, txLen, evmcRev, depth, f.isStatic(), gas, detailedFields);
     Reference.reachabilityFence(scratch.arena);
     if (pendingError != null) rethrowPendingError();
-    if (depth == 0) scratch.arenaBound = true;
+    if (depth == 0 && !scratch.arenaBound) {
+      scratch.arenaBound = true;
+      scratch.lazyTxBit = hasExecuteInto() ? FAST_LAZY_TX_BIT : 0L;
+      scratch.fastMetaBase = scratch.lastEvmRevShift | scratch.lazyTxBit;
+    }
     counts.evmcFrames++;
     int status = (int) io.getLong(0);
     long left = io.getLong(8);
@@ -983,6 +1072,10 @@ final class FullHost {
     if (op == 17) {
       applyWriteback(arg1);
       return 1L;
+    }
+    if (op == 18) {
+      scratch.syncTxFixed(evm, f);
+      return 224L;
     }
     if (!Totals.timed) counts.callbacks[op]++;
     ByteBuffer io = scratch.io;

@@ -45,11 +45,20 @@ via EVMC v12 + batched write-back (`writeback_v1`).
    `EVM.peekCachedCode` checks `jumpDestOnlyCodeCache` strictly in RAM (zero DB reads) so
    `codesize` and 23-byte EIP-7702 `copycode(0, 23)` resolve directly in C without extra
    JNI crossings, invalidated immediately on `child()` and `destroy()`.
-4. **Inline frame input (`<= 4096 B`), inline code (`<= 24576 B`), inline output (`<= 16384 B`),
-   `LongBuffer` 32B output reads, depth>0 buffer reuse, and pooled 24 KiB code slabs**:
-   Eliminates all `GetByteArrayElements` G1GC pins/copies, eliminates `GetDirectBufferAddress`
-   on steady-state and nested frames, avoids libc `memcpy` on 32B returns, and avoids
-   `DirectByteBuffer.get` bulk-copy overhead on 32B outputs.
+4. **Optional `guillotine_evmc_execute_into_v1`, lazy `tx` context, inline buffers, and
+   `Word32` 32B returns**: Dynamically binds `guillotine_evmc_execute_into_v1` via optional
+   `dlsym` (falling back transparently to `vm->execute` on older DSOs) to write outputs
+   `<= 16384 B` directly into `io + 16` (`executeFast`) or `io + 56` (`executePacked`) with
+   `r.release == NULL`, eliminating Guillotine's per-call output heap allocation/free and
+   C-side inline copies while preserving disjoint input/code buffers, nested reentry,
+   write-back flushes, and `> 16384 B` heap overflow fallback. When `execute_into_v1` is
+   present, `executeFast` also defers `tx`/block context staging (`BESU_FAST_LAZY_TX_BIT`)
+   until Guillotine lazily requests `host.context()` (once per root via `dispatchIO(18)`).
+   32-byte little-endian outputs wrap the four aligned `LongBuffer` words directly in an
+   immutable `FullHost.Word32` (`Bytes32`) without intermediate `byte[32]` unpacking.
+   Inline input (`<= 4096 B`), inline code (`<= 24576 B`), depth>0 buffer reuse, and pooled
+   24 KiB code slabs eliminate all `GetByteArrayElements` G1GC pins/copies and steady-state
+   `GetDirectBufferAddress` calls.
 5. **Lock-free `hot_vm` front slot + LIFO `evmc_vm` pool (`cold_vm_thread` guard)**: Uses a
    cache-line-isolated `_Alignas(128)` atomic `hot_vm` slot backed by the LIFO pool to share
    compiled Tier 2 native caches across Besu's parallel JVM worker threads with minimal

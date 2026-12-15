@@ -24,6 +24,7 @@
 #include "writeback.h"
 
 extern JNIEXPORT jlongArray JNICALL Java_org_hyperledger_besu_evm_FullHost_processStats(JNIEnv *e, jclass cls);
+extern JNIEXPORT jboolean JNICALL Java_org_hyperledger_besu_evm_FullHost_hasExecuteInto(JNIEnv *e, jclass cls);
 extern JNIEXPORT jlong JNICALL Java_org_hyperledger_besu_evm_FullHost_executeFast(
     JNIEnv *e, jobject obj, jlong gas, jlong packedMeta);
 extern JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(
@@ -91,8 +92,10 @@ typedef struct {
     size_t n_snaps;
 
     int fail_on_balance;
+    int fail_on_lazy_tx;
     int tstore_after_fail;
     int mutate_acct66_on_call;
+    int child_use_fast;
 
     // Telemetry proving zero-redundancy coalescing and WARM hints!
     int wb_loads;
@@ -104,6 +107,7 @@ typedef struct {
     int codesize_jni_calls;
     int copycode_jni_calls;
     int child_calls;
+    int lazy_tx_calls;
 } BesuState;
 
 struct mock_jmethodID { int id; };
@@ -427,6 +431,22 @@ static jlong jni_CallLongMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) {
             s->standalone_wb_applies++;
             return apply_wb_from_buf(e, s, arg1);
         }
+        case 18: {
+            s->lazy_tx_calls++;
+            if (s->fail_on_lazy_tx) {
+                jni_ThrowNew(e, NULL, "injected lazy tx error");
+                return -1;
+            }
+            // Populate fresh tx fields into s->tx (224B) from BesuState.
+            memset(s->tx, 0, 224);
+            s->tx[32 + 19] = 0x11; // origin
+            int64_t ts = 1700000000, gl = 30000000;
+            memcpy(s->tx + 72, &s->block_number, 8);
+            memcpy(s->tx + 80, &ts, 8);
+            memcpy(s->tx + 88, &gl, 8);
+            s->tx[128 + 31] = 1; // chain_id
+            return 224;
+        }
         default: abort();
     }
 }
@@ -533,26 +553,64 @@ static jobject jni_CallObjectMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) 
         exec_large_code = &code_arr;
         exec_inline_code = -1;
     }
-    jbyteArray child_large_out = Java_org_hyperledger_besu_evm_FullHost_executePacked(
-        e, obj, exec_large_code, exec_inline_code, exec_large_in, exec_inline_in,
-        NULL, -1, s->rev, s->depth, (flags & 1) != 0, gas, NULL);
-
-    s->depth--;
-    free(in_copy);
-
-    if (tls_thrown_exc) {
-        s->world = s->snaps[--s->n_snaps];
-        memcpy(s->recipient, prev_rec, 20);
-        tls_pending_exc = tls_thrown_exc;
-        tls_thrown_exc = NULL;
-        return NULL;
-    }
-
+    jbyteArray child_large_out = NULL;
     int64_t st = 0, left = 0, out_len64 = 0, wb_pend = 0;
-    memcpy(&st, io, 8);
-    memcpy(&left, io + 8, 8);
-    memcpy(&out_len64, io + 40, 8);
-    memcpy(&wb_pend, io + 48, 8);
+    size_t child_inline_out_off = 56;
+    if (s->child_use_fast && in_len <= 4096 && tcode_len <= 24576) {
+        child_inline_out_off = 16;
+        uint64_t cmeta = ((uint64_t)tcode_len & 0xffffULL)
+                       | (((uint64_t)in_len & 0xffffULL) << 16)
+                       | (((uint64_t)s->rev & 0xffULL) << 32)
+                       | (((uint64_t)s->depth & 0xfffULL) << 40)
+                       | ((flags & 1) ? (1ULL << 52) : 0ULL);
+        jlong craw = Java_org_hyperledger_besu_evm_FullHost_executeFast(
+            e, obj, gas, (jlong)cmeta);
+        s->depth--;
+        free(in_copy);
+        if (tls_thrown_exc) {
+            s->world = s->snaps[--s->n_snaps];
+            memcpy(s->recipient, prev_rec, 20);
+            tls_pending_exc = tls_thrown_exc;
+            tls_thrown_exc = NULL;
+            return NULL;
+        }
+        uint64_t cres = (uint64_t)craw;
+        if (craw >= 0) {
+            st = 0;
+            left = gas - (int64_t)(cres & 0x3ffffffULL);
+            out_len64 = (int32_t)((cres >> 26) & 0x7fffULL);
+            wb_pend = (int)((cres >> 41) & 0x7fULL);
+            if (wb_pend == 127) wb_pend = 1;
+        } else {
+            st = (int8_t)(cres & 0xffULL);
+            wb_pend = (int)((cres >> 8) & 0xffULL);
+            out_len64 = (int32_t)((cres >> 24) & 0x7fffffffULL);
+            memcpy(&left, io, 8);
+            if (cres & (1ULL << 17)) {
+                child_large_out = Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(e, obj);
+            }
+        }
+    } else {
+        child_large_out = Java_org_hyperledger_besu_evm_FullHost_executePacked(
+            e, obj, exec_large_code, exec_inline_code, exec_large_in, exec_inline_in,
+            NULL, -1, s->rev, s->depth, (flags & 1) != 0, gas, NULL);
+
+        s->depth--;
+        free(in_copy);
+
+        if (tls_thrown_exc) {
+            s->world = s->snaps[--s->n_snaps];
+            memcpy(s->recipient, prev_rec, 20);
+            tls_pending_exc = tls_thrown_exc;
+            tls_thrown_exc = NULL;
+            return NULL;
+        }
+
+        memcpy(&st, io, 8);
+        memcpy(&left, io + 8, 8);
+        memcpy(&out_len64, io + 40, 8);
+        memcpy(&wb_pend, io + 48, 8);
+    }
 
     if (wb_pend > 0) {
         s->piggyback_exec_wb++;
@@ -568,7 +626,7 @@ static jobject jni_CallObjectMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) 
     jbyteArray ret_large_out = child_large_out;
     if (out_len > 0 && !child_large_out) {
         assert(out_len <= 16384);
-        memcpy(inline_tmp, io + 56, (size_t)out_len);
+        memcpy(inline_tmp, io + child_inline_out_off, (size_t)out_len);
         if (out_len > 512) {
             ret_large_out = jni_NewByteArray(e, out_len);
             jni_SetByteArrayRegion(e, ret_large_out, 0, out_len, (const jbyte *)inline_tmp);
@@ -628,8 +686,8 @@ typedef struct {
     uint8_t out_data[20000];
 } TopRes;
 
-static TopRes run_top_fast(JNIEnv *e, BesuState *s, const uint8_t *code, size_t code_len,
-                           const uint8_t *in, size_t in_len, int64_t gas) {
+static TopRes run_top_fast_flags(JNIEnv *e, BesuState *s, const uint8_t *code, size_t code_len,
+                                 const uint8_t *in, size_t in_len, int64_t gas, uint64_t extra_flags) {
     TopRes tr = {0};
     assert(s->arena_bound && s->tx_len == 224 && code_len <= 24576 && in_len <= 4096);
     memset(s->hdr0, 0, 92);
@@ -642,7 +700,8 @@ static TopRes run_top_fast(JNIEnv *e, BesuState *s, const uint8_t *code, size_t 
     uint64_t meta = ((uint64_t)code_len & 0xffffULL)
                   | (((uint64_t)in_len & 0xffffULL) << 16)
                   | (((uint64_t)s->rev & 0xffULL) << 32)
-                  | (1ULL << 53);
+                  | (1ULL << 53)
+                  | extra_flags;
     s->snaps[s->n_snaps++] = s->world;
     jlong raw_res = Java_org_hyperledger_besu_evm_FullHost_executeFast(
         e, &s->host_obj, gas, (jlong)meta);
@@ -699,6 +758,11 @@ static TopRes run_top_fast(JNIEnv *e, BesuState *s, const uint8_t *code, size_t 
         assert(out == NULL);
     }
     return tr;
+}
+
+static TopRes run_top_fast(JNIEnv *e, BesuState *s, const uint8_t *code, size_t code_len,
+                           const uint8_t *in, size_t in_len, int64_t gas) {
+    return run_top_fast_flags(e, s, code, code_len, in, in_len, gas, 0ULL);
 }
 
 static TopRes run_top(JNIEnv *e, BesuState *s, const uint8_t *code, size_t code_len,
@@ -1094,6 +1158,211 @@ int main(int argc, char **argv) {
             int st = 0;
             assert(waitpid(pid, &st, 0) == pid);
             assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+    }
+
+    // 4d. execute_into_v1 & lazy tx coverage: symbol detection, exact 16384B boundary & 16385B overflow,
+    //     no live input overlap (64B stack & 513B heap input), 70-slot writeback + 1024B output survival,
+    //     inline & large REVERT, nested executeFast calls, error/exception cleanup, and lazy op=18 counts.
+    {
+        void *probe = dlopen(dso, RTLD_NOW | RTLD_LOCAL);
+        assert(probe != NULL);
+        int dso_has_into = dlsym(probe, "guillotine_evmc_execute_into_v1") != NULL;
+        dlclose(probe);
+        assert(Java_org_hyperledger_besu_evm_FullHost_hasExecuteInto(&env, NULL) == (jboolean)dso_has_into);
+
+        // Bind arena with tx_len=224.
+        uint8_t ret42[] = {0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
+        init_besu(s, 310, EVMC_OSAKA);
+        s->tx_len = 224;
+        add_acct(s, 0x55, ret42, sizeof ret42, 1);
+        TopRes r_bind = run_top(&env, s, ret42, sizeof ret42, NULL, 0, 100000, NULL);
+        assert(r_bind.status == 0 && r_bind.out_len == 32 && r_bind.out_data[31] == 0x2a);
+
+        // (1) Exact 16384B inline boundary (zero NewByteArray, trailing canary untouched) & 16385B overflow.
+        {
+            Code c16k = {0};
+            ep1(&c16k, 0xa1); ep1(&c16k, 0); e1(&c16k, 0x53);         // MSTORE8(0, 0xa1)
+            ep1(&c16k, 0xb2); ep2(&c16k, 16383); e1(&c16k, 0x53);     // MSTORE8(16383, 0xb2)
+            ep2(&c16k, 16384); ep1(&c16k, 0); e1(&c16k, 0xf3);        // RETURN(0, 16384)
+            s->io[16 + 16384] = 0xcc;
+            uint64_t nba0 = g_new_byte_array_calls;
+            TopRes rf = run_top_fast(&env, s, c16k.buf, c16k.len, NULL, 0, 1000000);
+            assert(rf.status == 0 && rf.out_len == 16384);
+            assert(rf.out_data[0] == 0xa1 && rf.out_data[16383] == 0xb2);
+            assert(s->io[16 + 16384] == 0xcc);
+            assert(g_new_byte_array_calls == nba0);
+
+            s->io[56 + 16384] = 0xcd;
+            TopRes rp = run_top(&env, s, c16k.buf, c16k.len, NULL, 0, 1000000, NULL);
+            assert(rp.status == 0 && rp.out_len == 16384);
+            assert(rp.out_data[0] == 0xa1 && rp.out_data[16383] == 0xb2);
+            assert(s->io[56 + 16384] == 0xcd);
+            assert(g_new_byte_array_calls == nba0);
+
+            Code c16k1 = {0};
+            ep1(&c16k1, 0xc3); ep1(&c16k1, 0); e1(&c16k1, 0x53);      // MSTORE8(0, 0xc3)
+            ep1(&c16k1, 0xd4); ep2(&c16k1, 16384); e1(&c16k1, 0x53);  // MSTORE8(16384, 0xd4)
+            ep2(&c16k1, 16385); ep1(&c16k1, 0); e1(&c16k1, 0xf3);     // RETURN(0, 16385)
+            TopRes rf2 = run_top_fast(&env, s, c16k1.buf, c16k1.len, NULL, 0, 1000000);
+            assert(rf2.status == 0 && rf2.out_len == 16385);
+            assert(rf2.out_data[0] == 0xc3 && rf2.out_data[16384] == 0xd4);
+            TopRes rp2 = run_top(&env, s, c16k1.buf, c16k1.len, NULL, 0, 1000000, NULL);
+            assert(rp2.status == 0 && rp2.out_len == 16385);
+            assert(rp2.out_data[0] == 0xc3 && rp2.out_data[16384] == 0xd4);
+        }
+
+        // (2) No live input overlap: 64B stack input and 513B heap input (>BESU_INLINE_INPUT),
+        //     returning 64B that would overlap io[16..80] if input_data aliased io!
+        {
+            // CALLDATALOAD(0) ^ 0x55 -> mem[0]; CALLDATALOAD(32) ^ 0xaa -> mem[32]; RETURN(0, 64)
+            Code cin = {0};
+            ep1(&cin, 0); e1(&cin, 0x35); ep1(&cin, 0x55); e1(&cin, 0x18); ep1(&cin, 0); e1(&cin, 0x52);
+            ep1(&cin, 32); e1(&cin, 0x35); ep1(&cin, 0xaa); e1(&cin, 0x18); ep1(&cin, 32); e1(&cin, 0x52);
+            ep1(&cin, 64); ep1(&cin, 0); e1(&cin, 0xf3);
+
+            uint8_t in64[64];
+            for (size_t i = 0; i < sizeof in64; i++) in64[i] = (uint8_t)(i + 1);
+            TopRes r64f = run_top_fast(&env, s, cin.buf, cin.len, in64, sizeof in64, 500000);
+            assert(r64f.status == 0 && r64f.out_len == 64);
+            assert(r64f.out_data[0] == 1 && r64f.out_data[31] == (32 ^ 0x55));
+            assert(r64f.out_data[32] == 33 && r64f.out_data[63] == (64 ^ 0xaa));
+
+            uint8_t in513[513];
+            for (size_t i = 0; i < sizeof in513; i++) in513[i] = (uint8_t)((i * 7 + 3) & 0xff);
+            // Also verify byte 512 from heap input survives into output!
+            Code cin513 = {0};
+            ep2(&cin513, 512); e1(&cin513, 0x35); ep1(&cin513, 248); e1(&cin513, 0x1c); // byte 512
+            ep1(&cin513, 0); e1(&cin513, 0x53);
+            ep1(&cin513, 32); e1(&cin513, 0x35); ep1(&cin513, 32); e1(&cin513, 0x52);
+            ep1(&cin513, 64); ep1(&cin513, 0); e1(&cin513, 0xf3);
+            TopRes r513f = run_top_fast(&env, s, cin513.buf, cin513.len, in513, sizeof in513, 500000);
+            assert(r513f.status == 0 && r513f.out_len == 64);
+            assert(r513f.out_data[0] == in513[512] && memcmp(r513f.out_data + 32, in513 + 32, 32) == 0);
+            TopRes r513p = run_top(&env, s, cin513.buf, cin513.len, in513, sizeof in513, 500000, NULL);
+            assert(r513p.status == 0 && r513p.out_len == 64);
+            assert(r513p.out_data[0] == in513[512] && memcmp(r513p.out_data + 32, in513 + 32, 32) == 0);
+        }
+
+        // (3) 70-slot multi-batch writeback + 1024B inline output survival (proves apply_wb/flush_wb_c
+        //     triggered by db.syncStorage(false) AFTER finalizeEvmcHostedOutput never clobbers io+16!).
+        {
+            Code c70 = {0};
+            ep1(&c70, 0);
+            size_t jd = c70.len; e1(&c70, 0x5b);
+            e1(&c70, 0x80); ep1(&c70, 70); e1(&c70, 0x11); e1(&c70, 0x15);
+            size_t px = c70.len + 1; ep2(&c70, 0); e1(&c70, 0x57);
+            e1(&c70, 0x80); ep1(&c70, 3); e1(&c70, 0x01); e1(&c70, 0x81); e1(&c70, 0x55);
+            ep1(&c70, 1); e1(&c70, 0x01); ep2(&c70, (uint16_t)jd); e1(&c70, 0x56);
+            size_t ex = c70.len; e1(&c70, 0x5b); e1(&c70, 0x50);
+            ep1(&c70, 0xe1); ep1(&c70, 0); e1(&c70, 0x53);       // MSTORE8(0, 0xe1)
+            ep1(&c70, 0xe2); ep2(&c70, 512); e1(&c70, 0x53);     // MSTORE8(512, 0xe2)
+            ep1(&c70, 0xe3); ep2(&c70, 1023); e1(&c70, 0x53);    // MSTORE8(1023, 0xe3)
+            ep2(&c70, 1024); ep1(&c70, 0); e1(&c70, 0xf3);       // RETURN(0, 1024)
+            c70.buf[px] = (uint8_t)(ex >> 8); c70.buf[px + 1] = (uint8_t)(ex & 0xff);
+
+            init_besu(s, 311, EVMC_OSAKA);
+            s->tx_len = 224;
+            add_acct(s, 0x55, c70.buf, c70.len, 1);
+            TopRes rb = run_top(&env, s, ret42, sizeof ret42, NULL, 0, 100000, NULL);
+            assert(rb.status == 0);
+            TopRes r70 = run_top_fast(&env, s, c70.buf, c70.len, NULL, 0, 5000000);
+            assert(r70.status == 0 && r70.out_len == 1024);
+            assert(r70.out_data[0] == 0xe1 && r70.out_data[512] == 0xe2 && r70.out_data[1023] == 0xe3);
+            assert(s->standalone_wb_applies == 1 && s->piggyback_exec_wb == 1);
+            for (uint8_t i = 0; i < 70; i++) assert(read_slot_byte(s, 0x55, i) == (uint8_t)(i + 3));
+        }
+
+        // (4) REVERT with inline 32B, exact 16384B, and overflow 16385B outputs via executeFast & executePacked.
+        {
+            uint8_t slot0_before = read_slot_byte(s, 0x55, 0);
+            Code rev32 = {0};
+            ep1(&rev32, 0x99); ep1(&rev32, 0); e1(&rev32, 0x55);
+            ep1(&rev32, 0x6b); ep1(&rev32, 0); e1(&rev32, 0x52);
+            ep1(&rev32, 32); ep1(&rev32, 0); e1(&rev32, 0xfd);
+            TopRes rr = run_top_fast(&env, s, rev32.buf, rev32.len, NULL, 0, 500000);
+            assert(rr.status == EVMC_REVERT && rr.out_len == 32 && rr.out_data[31] == 0x6b);
+            assert(read_slot_byte(s, 0x55, 0) == slot0_before);
+
+            Code rev16k1 = {0};
+            ep1(&rev16k1, 0x88); ep1(&rev16k1, 0); e1(&rev16k1, 0x55);
+            ep1(&rev16k1, 0xf1); ep1(&rev16k1, 0); e1(&rev16k1, 0x53);
+            ep1(&rev16k1, 0xf2); ep2(&rev16k1, 16384); e1(&rev16k1, 0x53);
+            ep2(&rev16k1, 16385); ep1(&rev16k1, 0); e1(&rev16k1, 0xfd);
+            TopRes rrl = run_top_fast(&env, s, rev16k1.buf, rev16k1.len, NULL, 0, 1000000);
+            assert(rrl.status == EVMC_REVERT && rrl.out_len == 16385);
+            assert(rrl.out_data[0] == 0xf1 && rrl.out_data[16384] == 0xf2);
+            assert(read_slot_byte(s, 0x55, 0) == slot0_before);
+        }
+
+        // (5) Nested executeFast calls + lazy tx context (BESU_FAST_LAZY_TX_BIT = 1ULL<<54):
+        //     - Pure return with LAZY_TX_BIT: 0 op=18 calls on new DSO!
+        //     - Parent (no tx opcodes) -> child via executeFast (reads NUMBER) -> parent reads NUMBER:
+        //       exact 1 op=18 call across both frames, exact block number returned!
+        //     - Failing op=18 throws cleanly and resets tx_loaded.
+        {
+            const uint64_t LAZY_BIT = 1ULL << 54;
+            init_besu(s, 312, EVMC_OSAKA);
+            s->tx_len = 224;
+            add_acct(s, 0x55, ret42, sizeof ret42, 1);
+            assert(run_top(&env, s, ret42, sizeof ret42, NULL, 0, 100000, NULL).status == 0);
+            memset(s->tx, 0, 224); // Poison tx buffer to prove lazy op=18 actually populates it!
+            s->lazy_tx_calls = 0;
+            TopRes r_pure = run_top_fast_flags(&env, s, ret42, sizeof ret42, NULL, 0, 100000, LAZY_BIT);
+            assert(r_pure.status == 0 && r_pure.out_len == 32 && r_pure.out_data[31] == 0x2a);
+            if (dso_has_into) {
+                assert(s->lazy_tx_calls == 0);
+            } else {
+                assert(s->lazy_tx_calls == 1);
+            }
+
+            // Nested executeFast child (0x77) reads NUMBER and returns 1024B;
+            // parent (0x55) calls 0x77 (no tx read before call!), then reads NUMBER^ORIGIN^CHAINID and returns 64B.
+            Code child_ctx = {0};
+            e1(&child_ctx, 0x43); ep1(&child_ctx, 0); e1(&child_ctx, 0x52);          // MSTORE(0, NUMBER)
+            ep1(&child_ctx, 0x7d); ep2(&child_ctx, 1023); e1(&child_ctx, 0x53);      // MSTORE8(1023, 0x7d)
+            ep2(&child_ctx, 1024); ep1(&child_ctx, 0); e1(&child_ctx, 0xf3);         // RETURN(0, 1024)
+
+            Code parent_ctx = {0};
+            // CALL(gas=0x30000, addr=0x77, val=0, in=0..0, out=0..32)
+            ep1(&parent_ctx, 32); ep1(&parent_ctx, 0); ep1(&parent_ctx, 0); ep1(&parent_ctx, 0);
+            ep1(&parent_ctx, 0); ep1(&parent_ctx, 0x77); ep2(&parent_ctx, 0xC000); e1(&parent_ctx, 0xf1); e1(&parent_ctx, 0x50);
+            // MSTORE(32, NUMBER ^ ORIGIN ^ CHAINID)
+            e1(&parent_ctx, 0x43); e1(&parent_ctx, 0x32); e1(&parent_ctx, 0x18);
+            e1(&parent_ctx, 0x46); e1(&parent_ctx, 0x18); ep1(&parent_ctx, 32); e1(&parent_ctx, 0x52);
+            ep1(&parent_ctx, 64); ep1(&parent_ctx, 0); e1(&parent_ctx, 0xf3);
+
+            init_besu(s, 313, EVMC_OSAKA);
+            s->tx_len = 224;
+            s->child_use_fast = 1;
+            add_acct(s, 0x55, parent_ctx.buf, parent_ctx.len, 1);
+            add_acct(s, 0x77, child_ctx.buf, child_ctx.len, 1);
+            assert(run_top(&env, s, ret42, sizeof ret42, NULL, 0, 100000, NULL).status == 0);
+            memset(s->tx, 0, 224);
+            s->lazy_tx_calls = 0;
+            TopRes rn = run_top_fast_flags(&env, s, parent_ctx.buf, parent_ctx.len, NULL, 0, 2000000, LAZY_BIT);
+            assert(rn.status == 0 && rn.out_len == 64);
+            uint64_t child_num = ((uint64_t)rn.out_data[30] << 8) | rn.out_data[31];
+            uint64_t parent_xor = ((uint64_t)rn.out_data[62] << 8) | rn.out_data[63];
+            assert(child_num == 313);
+            assert(parent_xor == (313u ^ 0x11u ^ 1u));
+            assert(s->child_calls == 1);
+            assert(s->lazy_tx_calls == 1); // Loaded ONCE by child (or parent on old DSO), reused by both!
+
+            // Exception during lazy op=18 propagates cleanly and does not poison subsequent calls.
+            Code read_num = {0};
+            e1(&read_num, 0x43); ep1(&read_num, 0); e1(&read_num, 0x52);
+            ep1(&read_num, 32); ep1(&read_num, 0); e1(&read_num, 0xf3);
+            s->fail_on_lazy_tx = 1;
+            TopRes rfail = run_top_fast_flags(&env, s, read_num.buf, read_num.len, NULL, 0, 100000, LAZY_BIT);
+            assert(rfail.status == -99 && tls_thrown_exc != NULL);
+            jni_DeleteLocalRef(&env, tls_thrown_exc);
+            tls_thrown_exc = NULL;
+            s->fail_on_lazy_tx = 0;
+            s->lazy_tx_calls = 0;
+            TopRes rok = run_top_fast_flags(&env, s, read_num.buf, read_num.len, NULL, 0, 100000, LAZY_BIT);
+            assert(rok.status == 0 && rok.out_len == 32 && ((((uint64_t)rok.out_data[30] << 8) | rok.out_data[31]) == 313));
+            assert(s->lazy_tx_calls == 1);
         }
     }
 

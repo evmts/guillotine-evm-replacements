@@ -29,19 +29,48 @@ CASES = {
         "5f545f5260205ff3"                  # MSTORE(0, SLOAD(0)); RETURN(0, 32)
         "5b5f54600701805f555f5260205ff3"    # JUMPDEST: SSTORE(0, SLOAD(0)+7); RETURN(0, 32)
     ).replace(" ", ""),
+    # Exact BESU_INLINE_OUT (16384B) boundary: MSTORE8(0,0xa1), MSTORE8(16383,0xb2), RETURN(0,16384)
+    "inline_16k": "60a15f5360b2613fff536140005ff3",
+    # Overflow > BESU_INLINE_OUT (20000B): MSTORE8(0,0xc3), MSTORE8(19999,0xd4), RETURN(0,20000)
+    "large_20k": "60c35f5360d4614e1f53614e205ff3",
+    # REVERT with > BESU_INLINE_OUT (20000B) after SSTORE: rollback + large revert output
+    "revert_20k": "602a5f5560e55f5360f6614e1f53614e205ffd",
+    # 64B calldata overlap check (io[0..64] vs execute_into_v1 io+16):
+    # MSTORE(0, CALLDATALOAD(0) ^ 0x55); MSTORE(32, CALLDATALOAD(32) ^ 0xaa); RETURN(0, 64)
+    "calldata_overlap": "5f356055185f5260203560aa1860205260405ff3",
+    # Nested lazy tx/block context: parent calls self without reading tx/block; child reads
+    # ORIGIN^GASPRICE^NUMBER^TIMESTAMP^CHAINID^BASEFEE^BLOBBASEFEE and returns 32B;
+    # parent then reads ORIGIN^CHAINID, stores at mem[32], returns 64B.
+    "block_tx_nested": (
+        "36601c57"                          # CALLDATASIZE; PUSH1 0x1c; JUMPI (child)
+        "60205f60015f5f3062010000f150"      # CALL(gas=65536, self, 0, in=0..1, out=0..32); POP
+        "324618602052"                      # MSTORE(32, ORIGIN ^ CHAINID)
+        "60405ff3"                          # RETURN(0, 64)
+        "5b323a1843184218461848184a185f5260205ff3"  # JUMPDEST(0x1c): MSTORE(0, all tx/block ^); RETURN(0,32)
+    ),
+    # Exceptional halt (INVALID opcode 0xfe) after SSTORE: verifies rollback + status mapping
+    "halt_invalid": "602a5f55fe",
+}
+
+EXPECTED_STATUS = {
+    "revert_write": "REVERT",
+    "revert_20k": "REVERT",
+    "halt_invalid": "INVALID_OPERATION",
 }
 
 
-def invoke(java, cp, code, env, options):
+def invoke(java, cp, code, env, options, expected_status="CODE_SUCCESS"):
     command = [java, "-XX:ActiveProcessorCount=2", "--enable-native-access=ALL-UNNAMED",
                "-cp", cp, "org.hyperledger.besu.evmtool.EvmTool", "--fork=Osaka",
                "--gas=1000000", "--notime", "--repeat=3", "--code=0x" + code, *options]
     raw = subprocess.check_output(command, env=env, text=True)
-    # EvmTool prints a revert reason before the JSON result.
+    # EvmTool prints a revert reason or exceptional halt reason before the JSON result.
     *prefix, line = raw.strip().splitlines()
     result = json.loads(line)
-    if prefix and prefix != [result["output"]]:
-        raise ValueError("unexpected EvmTool output")
+    if prefix:
+        allowed = [result["output"]] if expected_status == "REVERT" else [expected_status]
+        if prefix != allowed:
+            raise ValueError(f"unexpected EvmTool output prefix={prefix} result={result}")
     if result["fork"] != "Osaka" or not result["stateRoot"] or not result["gasUsed"]:
         raise ValueError("incomplete Osaka result")
     return result
@@ -73,13 +102,19 @@ def run(dist, tree, library, tmp):
                 "alloc": {"000000000000000000000000000073656e646572": {"balance": "1000000"}},
             }))
             options = [f"--prestate={genesis}", "--value=37", "--price=42", "--blob-price=19"]
-        expected = invoke(jdk / "java", cp, code, baseline, options)
+        elif case == "calldata_overlap":
+            payload = "".join(f"{(i + 1) & 0xff:02x}" for i in range(64))
+            options = [f"--input=0x{payload}"]
+        elif case == "block_tx_nested":
+            options = ["--price=42", "--blob-price=19"]
+        want_status = EXPECTED_STATUS.get(case, "CODE_SUCCESS")
+        expected = invoke(jdk / "java", cp, code, baseline, options, want_status)
         if case == "fees" and expected["output"] != "0x" + "".join(
                 f"{word:064x}" for word in (37, 42, 19)):
             raise ValueError("unexpected fee fixture result")
         env = dict(baseline, BESU_ENGINE="guillotine", BESU_JNI=str(jni),
                    GUILLOTINE_EVMC_LIB=str(library), COVERAGE=str(coverage))
-        actual = invoke(jdk / "java", str(tmp) + os.pathsep + cp, code, env, options)
+        actual = invoke(jdk / "java", str(tmp) + os.pathsep + cp, code, env, options, want_status)
         if actual != expected:
             raise ValueError(f"{case} result differs from stock Besu")
         records = [json.loads(line) for line in coverage.read_text().splitlines()]
@@ -90,7 +125,7 @@ def run(dist, tree, library, tmp):
                     r["frames"] != r["evmcFrames"] or r["frames"] < 1 or
                     r["tiers"][0] + r["tiers"][2] != r["frames"] or
                     any(r["tiers"][3:]) or not r["writebackEnabled"] or r["writeback"][8] or
-                    r["status"] != ("REVERT" if case == "revert_write" else "CODE_SUCCESS")):
+                    r["status"] != want_status):
                 raise ValueError(f"{case} incomplete EVMC execution")
         if (records[-1]["gas"] - records[-1]["left"] != int(actual["gasUsed"], 16)
                 or records[-1]["output"] != actual["output"]):
@@ -100,7 +135,7 @@ def run(dist, tree, library, tmp):
         totals_path = tmp / (case + ".totals.json")
         env_timed = dict(baseline, BESU_ENGINE="guillotine", BESU_JNI=str(jni),
                          GUILLOTINE_EVMC_LIB=str(library), BESU_TOTALS=str(totals_path))
-        actual_timed = invoke(jdk / "java", str(tmp) + os.pathsep + cp, code, env_timed, options)
+        actual_timed = invoke(jdk / "java", str(tmp) + os.pathsep + cp, code, env_timed, options, want_status)
         if actual_timed != expected:
             raise ValueError(f"{case} timed-mode result differs from stock Besu")
         tot = json.loads(totals_path.read_text())

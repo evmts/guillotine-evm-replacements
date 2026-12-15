@@ -17,6 +17,12 @@ final class Totals {
     long cache;
     volatile long roots;
 
+    void record(long f, long ef) {
+      frames += f;
+      evmcFrames += ef;
+      roots = roots + 1L;
+    }
+
     void record(long f, long ef, long cs) {
       frames += f;
       evmcFrames += ef;
