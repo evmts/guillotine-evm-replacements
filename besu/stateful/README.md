@@ -20,36 +20,45 @@ via EVMC v12 + batched write-back (`writeback_v1`).
 
 ## Improvements Over the Historical Verified JNI Host
 
-1. **One direct buffer per thread and cached JNI IDs**
-   The root call resolves one address and capacity for 8192 bytes of I/O, 8192 bytes
-   of write-back data and a variable-length transaction context. Only a root can grow
-   the buffer. Children reuse its native pointers. Rebuild Java and JNI together
-   because the entry point changed to `executePacked`.
+1. **One direct buffer per thread, cached JNI IDs, and zero-alloc `executeFast`**
+   The root call binds one thread-local direct arena once (`32768 B io` + `8192 B wb` +
+   `96 B hdr0` + `24576 B code0` + variable `tx`) and caches its native address/capacity in
+   a consolidated `_Thread_local ThreadState`. Subsequent timed frames enter the 2-arg
+   primitive JNI `executeFast(long gas, long packedMeta)` (with `Reference.reachabilityFence`
+   on the arena) without `GetDirectBufferAddress`, `GetArrayLength`, or `GetByteArrayRegion`,
+   reusing dirty-checked `hdr0`/`code0`/`tx` slices and a cached root `evmc_message`
+   (`HDR_DIRTY` bit) and packing common success results (`gasUsed`, `outLen`, `wbCode`,
+   `cacheState`) directly into a non-negative `jlong` return. Rebuild Java and JNI together.
 
-   The host looks up `dispatchIO`, `emitLogLarge`, `childCall`, and `IllegalStateException` once
-   per process (eliminating ~3.17M `GetObjectClass`+`GetMethodID` calls and nested local
-   ref leaks) and replaces per-callback `NewByteArray` churn (~25M allocations / 1,000 blocks)
-   with primitive `dispatchIO(int, int, long)` calls.
-2. **Coalesced write-back flushes (write-back region)**: Buffers `apply_wb` batches (`1..64` records)
-   in C and piggybacks them directly onto the immediately following `childCall`, `emit`
-   (`LOG0..LOG4`), or `executePacked()` frame return — eliminating standalone `apply_wb` JNI
-   boundary crossings (~840k+ per 1,000 blocks) while flushing immediately before any other
-   host callback or second batch.
+   The host looks up `dispatchIO`, `loadWb`, `emitLogLarge`, `childCall`, and
+   `IllegalStateException` once per process (eliminating `GetObjectClass`+`GetMethodID`
+   churn and nested local ref leaks) and routes storage write-back loads through a dedicated
+   1-arg `CallLongMethodA` `loadWb(long smallKey)` callback with packed 60-bit inline
+   returns and C-side exception poisoning (`java_error`).
+2. **Coalesced write-back flushes + single-slot fast write-back (`wbCode == 127`)**: Buffers
+   `apply_wb` batches (`1..64` records) in C and piggybacks them onto `childCall`, `emit`
+   (`LOG0..LOG4`), or frame return. When a single pending write matches the frame's verified
+   `recipient`, `last_wb_key`, and `last_wb_cur` with a 63-bit value, `executeFast` stages the
+   new `long` at `io[0..7]` and skips redundant `wb` buffer reads and duplicate `getStorageValue`
+   lookups while keeping full validation for all other writes.
 3. **RAM-only `WARM` (`access_account`) code-size & EIP-7702 23-byte hint collapse**:
    `EVM.peekCachedCode` checks `jumpDestOnlyCodeCache` strictly in RAM (zero DB reads) so
    `codesize` and 23-byte EIP-7702 `copycode(0, 23)` resolve directly in C without extra
    JNI crossings, invalidated immediately on `child()` and `destroy()`.
-4. **Inline frame input (`<= 4096 B`), inline output (`<= 512 B`), depth>0 buffer pointer reuse,
-   and pooled 24 KiB code slabs**: Eliminates all `GetByteArrayElements` G1GC pins/copies,
-   eliminates `GetDirectBufferAddress` on nested frames (`depth > 0`), and eliminates
-   `NewByteArray` on typical child calls and frame returns.
-5. **LIFO `evmc_vm` pool (`cold_vm_thread` guard)**: Shares compiled Tier 2 native caches
-   across Besu's parallel JVM worker threads (reducing compilation fragmentation across
-   worker pool churn while preserving `check_guillotine_worker()` `cold() == 0`).
-6. **Lean `Coverage.java` & fast word/recipient checks**: Reuses per-thread `Coverage` in
-   timed mode, skips `new long[18]` when timed, lazily allocates `delegatedFrames`, uses
-   3-load recipient comparison (`equalsRecipient`), 4-long zero-word fast path (`putZero32`),
-   and SIMD `Arrays.equals` via a reusable 32-byte scratch array in `equalsWord32`.
+4. **Inline frame input (`<= 4096 B`), inline code (`<= 24576 B`), inline output (`<= 16384 B`),
+   `LongBuffer` 32B output reads, depth>0 buffer reuse, and pooled 24 KiB code slabs**:
+   Eliminates all `GetByteArrayElements` G1GC pins/copies, eliminates `GetDirectBufferAddress`
+   on steady-state and nested frames, avoids libc `memcpy` on 32B returns, and avoids
+   `DirectByteBuffer.get` bulk-copy overhead on 32B outputs.
+5. **Lock-free `hot_vm` front slot + LIFO `evmc_vm` pool (`cold_vm_thread` guard)**: Uses a
+   cache-line-isolated `_Alignas(128)` atomic `hot_vm` slot backed by the LIFO pool to share
+   compiled Tier 2 native caches across Besu's parallel JVM worker threads with minimal
+   synchronization while preserving `check_guillotine_worker()` `cold() == 0`.
+6. **Lean `Coverage.java`, lock-free `Totals.java`, and compact JIT hot methods**: Reuses
+   per-thread `Coverage`/`Scratch`/root `FullHost` with a JMM-safe `owner == currentThread`
+   fast lookup, uses per-thread `volatile` `Totals.ThreadTotals` counters, caches `evmcRev` /
+   `chainId32` on `EVM`, keeps hot `FullHost` methods under HotSpot's `FreqInlineSize`
+   threshold (`<= 325 B`), and preserves full audit-mode (`COVERAGE=...`) parity.
 
 ## Build & Verify
 

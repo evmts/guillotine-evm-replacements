@@ -95,7 +95,7 @@ def main():
         "int outLen = (int) io.getLong(40);",
         "int wbPending = (int) io.getLong(48);",
         "io.get(off, inlineOut, 0, outLen);",
-        "readInlineOut(h.scratch.io, 16,",
+        "s.io.get(16, out, 0, outLen);",
         "io.get(56, inlineOut, 0, outLen);",
         "io.putInt(0, status);",
         "io.putLong(4, child.getRemainingGas());",

@@ -3,6 +3,7 @@ package org.hyperledger.besu.evm;
 import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.LongBuffer;
 import java.util.*;
 import org.apache.tuweni.bytes.Bytes;
 import org.apache.tuweni.bytes.Bytes32;
@@ -54,6 +55,7 @@ final class FullHost {
   static final class Scratch {
     final ByteBuffer arena;
     final ByteBuffer io;
+    final LongBuffer iol;
     final ByteBuffer wb;
     final ByteBuffer hdr0;
     final ByteBuffer code0;
@@ -86,6 +88,7 @@ final class FullHost {
       arena = ByteBuffer.allocateDirect(Math.addExact(ARENA_FIXED, txCapacity));
       ByteOrder order = ByteOrder.nativeOrder();
       io = arena.slice(0, IO_CAP).order(order);
+      iol = io.asLongBuffer();
       wb = arena.slice(IO_CAP, WB_CAP).order(order);
       hdr0 = arena.slice(IO_CAP + WB_CAP, HDR0_CAP).order(order);
       code0 = arena.slice(IO_CAP + WB_CAP + HDR0_CAP, CODE0_CAP).order(order);
@@ -247,7 +250,7 @@ final class FullHost {
     Code codeObj = frame.getCode();
     int codeLen = codeObj.getSize();
     Bytes inputBytes = frame.getInputData();
-    int inSize = inputBytes.size();
+    int inSize = inputBytes == Bytes.EMPTY ? 0 : inputBytes.size();
     if (codeLen > INLINE_CODE_CAP || inSize > INLINE_EXEC_IN_CAP || !frame.getVersionedHashes().isEmpty()) {
       return -1L;
     }
@@ -302,7 +305,7 @@ final class FullHost {
         if (wbCode != 0) h.applyWritebackFast(wbCode);
         c.cacheState = (res >>> 48) & 3L;
         frame.setGasRemaining(gas - (res & 0x3ffffffL));
-        frame.setOutputData(readInlineOut(h.scratch.io, 16, (int) ((res >>> 26) & 0x7fffL)));
+        frame.setOutputData(readFastOut(h.scratch, (int) ((res >>> 26) & 0x7fffL)));
         frame.setState(State.CODE_SUCCESS);
       } else {
         h.finishFastSlow(res, gas, c);
@@ -657,7 +660,7 @@ final class FullHost {
         writeAccount = ac;
         dirtyStorage = true;
       }
-      ac.setStorageValue(lastKey, UInt256.valueOf(scratch.io.getLong(0)));
+      ac.setStorageValue(lastKey, UInt256.valueOf(scratch.iol.get(0)));
       return;
     }
     applyWriteback(wbCode);
@@ -721,6 +724,28 @@ final class FullHost {
     if (t instanceof RuntimeException re) throw re;
     if (t instanceof Error err) throw err;
     throw new IllegalStateException(t != null ? t : new IllegalStateException("Host callback failure"));
+  }
+
+  private static Bytes readFastOut(Scratch s, int outLen) {
+    if (outLen == 0) return Bytes.EMPTY;
+    byte[] out = new byte[outLen];
+    if (outLen == 32 && NATIVE_LE) {
+      LongBuffer iol = s.iol;
+      long w0 = iol.get(2);
+      long w1 = iol.get(3);
+      long w2 = iol.get(4);
+      long w3 = iol.get(5);
+      for (int i = 0; i < 8; i++) {
+        int sh = i << 3;
+        out[i] = (byte) (w0 >>> sh);
+        out[8 + i] = (byte) (w1 >>> sh);
+        out[16 + i] = (byte) (w2 >>> sh);
+        out[24 + i] = (byte) (w3 >>> sh);
+      }
+      return Bytes.wrap(out);
+    }
+    s.io.get(16, out, 0, outLen);
+    return Bytes.wrap(out);
   }
 
   private static Bytes readInlineOut(ByteBuffer io, int off, int outLen) {
@@ -788,7 +813,7 @@ final class FullHost {
         int wbCode = (int) ((res >>> 41) & 0x7fL);
         if (wbCode != 0) applyWritebackFast(wbCode);
         f.setGasRemaining(gas - (res & 0x3ffffffL));
-        f.setOutputData(readInlineOut(io, 16, (int) ((res >>> 26) & 0x7fffL)));
+        f.setOutputData(readFastOut(scratch, (int) ((res >>> 26) & 0x7fffL)));
         f.setState(State.CODE_SUCCESS);
         return;
       }
