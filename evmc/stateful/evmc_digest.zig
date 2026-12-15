@@ -44,12 +44,37 @@ fn bucket(code: []const u8) usize {
     return @intCast(h % sets);
 }
 
+// Exact equality remains mandatory even on a selector hit. On AArch64
+// compare eight independent NEON vectors before reducing to one branch.
+// Both buffers can be unaligned. The tail never reads beyond either slice.
+inline fn sameBytes(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    if (@import("builtin").cpu.arch != .aarch64 or a.len < 256) return std.mem.eql(u8, a, b);
+    return sameLongBytes(a, b);
+}
+
+noinline fn sameLongBytes(a: []const u8, b: []const u8) bool {
+    const V = @Vector(16, u8);
+    var i: usize = 0;
+    while (i + 128 <= a.len) : (i += 128) {
+        var diff: [8]V = undefined;
+        inline for (0..8) |j| {
+            const x: V = a[i + j * 16 ..][0..16].*;
+            const y: V = b[i + j * 16 ..][0..16].*;
+            diff[j] = x ^ y;
+        }
+        const d = (diff[0] | diff[1]) | (diff[2] | diff[3]) | (diff[4] | diff[5]) | (diff[6] | diff[7]);
+        if (@reduce(.Or, d) != 0) return false;
+    }
+    return std.mem.eql(u8, a[i..], b[i..]);
+}
+
 pub fn resolve(self: *Self, code: []const u8, comptime hash: fn ([]const u8) [32]u8) [32]u8 {
     if (code.len == 0 or code.len > max_code) return hash(code);
     const i = bucket(code);
     const s = &self.meta[i];
     for (s.order, 0..) |idx, pos| {
-        if (s.len[idx] == code.len and std.mem.eql(u8, code, self.bytes[i][idx][0..code.len])) {
+        if (s.len[idx] == code.len and sameBytes(code, self.bytes[i][idx][0..code.len])) {
             s.promote(pos);
             return s.hashes[idx];
         }
@@ -108,6 +133,26 @@ test "boundaries, oversized bypass, changing code and distinct caller addresses"
         if (n != 0) {
             a[n - 1] ^= 1;
             try std.testing.expectEqual(Probe.direct(a[0..n]), c.resolve(a[0..n], Probe.hash));
+        }
+    }
+}
+
+test "long code equality compares every byte and the unaligned tail" {
+    var a: [24576 + 1]u8 = undefined;
+    for (&a, 0..) |*v, i| v.* = @truncate(i);
+    var b: [24576 + 3]u8 = undefined;
+    for ([_]usize{ 0, 1, 127, 128, 255, 256, 257, 383, 384, 385, 4095, 16385, 24576 }) |n| {
+        const left = a[1..][0..n];
+        const right = b[3..][0..n];
+        @memcpy(right, left);
+        try std.testing.expect(sameBytes(left, right));
+        if (n == 0) continue;
+        try std.testing.expect(!sameBytes(left, right[0 .. n - 1]));
+        for (0..n) |i| {
+            if (n > 512 and i >= 128 and i < n - 128 and i % 127 != 0) continue;
+            right[i] ^= 0x80;
+            try std.testing.expect(!sameBytes(left, right));
+            right[i] ^= 0x80;
         }
     }
 }
