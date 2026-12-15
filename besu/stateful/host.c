@@ -45,13 +45,40 @@ static uint64_t (*memory_limit)(void);
 #define BESU_FAST_DEPTH_SHIFT 40
 #define BESU_FAST_DEPTH_MASK 0xfffULL
 #define BESU_FAST_READONLY_BIT (1ULL << 52)
+#define BESU_FAST_HDR_DIRTY_BIT (1ULL << 53)
 
+#define BESU_RES_FAST_GAS_MASK 0x3ffffffULL
+#define BESU_RES_FAST_OUTLEN_SHIFT 26
+#define BESU_RES_FAST_WB_SHIFT 41
+#define BESU_RES_FAST_WB1_CODE 127ULL
+#define BESU_RES_FAST_CACHE_SHIFT 48
+#define BESU_RES_SLOW_BIT (1ULL << 63)
 #define BESU_RES_WB_SHIFT 8
 #define BESU_RES_REFUND_BIT (1ULL << 16)
 #define BESU_RES_LARGE_OUT_BIT (1ULL << 17)
 #define BESU_RES_CACHE_ERR_BIT (1ULL << 18)
 #define BESU_RES_CACHE_SHIFT 19
+#define BESU_RES_JAVA_ERR_BIT (1ULL << 21)
 #define BESU_RES_OUTLEN_SHIFT 24
+#define BESU_LOADWB_PACKED_BIT (1ULL << 62)
+#define BESU_LOADWB_VAL_MASK ((1ULL << 60) - 1ULL)
+
+static inline uint64_t be64_load(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return __builtin_bswap64(v);
+#else
+    return v;
+#endif
+}
+
+static inline void be64_store(uint8_t *p, uint64_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    memcpy(p, &v, 8);
+}
 
 typedef evmc_address A;
 typedef evmc_bytes32 W;
@@ -68,13 +95,22 @@ typedef struct evmc_host_context {
     uint8_t *wb;
     unsigned char *context;
     size_t context_len;
+    const A *recipient;
     int wb_pending;
+    int java_error;
+    int last_wb_valid;
+    uint8_t last_wb_key[32];
+    uint8_t last_wb_cur[32];
     A hint_addr;
     size_t hint_len;
     uint8_t hint_code23[23];
     uint8_t hint_state;
     uint8_t call_out[BESU_CHILD_INLINE_OUT];
 } H;
+
+static inline int host_failed(const H *h) {
+    return __builtin_expect(h->error != NULL || h->java_error != 0, 0);
+}
 
 typedef struct {
     W price;
@@ -92,6 +128,7 @@ static pthread_mutex_t jni_mu = PTHREAD_MUTEX_INITIALIZER;
 static int jni_ready;
 static jclass cls_ise;
 static jmethodID mid_dispatch_io;
+static jmethodID mid_load_wb;
 static jmethodID mid_emit_log_large;
 static jmethodID mid_child;
 
@@ -102,6 +139,7 @@ static void init_jni_ids(JNIEnv *e, jobject obj) {
         jclass cls = (*e)->GetObjectClass(e, obj);
         if (!cls) abort();
         mid_dispatch_io = (*e)->GetMethodID(e, cls, "dispatchIO", "(IIJ)J");
+        mid_load_wb = (*e)->GetMethodID(e, cls, "loadWb", "(J)J");
         mid_emit_log_large = (*e)->GetMethodID(e, cls, "emitLogLarge", "([BII)V");
         mid_child = (*e)->GetMethodID(e, cls, "childCall", "([BIJI)[B");
         (*e)->DeleteLocalRef(e, cls);
@@ -109,7 +147,7 @@ static void init_jni_ids(JNIEnv *e, jobject obj) {
         if (!ise) abort();
         cls_ise = (*e)->NewGlobalRef(e, ise);
         (*e)->DeleteLocalRef(e, ise);
-        if (!mid_dispatch_io || !mid_emit_log_large || !mid_child || !cls_ise) abort();
+        if (!mid_dispatch_io || !mid_load_wb || !mid_emit_log_large || !mid_child || !cls_ise) abort();
         __atomic_store_n(&jni_ready, 1, __ATOMIC_RELEASE);
     }
     if (pthread_mutex_unlock(&jni_mu)) abort();
@@ -132,7 +170,7 @@ static jbyteArray array(JNIEnv *e, const void *data, size_t n) {
 
 static jlong call_io(H *h, int op, jint arg1, jlong arg2) {
     JNIEnv *e = h->env;
-    if (h->error) return -1;
+    if (host_failed(h)) return -1;
     jlong res = (*e)->CallLongMethod(e, h->host, mid_dispatch_io, (jint)op, arg1, arg2);
     if ((*e)->ExceptionCheck(e)) {
         fail(h, "host callback");
@@ -143,67 +181,68 @@ static jlong call_io(H *h, int op, jint arg1, jlong arg2) {
 
 static int flush_wb_c(H *h) {
     if (h->wb_pending <= 0) return 1;
-    if (h->error) {
+    h->last_wb_valid = 0;
+    if (host_failed(h)) {
         h->wb_pending = 0;
         return 0;
     }
     int count = h->wb_pending;
     h->wb_pending = 0;
     jlong ok = call_io(h, 17, (jint)count, 0);
-    return ok == 1 && !h->error;
+    return ok == 1 && !host_failed(h);
 }
 
 static int batching;
 
 static bool exists(H *h, const A *a) {
-    if (h->error || !flush_wb_c(h)) return false;
+    if (host_failed(h) || !flush_wb_c(h)) return false;
     memcpy(h->io, a, 20);
     return call_io(h, 0, 0, 0) == 1;
 }
 static W load(H *h, const A *a, const W *k) {
     if (batching) abort();
     W b = {0};
-    if (h->error || !flush_wb_c(h)) return b;
+    if (host_failed(h) || !flush_wb_c(h)) return b;
     memcpy(h->io, a, 20);
     memcpy(h->io + 20, k, 32);
-    if (call_io(h, 1, 0, 0) == 0 && !h->error) memcpy(&b, h->io, 32);
+    if (call_io(h, 1, 0, 0) == 0 && !host_failed(h)) memcpy(&b, h->io, 32);
     return b;
 }
 static int store(H *h, const A *a, const W *k, const W *v) {
     if (batching) abort();
-    if (h->error || !flush_wb_c(h)) return 0;
+    if (host_failed(h) || !flush_wb_c(h)) return 0;
     memcpy(h->io, a, 20);
     memcpy(h->io + 20, k, 32);
     memcpy(h->io + 52, v, 32);
     jlong st = call_io(h, 2, 0, 0);
-    return (st >= 0 && st <= 8 && !h->error) ? (int)st : 0;
+    return (st >= 0 && st <= 8 && !host_failed(h)) ? (int)st : 0;
 }
 static W balance(H *h, const A *a) {
     W b = {0};
-    if (h->error || !flush_wb_c(h)) return b;
+    if (host_failed(h) || !flush_wb_c(h)) return b;
     memcpy(h->io, a, 20);
-    if (call_io(h, 3, 0, 0) == 0 && !h->error) memcpy(&b, h->io, 32);
+    if (call_io(h, 3, 0, 0) == 0 && !host_failed(h)) memcpy(&b, h->io, 32);
     return b;
 }
 static size_t codesize(H *h, const A *a) {
-    if (h->error) return 0;
+    if (host_failed(h)) return 0;
     if (h->hint_state != 0 && memcmp(&h->hint_addr, a, 20) == 0) {
         return h->hint_len;
     }
     if (!flush_wb_c(h)) return 0;
     memcpy(h->io, a, 20);
     jlong n = call_io(h, 4, 0, 0);
-    return (n > 0 && !h->error) ? (size_t)n : 0;
+    return (n > 0 && !host_failed(h)) ? (size_t)n : 0;
 }
 static W codehash(H *h, const A *a) {
     W b = {0};
-    if (h->error || !flush_wb_c(h)) return b;
+    if (host_failed(h) || !flush_wb_c(h)) return b;
     memcpy(h->io, a, 20);
-    if (call_io(h, 5, 0, 0) == 0 && !h->error) memcpy(&b, h->io, 32);
+    if (call_io(h, 5, 0, 0) == 0 && !host_failed(h)) memcpy(&b, h->io, 32);
     return b;
 }
 static size_t copycode(H *h, const A *a, size_t off, uint8_t *out, size_t n) {
-    if (h->error || off > INT32_MAX || !n) return 0;
+    if (host_failed(h) || off > INT32_MAX || !n) return 0;
     if (h->hint_state == 2 && off == 0 && n == 23 && memcmp(&h->hint_addr, a, 20) == 0) {
         memcpy(out, h->hint_code23, 23);
         return 23;
@@ -215,7 +254,7 @@ static size_t copycode(H *h, const A *a, size_t off, uint8_t *out, size_t n) {
         size_t chunk = rem > BESU_IO_MIN_CAP ? BESU_IO_MIN_CAP : rem;
         memcpy(h->io, a, 20);
         jlong copied = call_io(h, 6, (jint)chunk, (jlong)off);
-        if (h->error || copied <= 0) break;
+        if (host_failed(h) || copied <= 0) break;
         if ((size_t)copied > chunk) {
             fail(h, "copycode overflow");
             break;
@@ -229,7 +268,8 @@ static size_t copycode(H *h, const A *a, size_t off, uint8_t *out, size_t n) {
 }
 static bool destroy(H *h, const A *a, const A *b) {
     h->hint_state = 0;
-    if (h->error || !flush_wb_c(h)) return false;
+    h->last_wb_valid = 0;
+    if (host_failed(h) || !flush_wb_c(h)) return false;
     memcpy(h->io, a, 20);
     memcpy(h->io + 20, b, 20);
     return call_io(h, 7, 0, 0) == 1;
@@ -246,18 +286,19 @@ static Tx context(H *h) {
 }
 static W blockhash(H *h, int64_t n) {
     W b = {0};
-    if (h->error || !flush_wb_c(h)) return b;
-    if (call_io(h, 10, 0, (jlong)n) == 0 && !h->error) memcpy(&b, h->io, 32);
+    if (host_failed(h) || !flush_wb_c(h)) return b;
+    if (call_io(h, 10, 0, (jlong)n) == 0 && !host_failed(h)) memcpy(&b, h->io, 32);
     return b;
 }
 static void emit(H *h, const A *a, const uint8_t *d, size_t n, const W *t, size_t count) {
-    if (h->error) return;
+    if (host_failed(h)) return;
     if (count > 4) {
         fail(h, "log topic count");
         return;
     }
     int wb_n = h->wb_pending;
     h->wb_pending = 0;
+    if (wb_n > 0) h->last_wb_valid = 0;
     memcpy(h->io, a, 20);
     if (count) memcpy(h->io + 20, t, count * 32);
     if (n <= BESU_INLINE_LOG_DATA) {
@@ -278,10 +319,10 @@ done:
     if (data) (*e)->DeleteLocalRef(e, data);
 }
 static int access_account(H *h, const A *a) {
-    if (h->error || !flush_wb_c(h)) return 0;
+    if (host_failed(h) || !flush_wb_c(h)) return 0;
     memcpy(h->io, a, 20);
     jlong res = call_io(h, 12, 0, 0);
-    if (h->error || res < 0) return 0;
+    if (host_failed(h) || res < 0) return 0;
     uint64_t u = (uint64_t)res;
     uint8_t hs = (uint8_t)((u >> 1) & 3u);
     if (hs != 0) {
@@ -296,21 +337,21 @@ static int access_account(H *h, const A *a) {
 }
 static int access_storage(H *h, const A *a, const W *k) {
     if (batching) abort();
-    if (h->error || !flush_wb_c(h)) return 0;
+    if (host_failed(h) || !flush_wb_c(h)) return 0;
     memcpy(h->io, a, 20);
     memcpy(h->io + 20, k, 32);
     return call_io(h, 13, 0, 0) == 1;
 }
 static W tload(H *h, const A *a, const W *k) {
     W b = {0};
-    if (h->error || !flush_wb_c(h)) return b;
+    if (host_failed(h) || !flush_wb_c(h)) return b;
     memcpy(h->io, a, 20);
     memcpy(h->io + 20, k, 32);
-    if (call_io(h, 14, 0, 0) == 0 && !h->error) memcpy(&b, h->io, 32);
+    if (call_io(h, 14, 0, 0) == 0 && !host_failed(h)) memcpy(&b, h->io, 32);
     return b;
 }
 static void tstore(H *h, const A *a, const W *k, const W *v) {
-    if (h->error || !flush_wb_c(h)) return;
+    if (host_failed(h) || !flush_wb_c(h)) return;
     memcpy(h->io, a, 20);
     memcpy(h->io + 20, k, 32);
     memcpy(h->io + 52, v, 32);
@@ -321,9 +362,11 @@ static R child(H *h, const M *m) {
     R r = {.status_code = EVMC_INTERNAL_ERROR};
     JNIEnv *e = h->env;
     h->hint_state = 0;
-    if (h->error) return r;
+    h->last_wb_valid = 0;
+    if (host_failed(h)) return r;
     int wb_n = h->wb_pending;
     h->wb_pending = 0;
+    if (wb_n > 0) h->last_wb_valid = 0;
 
     uint8_t *p = h->io;
     memcpy(p, &m->recipient, 20); p += 20;
@@ -439,19 +482,59 @@ static int (*wb_stats)(struct evmc_vm *, WB *);
 
 static int load_wb(void *raw, const uint8_t *a, const uint8_t *k, uint8_t *original, uint8_t *current) {
     H *h = raw;
-    if (h->error || !flush_wb_c(h)) return -1;
-    memcpy(h->io, a, 20);
-    memcpy(h->io + 20, k, 32);
-    jlong warm = call_io(h, 16, 0, 0);
-    if (h->error || warm < 0 || warm > 1) return -1;
-    memcpy(original, h->io, 32);
-    memcpy(current, h->io + 32, 32);
-    return (int)warm;
+    if (host_failed(h) || !flush_wb_c(h)) return -1;
+    if (__builtin_expect(memcmp(a, h->recipient, 20) != 0, 0)) {
+        fail(h, "Incorrect storage context");
+        return -1;
+    }
+    uint64_t k0, k1, k2;
+    memcpy(&k0, k, 8);
+    memcpy(&k1, k + 8, 8);
+    memcpy(&k2, k + 16, 8);
+    jlong small_key = -1;
+    if (__builtin_expect((k0 | k1 | k2) == 0, 1)) {
+        uint64_t lo = be64_load(k + 24);
+        if (__builtin_expect((lo >> 63) == 0, 1)) small_key = (jlong)lo;
+    }
+    if (__builtin_expect(small_key < 0, 0)) {
+        memcpy(h->io, k, 32);
+    }
+    JNIEnv *e = h->env;
+    jvalue arg;
+    arg.j = small_key;
+    jlong res = (*e)->CallLongMethodA(e, h->host, mid_load_wb, &arg);
+    if (__builtin_expect((res & (jlong)BESU_LOADWB_PACKED_BIT) != 0 && res > 0, 1)) {
+        memset(original, 0, 32);
+        memset(current, 0, 32);
+        uint64_t val = ((uint64_t)res >> 2) & BESU_LOADWB_VAL_MASK;
+        if (val != 0) {
+            be64_store(current + 24, val);
+            if ((res & 2) != 0) be64_store(original + 24, val);
+        }
+        memcpy(h->last_wb_key, k, 32);
+        memcpy(h->last_wb_cur, current, 32);
+        h->last_wb_valid = 1;
+        return (int)(res & 1);
+    }
+    if (__builtin_expect(res == 1 || res == 2, 1)) {
+        memcpy(original, h->io, 32);
+        memcpy(current, h->io + 32, 32);
+        memcpy(h->last_wb_key, k, 32);
+        memcpy(h->last_wb_cur, current, 32);
+        h->last_wb_valid = 1;
+        return (int)(res - 1);
+    }
+    if ((*e)->ExceptionCheck(e)) {
+        fail(h, "load_wb callback");
+    } else {
+        h->java_error = 1;
+    }
+    return -1;
 }
 
 static int apply_wb(void *raw, const uint8_t *a, const uint8_t *records, size_t count) {
     H *h = raw;
-    if (h->error || !count || count > 64) return 0;
+    if (host_failed(h) || !count || count > 64) return 0;
     if (h->wb_pending > 0 && !flush_wb_c(h)) return 0;
     memcpy(h->wb, a, 20);
     memcpy(h->wb + 20, records, 96 * count);
@@ -483,8 +566,19 @@ typedef struct {
     uint8_t *large_out;
     size_t large_out_len;
 } CodeSlabPool;
+typedef struct {
+    struct evmc_vm *active_vm;
+    uint8_t *arena;
+    size_t arena_cap;
+    size_t active_tx_len;
+    int cache_state;
+    int root_m_valid;
+    uint64_t root_calls;
+    CodeSlabPool *slab_pool;
+    M root_m;
+} ThreadState;
 static pthread_key_t slab_key;
-static _Thread_local CodeSlabPool *tls_slab_pool;
+static _Thread_local ThreadState tls;
 static void free_code_slabs(void *p) {
     CodeSlabPool *pool = p;
     if (!pool) return;
@@ -492,18 +586,18 @@ static void free_code_slabs(void *p) {
     free(pool->large_out);
     free(pool);
 }
-static inline CodeSlabPool *thread_slab_pool(void) {
-    CodeSlabPool *pool = tls_slab_pool;
+static inline CodeSlabPool *thread_slab_pool(ThreadState *t) {
+    CodeSlabPool *pool = t->slab_pool;
     if (__builtin_expect(!pool, 0)) {
         pool = calloc(1, sizeof *pool);
         if (!pool || pthread_setspecific(slab_key, pool)) abort();
-        tls_slab_pool = pool;
+        t->slab_pool = pool;
     }
     return pool;
 }
-static inline uint8_t *borrow_code_slab(size_t n, int *from_pool) {
+static inline uint8_t *borrow_code_slab(ThreadState *t, size_t n, int *from_pool) {
     if (__builtin_expect(n <= BESU_CODE_SLAB_CAP, 1)) {
-        CodeSlabPool *pool = thread_slab_pool();
+        CodeSlabPool *pool = thread_slab_pool(t);
         if (__builtin_expect(pool->in_use < BESU_CODE_SLAB_DEPTH, 1)) {
             int idx = pool->in_use++;
             uint8_t *slab = pool->slabs[idx];
@@ -521,10 +615,10 @@ static inline uint8_t *borrow_code_slab(size_t n, int *from_pool) {
     if (!buf) abort();
     return buf;
 }
-static inline void return_code_slab(uint8_t *buf, int from_pool) {
+static inline void return_code_slab(ThreadState *t, uint8_t *buf, int from_pool) {
     if (!buf) return;
     if (__builtin_expect(from_pool, 1)) {
-        CodeSlabPool *pool = tls_slab_pool;
+        CodeSlabPool *pool = t->slab_pool;
         if (!pool || pool->in_use <= 0) abort();
         pool->in_use--;
     } else {
@@ -542,15 +636,9 @@ static WB wb_base;
 static int tuned;
 static int osaka_only;
 static pthread_mutex_t vm_pool_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct evmc_vm *hot_vm;
-static struct evmc_vm *vm_pool[BESU_VM_POOL_MAX];
+static _Alignas(128) struct evmc_vm *hot_vm;
+static _Alignas(128) struct evmc_vm *vm_pool[BESU_VM_POOL_MAX];
 static size_t vm_pool_len;
-static _Thread_local struct evmc_vm *active_vm;
-static _Thread_local uint8_t *tls_arena;
-static _Thread_local size_t tls_arena_cap;
-static _Thread_local int tls_cache_state;
-static _Thread_local uint64_t tls_root_calls;
-static _Thread_local size_t active_tx_len;
 
 static void delta(const Stats *after, const Stats *before, jlong *d) {
     d[0] = (jlong)(after->native_frames - before->native_frames);
@@ -642,9 +730,8 @@ static void *cold_vm_thread(void *arg) {
     return create_verified_vm();
 }
 
-static inline struct evmc_vm *checkout_vm(void) {
-    struct evmc_vm *vm = __atomic_exchange_n(&hot_vm, NULL, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(vm != NULL, 1)) return vm;
+static __attribute__((noinline)) struct evmc_vm *checkout_vm_slow(void) {
+    struct evmc_vm *vm = NULL;
     if (pthread_mutex_lock(&vm_pool_mu)) abort();
     if (vm_pool_len > 0) vm = vm_pool[--vm_pool_len];
     if (pthread_mutex_unlock(&vm_pool_mu)) abort();
@@ -660,6 +747,22 @@ static inline struct evmc_vm *checkout_vm(void) {
     return (struct evmc_vm *)created;
 }
 
+static inline struct evmc_vm *checkout_vm(void) {
+    struct evmc_vm *vm = __atomic_exchange_n(&hot_vm, NULL, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(vm != NULL, 1)) return vm;
+    return checkout_vm_slow();
+}
+
+static __attribute__((noinline)) void checkin_vm_slow(struct evmc_vm *vm) {
+    if (pthread_mutex_lock(&vm_pool_mu)) abort();
+    if (vm_pool_len < BESU_VM_POOL_MAX) {
+        vm_pool[vm_pool_len++] = vm;
+        vm = NULL;
+    }
+    if (pthread_mutex_unlock(&vm_pool_mu)) abort();
+    if (vm) vm->destroy(vm);
+}
+
 static inline void checkin_vm(struct evmc_vm *vm) {
     if (!vm) return;
     struct evmc_vm *expected = NULL;
@@ -668,13 +771,7 @@ static inline void checkin_vm(struct evmc_vm *vm) {
             1)) {
         return;
     }
-    if (pthread_mutex_lock(&vm_pool_mu)) abort();
-    if (vm_pool_len < BESU_VM_POOL_MAX) {
-        vm_pool[vm_pool_len++] = vm;
-        vm = NULL;
-    }
-    if (pthread_mutex_unlock(&vm_pool_mu)) abort();
-    if (vm) vm->destroy(vm);
+    checkin_vm_slow(vm);
 }
 
 static void __attribute__((destructor)) destroy_vm_pool(void) {
@@ -690,26 +787,26 @@ static void __attribute__((destructor)) destroy_vm_pool(void) {
     for (size_t i = 0; i < n; i++) local[i]->destroy(local[i]);
 }
 
-static inline int sample_timed_cache_state(void) {
-    int cs = tls_cache_state;
-    uint64_t rc = tls_root_calls++;
+static inline int sample_timed_cache_state(ThreadState *t) {
+    int cs = t->cache_state;
+    uint64_t rc = t->root_calls++;
     if (__builtin_expect(cs < 2 && (rc < 4 || (rc & 1023u) == 0), 0)) {
         cs = cache_state();
-        if (cs >= 0) tls_cache_state = cs;
+        if (cs >= 0) t->cache_state = cs;
     }
     return cs;
 }
 
-static inline void release_root_state(void) {
-    struct evmc_vm *done_vm = active_vm;
-    active_vm = NULL;
-    active_tx_len = 0;
+static inline void release_root_state(ThreadState *t) {
+    struct evmc_vm *done_vm = t->active_vm;
+    t->active_vm = NULL;
+    t->active_tx_len = 0;
     checkin_vm(done_vm);
 }
 
 JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(JNIEnv *e, jobject obj) {
     (void)obj;
-    CodeSlabPool *pool = tls_slab_pool;
+    CodeSlabPool *pool = tls.slab_pool;
     if (!pool || !pool->large_out || !pool->large_out_len) abort();
     uint8_t *buf = pool->large_out;
     size_t len = pool->large_out_len;
@@ -719,6 +816,71 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_takeLargeOut
     free(buf);
     if (!out) abort();
     return out;
+}
+
+static __attribute__((noinline)) void load_root_hdr0(M *m, const uint8_t *hdr0) {
+    m->kind = EVMC_CALL;
+    m->depth = 0;
+    memset(&m->create2_salt, 0, sizeof m->create2_salt);
+    m->code = NULL;
+    m->code_size = 0;
+    memcpy(&m->recipient, hdr0, 20);
+    memcpy(&m->sender, hdr0 + 20, 20);
+    memcpy(&m->code_address, hdr0 + 40, 20);
+    memcpy(&m->value, hdr0 + 60, 32);
+}
+
+static __attribute__((noinline)) R execute_fast_complex(
+    ThreadState *t, struct evmc_vm *vm, H *h, int rev, int depth, int readonly,
+    jlong gas, size_t code_n, size_t in_n, uint8_t *io, uint8_t *code0) {
+    uint8_t input_stack[BESU_INLINE_INPUT];
+    uint8_t *input_heap = NULL;
+    int code_from_pool = 0;
+    uint8_t *c = NULL;
+    M m_child;
+    M *m_ptr;
+    if (depth == 0) {
+        m_ptr = &t->root_m;
+        m_ptr->flags = readonly ? EVMC_STATIC : 0;
+        m_ptr->gas = gas;
+        m_ptr->input_size = in_n;
+        uint8_t *dst = in_n <= BESU_INLINE_INPUT ? input_stack : (input_heap = malloc(in_n));
+        if (!dst) abort();
+        memcpy(dst, io, in_n);
+        m_ptr->input_data = dst;
+        c = code_n > 0 ? code0 : NULL;
+    } else {
+        m_child.kind = EVMC_CALL;
+        m_child.flags = readonly ? EVMC_STATIC : 0;
+        m_child.depth = depth;
+        m_child.gas = gas;
+        m_child.input_data = NULL;
+        m_child.input_size = 0;
+        memset(&m_child.create2_salt, 0, sizeof m_child.create2_salt);
+        m_child.code = NULL;
+        m_child.code_size = 0;
+        memcpy(&m_child.recipient, io, 20);
+        memcpy(&m_child.sender, io + 20, 20);
+        memcpy(&m_child.code_address, io + 40, 20);
+        memcpy(&m_child.value, io + 60, 32);
+        if (in_n > 0) {
+            m_child.input_size = in_n;
+            uint8_t *dst = in_n <= BESU_INLINE_INPUT ? input_stack : (input_heap = malloc(in_n));
+            if (!dst) abort();
+            memcpy(dst, io + 92, in_n);
+            m_child.input_data = dst;
+        }
+        if (code_n > 0) {
+            c = borrow_code_slab(t, code_n, &code_from_pool);
+            memcpy(c, io + 92 + in_n, code_n);
+        }
+        m_ptr = &m_child;
+    }
+    h->recipient = &m_ptr->recipient;
+    R r = vm->execute(vm, &host, h, (enum evmc_revision)rev, m_ptr, c, code_n);
+    if (depth != 0) return_code_slab(t, c, code_from_pool);
+    if (input_heap != NULL) free(input_heap);
+    return r;
 }
 
 JNIEXPORT jlong JNICALL Java_org_hyperledger_besu_evm_FullHost_executeFast(
@@ -734,7 +896,8 @@ JNIEXPORT jlong JNICALL Java_org_hyperledger_besu_evm_FullHost_executeFast(
     if (__builtin_expect(depth < 0 || depth > 1024 || in_n > BESU_INLINE_EXEC_IN || code_n > BESU_INLINE_CODE, 0))
         abort();
 
-    uint8_t *io = tls_arena;
+    ThreadState *t = &tls;
+    uint8_t *io = t->arena;
     if (__builtin_expect(!io, 0)) abort();
     uint8_t *wb = io + BESU_IO_MIN_CAP;
     uint8_t *hdr0 = wb + BESU_WB_MIN_CAP;
@@ -743,15 +906,19 @@ JNIEXPORT jlong JNICALL Java_org_hyperledger_besu_evm_FullHost_executeFast(
     size_t ctx_len;
 
     if (__builtin_expect(depth == 0, 1)) {
-        if (__builtin_expect(tls_arena_cap < BESU_ARENA_FIXED + 224 || active_vm != NULL, 0))
+        if (__builtin_expect(t->arena_cap < BESU_ARENA_FIXED + 224 || t->active_vm != NULL, 0))
             abort();
         ctx_len = 224;
-        active_tx_len = 224;
-        active_vm = checkout_vm();
+        t->active_tx_len = 224;
+        t->active_vm = checkout_vm();
+        if (__builtin_expect(!t->root_m_valid || (meta & BESU_FAST_HDR_DIRTY_BIT) != 0, 0)) {
+            load_root_hdr0(&t->root_m, hdr0);
+            t->root_m_valid = 1;
+        }
     } else {
-        if (__builtin_expect(!active_vm || active_tx_len < 224, 0))
+        if (__builtin_expect(!t->active_vm || t->active_tx_len < 224, 0))
             abort();
-        ctx_len = active_tx_len;
+        ctx_len = t->active_tx_len;
     }
 
     H h;
@@ -763,90 +930,103 @@ JNIEXPORT jlong JNICALL Java_org_hyperledger_besu_evm_FullHost_executeFast(
     h.context = ctx;
     h.context_len = ctx_len;
     h.wb_pending = 0;
+    h.java_error = 0;
+    h.last_wb_valid = 0;
     h.hint_len = 0;
     h.hint_state = 0;
-    struct evmc_vm *vm = active_vm;
+    struct evmc_vm *vm = t->active_vm;
 
-    M m;
-    m.kind = EVMC_CALL;
-    m.flags = readonly ? EVMC_STATIC : 0;
-    m.depth = depth;
-    m.gas = gas;
-    m.input_data = NULL;
-    m.input_size = 0;
-    memset(&m.create2_salt, 0, sizeof m.create2_salt);
-    m.code = NULL;
-    m.code_size = 0;
-
-    uint8_t input_stack[BESU_INLINE_INPUT];
-    uint8_t *input_heap = NULL;
-    int code_from_pool = 0;
-    uint8_t *c = NULL;
-
-    if (__builtin_expect(depth == 0, 1)) {
-        memcpy(&m.recipient, hdr0, 20);
-        memcpy(&m.sender, hdr0 + 20, 20);
-        memcpy(&m.code_address, hdr0 + 40, 20);
-        memcpy(&m.value, hdr0 + 60, 32);
-        if (__builtin_expect(in_n > 0, 0)) {
-            m.input_size = in_n;
-            uint8_t *dst = in_n <= BESU_INLINE_INPUT ? input_stack : (input_heap = malloc(in_n));
-            if (!dst) abort();
-            memcpy(dst, io, in_n);
-            m.input_data = dst;
-        }
-        c = code_n > 0 ? code0 : NULL;
+    R r;
+    if (__builtin_expect(depth == 0 && in_n == 0, 1)) {
+        M *rm = &t->root_m;
+        rm->flags = readonly ? EVMC_STATIC : 0;
+        rm->gas = gas;
+        rm->input_data = NULL;
+        rm->input_size = 0;
+        h.recipient = &rm->recipient;
+        r = vm->execute(vm, &host, &h, (enum evmc_revision)rev, rm, code_n > 0 ? code0 : NULL, code_n);
     } else {
-        memcpy(&m.recipient, io, 20);
-        memcpy(&m.sender, io + 20, 20);
-        memcpy(&m.code_address, io + 40, 20);
-        memcpy(&m.value, io + 60, 32);
-        if (in_n > 0) {
-            m.input_size = in_n;
-            uint8_t *dst = in_n <= BESU_INLINE_INPUT ? input_stack : (input_heap = malloc(in_n));
-            if (!dst) abort();
-            memcpy(dst, io + 92, in_n);
-            m.input_data = dst;
-        }
-        if (code_n > 0) {
-            c = borrow_code_slab(code_n, &code_from_pool);
-            memcpy(c, io + 92 + in_n, code_n);
-        }
+        r = execute_fast_complex(t, vm, &h, rev, depth, readonly, gas, code_n, in_n, io, code0);
     }
 
-    R r = vm->execute(vm, &host, &h, (enum evmc_revision)rev, &m, c, code_n);
-
-    if (__builtin_expect(depth != 0, 0)) return_code_slab(c, code_from_pool);
-    if (__builtin_expect(input_heap != NULL, 0)) free(input_heap);
-
-    if (__builtin_expect(h.error != NULL, 0)) {
+    if (__builtin_expect(h.error != NULL || h.java_error != 0, 0)) {
         if (r.release) r.release(&r);
-        if (depth == 0) release_root_state();
-        (*e)->Throw(e, h.error);
-        return 0;
+        if (depth == 0) release_root_state(t);
+        if (h.error) {
+            (*e)->Throw(e, h.error);
+            return 0;
+        }
+        return (jlong)(BESU_RES_SLOW_BIT | BESU_RES_JAVA_ERR_BIT);
     }
 
     int64_t f_left = r.gas_left;
     int64_t f_refund = r.gas_refund;
-    int cs = depth == 0 ? sample_timed_cache_state() : 0;
+    int cs = depth == 0 ? sample_timed_cache_state(t) : 0;
     int wb_pending = h.wb_pending;
     h.wb_pending = 0;
 
-    memcpy(io, &f_left, 8);
-    if (__builtin_expect(f_refund != 0, 0)) memcpy(io + 8, &f_refund, 8);
+    if (__builtin_expect(r.status_code == EVMC_SUCCESS && f_refund == 0 && cs >= 0 &&
+                         f_left >= 0 && f_left <= gas &&
+                         (uint64_t)(gas - f_left) <= BESU_RES_FAST_GAS_MASK &&
+                         r.output_size <= BESU_INLINE_OUT && wb_pending >= 0 && wb_pending <= 64, 1)) {
+        uint64_t wb_code = (uint64_t)(uint32_t)wb_pending;
+        if (wb_pending == 1 && h.last_wb_valid &&
+            memcmp(wb, h.recipient, 20) == 0 &&
+            memcmp(wb + 20, h.last_wb_key, 32) == 0 &&
+            memcmp(wb + 52, h.last_wb_cur, 32) == 0) {
+            uint64_t n0, n1, n2;
+            memcpy(&n0, wb + 84, 8);
+            memcpy(&n1, wb + 92, 8);
+            memcpy(&n2, wb + 100, 8);
+            if ((n0 | n1 | n2) == 0) {
+                uint64_t nlo = be64_load(wb + 108);
+                if ((nlo >> 63) == 0) {
+                    int64_t nv = (int64_t)nlo;
+                    memcpy(io, &nv, 8);
+                    wb_code = BESU_RES_FAST_WB1_CODE;
+                }
+            }
+        }
+        if (r.output_size > 0) {
+            if (__builtin_expect(r.output_size == 32, 1)) {
+                uint64_t w0, w1, w2, w3;
+                memcpy(&w0, r.output_data, 8);
+                memcpy(&w1, r.output_data + 8, 8);
+                memcpy(&w2, r.output_data + 16, 8);
+                memcpy(&w3, r.output_data + 24, 8);
+                memcpy(io + 16, &w0, 8);
+                memcpy(io + 24, &w1, 8);
+                memcpy(io + 32, &w2, 8);
+                memcpy(io + 40, &w3, 8);
+            } else {
+                memcpy(io + 16, r.output_data, r.output_size);
+            }
+        }
+        if (r.release) r.release(&r);
+        if (depth == 0) release_root_state(t);
+        uint64_t fast = ((uint64_t)(gas - f_left))
+                      | ((uint64_t)r.output_size << BESU_RES_FAST_OUTLEN_SHIFT)
+                      | (wb_code << BESU_RES_FAST_WB_SHIFT)
+                      | ((uint64_t)(cs & 3) << BESU_RES_FAST_CACHE_SHIFT);
+        return (jlong)fast;
+    }
 
-    uint64_t res = ((uint64_t)(uint8_t)r.status_code)
+    memcpy(io, &f_left, 8);
+    if (f_refund != 0) memcpy(io + 8, &f_refund, 8);
+
+    uint64_t res = BESU_RES_SLOW_BIT
+                 | ((uint64_t)(uint8_t)r.status_code)
                  | ((uint64_t)(uint8_t)wb_pending << BESU_RES_WB_SHIFT)
                  | (f_refund != 0 ? BESU_RES_REFUND_BIT : 0ULL)
-                 | (cs < 0 ? BESU_RES_CACHE_ERR_BIT : ((uint64_t)(cs & 3) << BESU_RES_CACHE_SHIFT))
-                 | ((uint64_t)(uint32_t)r.output_size << BESU_RES_OUTLEN_SHIFT);
+                 | (cs < 0 ? BESU_RES_CACHE_ERR_BIT : ((uint64_t)(cs & 3) << BESU_RES_CACHE_SHIFT));
 
     if (r.output_size > 0) {
-        if (__builtin_expect(r.output_size <= BESU_INLINE_OUT, 1)) {
+        if (r.output_size > INT32_MAX) abort();
+        res |= ((uint64_t)(uint32_t)r.output_size << BESU_RES_OUTLEN_SHIFT);
+        if (r.output_size <= BESU_INLINE_OUT) {
             memcpy(io + 16, r.output_data, r.output_size);
         } else {
-            if (r.output_size > INT32_MAX) abort();
-            CodeSlabPool *pool = thread_slab_pool();
+            CodeSlabPool *pool = thread_slab_pool(t);
             if (pool->large_out) abort();
             uint8_t *copy = malloc(r.output_size);
             if (!copy) abort();
@@ -857,7 +1037,7 @@ JNIEXPORT jlong JNICALL Java_org_hyperledger_besu_evm_FullHost_executeFast(
         }
     }
     if (r.release) r.release(&r);
-    if (depth == 0) release_root_state();
+    if (depth == 0) release_root_state(t);
     return (jlong)res;
 }
 
@@ -873,6 +1053,7 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
     if (osaka_only ? (rev != EVMC_OSAKA) : (rev < EVMC_CANCUN || rev > EVMC_OSAKA)) abort();
     if (depth < 0 || depth > 1024) abort();
 
+    ThreadState *t = &tls;
     uint8_t *io;
     uint8_t *wb;
     unsigned char *ctx;
@@ -884,24 +1065,25 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
             io = (uint8_t *)(*e)->GetDirectBufferAddress(e, arena);
             jlong capacity = (*e)->GetDirectBufferCapacity(e, arena);
             if (!io || capacity < (jlong)required) abort();
-            tls_arena = io;
-            tls_arena_cap = (size_t)capacity;
+            t->arena = io;
+            t->arena_cap = (size_t)capacity;
+            t->root_m_valid = 0;
         } else {
-            if (!tls_arena || tls_arena_cap < required) abort();
-            io = tls_arena;
+            if (!t->arena || t->arena_cap < required) abort();
+            io = t->arena;
         }
         wb = io + BESU_IO_MIN_CAP;
         ctx = io + BESU_ARENA_FIXED;
         ctx_len = (size_t)txLen;
-        if (active_vm) abort();
-        active_tx_len = ctx_len;
-        active_vm = checkout_vm();
+        if (t->active_vm) abort();
+        t->active_tx_len = ctx_len;
+        t->active_vm = checkout_vm();
     } else {
-        if (!active_vm || !tls_arena || active_tx_len < 224) abort();
-        io = tls_arena;
+        if (!t->active_vm || !t->arena || t->active_tx_len < 224) abort();
+        io = t->arena;
         wb = io + BESU_IO_MIN_CAP;
         ctx = io + BESU_ARENA_FIXED;
-        ctx_len = active_tx_len;
+        ctx_len = t->active_tx_len;
     }
 
     H h;
@@ -913,15 +1095,18 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
     h.context = ctx;
     h.context_len = ctx_len;
     h.wb_pending = 0;
+    h.java_error = 0;
+    h.last_wb_valid = 0;
     h.hint_len = 0;
     h.hint_state = 0;
-    struct evmc_vm *vm = active_vm;
+    struct evmc_vm *vm = t->active_vm;
 
     M m = {.kind = EVMC_CALL, .flags = readonly ? EVMC_STATIC : 0, .gas = gas, .depth = depth};
     memcpy(&m.recipient, io, 20);
     memcpy(&m.sender, io + 20, 20);
     memcpy(&m.code_address, io + 40, 20);
     memcpy(&m.value, io + 60, 32);
+    h.recipient = &m.recipient;
 
     uint8_t input_stack[BESU_INLINE_INPUT];
     uint8_t *input_heap = NULL;
@@ -956,13 +1141,13 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
         n = (size_t)inlineCodeLen;
         if (n > BESU_INLINE_CODE) abort();
         if (n > 0) {
-            c = borrow_code_slab(n, &code_from_pool);
+            c = borrow_code_slab(t, n, &code_from_pool);
             memcpy(c, io + 92 + inline_in_off, n);
         }
     } else if (largeCode != NULL) {
         n = (size_t)(*e)->GetArrayLength(e, largeCode);
         if (n > 0) {
-            c = borrow_code_slab(n, &code_from_pool);
+            c = borrow_code_slab(t, n, &code_from_pool);
             (*e)->GetByteArrayRegion(e, largeCode, 0, (jsize)n, (jbyte *)c);
             if ((*e)->ExceptionCheck(e)) abort();
         }
@@ -978,14 +1163,19 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
 
     R r = vm->execute(vm, &host, &h, (enum evmc_revision)rev, &m, c, n);
 
-    return_code_slab(c, code_from_pool);
+    return_code_slab(t, c, code_from_pool);
     if (__builtin_expect(input_heap != NULL, 0)) free(input_heap);
 
     jbyteArray out = NULL;
-    if (h.error) {
+    if (h.error || h.java_error) {
         if (r.release) r.release(&r);
-        if (depth == 0) release_root_state();
-        (*e)->Throw(e, h.error);
+        if (depth == 0) release_root_state(t);
+        if (h.error) {
+            (*e)->Throw(e, h.error);
+            return NULL;
+        }
+        int64_t err_status = -99;
+        memcpy(io, &err_status, 8);
         return NULL;
     }
 
@@ -997,10 +1187,10 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
     if (depth == 0) {
         if (detailed) {
             int cs = cache_state();
-            if (cs >= 0 && cs > tls_cache_state) tls_cache_state = cs;
+            if (cs >= 0 && cs > t->cache_state) t->cache_state = cs;
             f4 = cs;
         } else {
-            f4 = sample_timed_cache_state();
+            f4 = sample_timed_cache_state(t);
         }
     } else {
         f4 = 0;
@@ -1037,6 +1227,6 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
     }
     if (r.release) r.release(&r);
 
-    if (depth == 0) release_root_state();
+    if (depth == 0) release_root_state(t);
     return out;
 }

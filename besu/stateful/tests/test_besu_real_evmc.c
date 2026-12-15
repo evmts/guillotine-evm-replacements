@@ -110,6 +110,8 @@ struct mock_jmethodID { int id; };
 static struct mock_jmethodID g_mid_dispatch = {1};
 static struct mock_jmethodID g_mid_log_large = {2};
 static struct mock_jmethodID g_mid_child = {3};
+static struct mock_jmethodID g_mid_load_wb = {4};
+static int g_load_wb_fail_next = 0;
 
 static pthread_mutex_t g_jni_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_get_object_class_calls;
@@ -195,6 +197,7 @@ static jmethodID jni_GetMethodID(JNIEnv *e, jclass cls, const char *name, const 
     (void)e; (void)cls;
     pthread_mutex_lock(&g_jni_mu); g_get_method_id_calls++; pthread_mutex_unlock(&g_jni_mu);
     if (!strcmp(name, "dispatchIO") && !strcmp(sig, "(IIJ)J")) return &g_mid_dispatch;
+    if (!strcmp(name, "loadWb") && !strcmp(sig, "(J)J")) return &g_mid_load_wb;
     if (!strcmp(name, "emitLogLarge") && !strcmp(sig, "([BII)V")) return &g_mid_log_large;
     if (!strcmp(name, "childCall") && !strcmp(sig, "([BIJI)[B")) return &g_mid_child;
     return NULL;
@@ -289,6 +292,44 @@ static int apply_wb_from_buf(JNIEnv *e, BesuState *s, int count) {
     }
     s->wb_records += (size_t)count;
     return 1;
+}
+
+static jlong jni_CallLongMethodA(JNIEnv *e, jobject obj, jmethodID mid, const jvalue *args) {
+    (void)e;
+    assert(mid == &g_mid_load_wb);
+    if (g_load_wb_fail_next) {
+        g_load_wb_fail_next = 0;
+        return -1;
+    }
+    BesuState *s = ((MockObj *)obj)->data;
+    uint8_t *io = s->io;
+    jlong small_key = args[0].j;
+    uint8_t key32[32];
+    if (small_key >= 0) {
+        memset(key32, 0, 32);
+        uint64_t v = (uint64_t)small_key;
+        for (int i = 31; i >= 24; i--) { key32[i] = (uint8_t)v; v >>= 8; }
+    } else {
+        memcpy(key32, io, 32);
+    }
+    Slot *sl = find_slot(s, s->recipient, key32);
+    int w = sl->warm;
+    sl->warm = 1;
+    s->wb_loads++;
+    int orig_zero = 1;
+    for (int i = 0; i < 32; i++) if (sl->orig[i]) { orig_zero = 0; break; }
+    int orig_eq_cur = memcmp(sl->orig, sl->cur, 32) == 0;
+    int cur_fits60 = 1;
+    for (int i = 0; i < 24; i++) if (sl->cur[i]) { cur_fits60 = 0; break; }
+    if (cur_fits60 && (sl->cur[24] & 0xf0u)) cur_fits60 = 0;
+    if ((orig_zero || orig_eq_cur) && cur_fits60) {
+        uint64_t val = 0;
+        for (int i = 24; i < 32; i++) val = (val << 8) | sl->cur[i];
+        return (jlong)((1ULL << 62) | (val << 2) | (orig_zero ? 0ULL : 2ULL) | (w ? 1ULL : 0ULL));
+    }
+    memcpy(io, sl->orig, 32);
+    memcpy(io + 32, sl->cur, 32);
+    return w ? 2 : 1;
 }
 
 static jlong jni_CallLongMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) {
@@ -557,7 +598,7 @@ static const struct JNINativeInterface_ g_jni = {
     .GetArrayLength = jni_GetArrayLength, .NewLongArray = jni_NewLongArray,
     .SetLongArrayRegion = jni_SetLongArrayRegion,
     .GetDirectBufferAddress = jni_GetDirectBufferAddress, .GetDirectBufferCapacity = jni_GetDirectBufferCapacity,
-    .CallLongMethod = jni_CallLongMethod, .CallVoidMethod = jni_CallVoidMethod,
+    .CallLongMethod = jni_CallLongMethod, .CallLongMethodA = jni_CallLongMethodA, .CallVoidMethod = jni_CallVoidMethod,
     .CallObjectMethod = jni_CallObjectMethod,
 };
 
@@ -600,23 +641,42 @@ static TopRes run_top_fast(JNIEnv *e, BesuState *s, const uint8_t *code, size_t 
 
     uint64_t meta = ((uint64_t)code_len & 0xffffULL)
                   | (((uint64_t)in_len & 0xffffULL) << 16)
-                  | (((uint64_t)s->rev & 0xffULL) << 32);
+                  | (((uint64_t)s->rev & 0xffULL) << 32)
+                  | (1ULL << 53);
     s->snaps[s->n_snaps++] = s->world;
-    uint64_t res = (uint64_t)Java_org_hyperledger_besu_evm_FullHost_executeFast(
+    jlong raw_res = Java_org_hyperledger_besu_evm_FullHost_executeFast(
         e, &s->host_obj, gas, (jlong)meta);
-    if (tls_thrown_exc) {
+    uint64_t res = (uint64_t)raw_res;
+    if (tls_thrown_exc || (raw_res < 0 && (res & (1ULL << 21)))) {
         s->world = s->snaps[--s->n_snaps];
-        tr.status = -99;
+        tr.status = (raw_res < 0 && (res & (1ULL << 21))) ? -98 : -99;
         return tr;
     }
-    tr.status = (int8_t)(res & 0xffULL);
-    int wb_pend = (int)((res >> 8) & 0xffULL);
-    tr.out_len = (int32_t)(res >> 24);
-    memcpy(&tr.gas_left, s->io, 8);
-    if (res & (1ULL << 16)) memcpy(&tr.refund, s->io + 8, 8);
-    jbyteArray out = (res & (1ULL << 17))
-        ? Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(e, &s->host_obj)
-        : NULL;
+    int wb_pend = 0;
+    jbyteArray out = NULL;
+    if (raw_res >= 0) {
+        tr.status = 0;
+        tr.gas_left = gas - (int64_t)(res & 0x3ffffffULL);
+        tr.out_len = (int32_t)((res >> 26) & 0x7fffULL);
+        wb_pend = (int)((res >> 41) & 0x7fULL);
+        if (wb_pend == 127) {
+            int64_t nv = 0;
+            memcpy(&nv, s->io, 8);
+            uint64_t wb_lo = 0;
+            for (int i = 0; i < 8; i++) wb_lo = (wb_lo << 8) | s->wb[108 + i];
+            assert((uint64_t)nv == wb_lo);
+            wb_pend = 1;
+        }
+    } else {
+        tr.status = (int8_t)(res & 0xffULL);
+        wb_pend = (int)((res >> 8) & 0xffULL);
+        tr.out_len = (int32_t)((res >> 24) & 0x7fffffffULL);
+        memcpy(&tr.gas_left, s->io, 8);
+        if (res & (1ULL << 16)) memcpy(&tr.refund, s->io + 8, 8);
+        out = (res & (1ULL << 17))
+            ? Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(e, &s->host_obj)
+            : NULL;
+    }
     if (wb_pend > 0) {
         s->piggyback_exec_wb++;
         assert(apply_wb_from_buf(e, s, wb_pend));
@@ -1002,6 +1062,41 @@ int main(int argc, char **argv) {
         assert(rbc.status == 0 && rbc.out_len == 32 && rbc.out_data[31] == 0x2a);
     }
 
+    // 4c. Dedicated 0-arg loadWb() path: increment + exception poisoning via java_error!
+    {
+        uint8_t inc[] = {0x5f, 0x54, 0x60, 0x01, 0x01, 0x80, 0x5f, 0x55, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
+        init_besu(s, 302, EVMC_OSAKA);
+        s->tx_len = 224;
+        add_acct(s, 0x55, inc, sizeof inc, 1);
+        TopRes rb = run_top(&env, s, inc, sizeof inc, NULL, 0, 1000000, NULL);
+        assert(rb.status == 0 && rb.out_len == 32 && rb.out_data[31] == 1);
+
+        TopRes r1 = run_top_fast(&env, s, inc, sizeof inc, NULL, 0, 1000000);
+        assert(r1.status == 0 && r1.out_len == 32 && r1.out_data[31] == 2);
+        assert(read_slot_byte(s, 0x55, 0) == 2);
+
+        // Exception poisoning via loadWb() returning -1 (in forked child so main process wb_stats.failures stays 0):
+        {
+            pid_t pid = fork();
+            assert(pid >= 0);
+            if (pid == 0) {
+                Code poison = {0};
+                ep1(&poison, 0); e1(&poison, 0x54); e1(&poison, 0x50); // SLOAD(0) -> fails in loadWb()!
+                ep1(&poison, 0xAB); ep1(&poison, 0); e1(&poison, 0x5d); // TSTORE(0, 0xAB) MUST NOT run!
+                e1(&poison, 0x00);
+                s->fail_on_balance = 1;
+                g_load_wb_fail_next = 1;
+                TopRes rp = run_top_fast(&env, s, poison.buf, poison.len, NULL, 0, 500000);
+                assert(rp.status == -98);
+                assert(s->tstore_after_fail == 0);
+                _exit(0);
+            }
+            int st = 0;
+            assert(waitpid(pid, &st, 0) == pid);
+            assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+    }
+
     // 5. Deep recursion (depth 18 > 16-slot code slab pool!) + multi-fork Cancun/Prague/Osaka
     {
         Code rec = {0};
@@ -1093,7 +1188,7 @@ int main(int argc, char **argv) {
         assert(d3[3] == 0 && d3[5] == 0 && d3[14] == 0); // 0 compile failures, 0 contention, 0 wb failures
         assert(d3[6] == d3[0] + d3[2]); // wb.frames == native + interpreted!
         assert(g_get_object_class_calls == 1);
-        assert(g_get_method_id_calls == 3);
+        assert(g_get_method_id_calls == 4);
         assert(g_live_local_refs == 0);
         printf("PASS besu/stateful real-DSO suite: native=%" PRId64 " compiled=%" PRId64
                " interpreted=%" PRId64 " wb_frames=%" PRId64 " published=%" PRId64

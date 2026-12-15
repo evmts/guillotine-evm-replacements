@@ -14,6 +14,21 @@ CASES = {
     "copy_8k": "602a5f526120005ff3",
     "fees": "345f523a6020524a60405260605ff3",  # CALLVALUE, GASPRICE, BLOBBASEFEE
     "hash": "602a5f5260205f205f5260205ff3",
+    # Full 256-bit keccak key and 256-bit value (> Long.MAX_VALUE):
+    # key = keccak256(0..32); val = SLOAD(key) ^ keccak256(key) + 1; SSTORE(key, val); RETURN(val)
+    "wide_storage": "602a5f5260205f208054815f5260205f20186001018091555f5260205ff3",
+    # Toggle slot 0 between 0x2a and 0 across repeats to exercise non-zero SSTORE gas refunds:
+    "refund_toggle": "5f5415602a02805f555f5260205ff3",
+    # Nested CALL + LOG1 + SSTORE: if CALLDATASIZE==0, SSTORE(0,1), LOG1(32B), CALL(self, in=1B), SLOAD(0), RETURN(32B);
+    # child (CALLDATASIZE>0): SSTORE(0, SLOAD(0)+7), RETURN(32B).
+    "nested_call_log": (
+        "36602457"                          # CALLDATASIZE; PUSH1 0x24; JUMPI (child)
+        "60015f55"                          # SSTORE(0, 1)
+        "60aa60205f a1"                     # LOG1(0, 32, topic=0xaa)
+        "60205f60015f5f3062010000f150"      # CALL(gas=65536, self, 0, in=0..1, out=0..32); POP
+        "5f545f5260205ff3"                  # MSTORE(0, SLOAD(0)); RETURN(0, 32)
+        "5b5f54600701805f555f5260205ff3"    # JUMPDEST: SSTORE(0, SLOAD(0)+7); RETURN(0, 32)
+    ).replace(" ", ""),
 }
 
 
@@ -80,6 +95,20 @@ def run(dist, tree, library, tmp):
         if (records[-1]["gas"] - records[-1]["left"] != int(actual["gasUsed"], 16)
                 or records[-1]["output"] != actual["output"]):
             raise ValueError(f"{case} coverage disagrees with EvmTool")
+
+        # Also verify timed mode (executeFast + FFM loadWb path) matches stock identically!
+        totals_path = tmp / (case + ".totals.json")
+        env_timed = dict(baseline, BESU_ENGINE="guillotine", BESU_JNI=str(jni),
+                         GUILLOTINE_EVMC_LIB=str(library), BESU_TOTALS=str(totals_path))
+        actual_timed = invoke(jdk / "java", str(tmp) + os.pathsep + cp, code, env_timed, options)
+        if actual_timed != expected:
+            raise ValueError(f"{case} timed-mode result differs from stock Besu")
+        tot = json.loads(totals_path.read_text())
+        expected_frames = sum(r["frames"] for r in records)
+        if (tot["roots"] != 4 or tot["frames"] != expected_frames or
+                tot["evmcFrames"] != expected_frames or tot["writeback"][8]):
+            raise ValueError(f"{case} timed-mode totals mismatch: {tot}")
+
         print(json.dumps(dict(case=case, calls=len(records), root=actual["stateRoot"],
                               gas=actual["gasUsed"], status=records[-1]["status"])), flush=True)
 

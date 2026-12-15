@@ -25,6 +25,14 @@ typedef void *jbyteArray;
 typedef void *jlongArray;
 typedef struct mock_jmethodID *jmethodID;
 
+typedef union jvalue {
+    jboolean z;
+    jbyte b;
+    jint i;
+    jlong j;
+    jobject l;
+} jvalue;
+
 struct JNINativeInterface_;
 typedef const struct JNINativeInterface_ *JNIEnv;
 
@@ -50,6 +58,7 @@ struct JNINativeInterface_ {
     void *(*GetDirectBufferAddress)(JNIEnv *, jobject);
     jlong (*GetDirectBufferCapacity)(JNIEnv *, jobject);
     jlong (*CallLongMethod)(JNIEnv *, jobject, jmethodID, ...);
+    jlong (*CallLongMethodA)(JNIEnv *, jobject, jmethodID, const jvalue *);
     void (*CallVoidMethod)(JNIEnv *, jobject, jmethodID, ...);
     jobject (*CallObjectMethod)(JNIEnv *, jobject, jmethodID, ...);
 };

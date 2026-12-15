@@ -9,7 +9,13 @@ import org.hyperledger.besu.datatypes.Address;
 final class Coverage {
   static final boolean replace="guillotine".equals(System.getenv("BESU_ENGINE"));
   static final ThreadLocal<Coverage> current=new ThreadLocal<>();
+  static Coverage lastTimed;
+  static Coverage timedCurrent() {
+    Coverage c = lastTimed;
+    return (c != null && c.owner == Thread.currentThread()) ? c : current.get();
+  }
   static final Address SYSTEM=Address.fromHexString("0xfffffffffffffffffffffffffffffffffffffffe");
+  final Thread owner=Thread.currentThread();
   final long[] callbacks=Totals.timed?null:new long[18];
   long gas, evmcFrames, frames, creates, precompiles, reverts;
   Set<MessageFrame> delegatedFrames;

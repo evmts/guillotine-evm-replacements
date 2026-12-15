@@ -1,8 +1,6 @@
 package org.hyperledger.besu.evm;
 
 import java.io.IOException;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -14,28 +12,16 @@ final class Totals {
   static final boolean timed = path != null;
 
   static final class ThreadTotals {
-    private static final VarHandle ROOTS_VH;
-    static {
-      try {
-        ROOTS_VH = MethodHandles.lookup().findVarHandle(ThreadTotals.class, "roots", long.class);
-      } catch (ReflectiveOperationException e) {
-        throw new ExceptionInInitializerError(e);
-      }
-    }
     long frames;
     long evmcFrames;
     long cache;
-    long roots;
+    volatile long roots;
 
     void record(long f, long ef, long cs) {
       frames += f;
       evmcFrames += ef;
       if (cs > cache) cache = cs;
-      ROOTS_VH.setRelease(this, roots + 1L);
-    }
-
-    long readRootsAcquire() {
-      return (long) ROOTS_VH.getAcquire(this);
+      roots = roots + 1L;
     }
   }
 
@@ -55,7 +41,7 @@ final class Totals {
         long sumRoots = 0;
         long maxCache = 0;
         for (ThreadTotals t : ALL) {
-          long r = t.readRootsAcquire();
+          long r = t.roots;
           sumRoots += r;
           sumFrames += t.frames;
           sumEvmc += t.evmcFrames;

@@ -38,6 +38,7 @@ def main():
         'private native byte[] takeLargeOutput();',
         'private native byte[] executePacked(byte[] largeCode, int inlineCodeLen,',
         'private long dispatchIO(int op, int arg1, long arg2)',
+        'private long loadWb(long smallKey)',
         'private void emitLogLarge(byte[] data, int topicsCount, int wbCount)',
         'private byte[] childCall(byte[] largeInput, int inlineInputLen, long gas, int wbCount)',
     ):
@@ -45,6 +46,7 @@ def main():
 
     for c_sig in (
         'GetMethodID(e, cls, "dispatchIO", "(IIJ)J")',
+        'GetMethodID(e, cls, "loadWb", "(J)J")',
         'GetMethodID(e, cls, "emitLogLarge", "([BII)V")',
         'GetMethodID(e, cls, "childCall", "([BIJI)[B")',
     ):
@@ -78,7 +80,7 @@ def main():
         "hdr0.put(20, bytes(snd), 0, 20);",
         "hdr0.put(40, bytes(ctr), 0, 20);",
         "putWei32(hdr0, 60, val);",
-        "code0.put(0, exact(code.getBytes()), 0, codeLen);",
+        "code0.put(0, exact(codeObj.getBytes()), 0, codeLen);",
         "io.put(20, bytes(f.getSenderAddress()), 0, 20);",
         "io.put(40, bytes(f.getContractAddress()), 0, 20);",
         "putWei32(io, 60, f.getApparentValue());",
@@ -93,7 +95,7 @@ def main():
         "int outLen = (int) io.getLong(40);",
         "int wbPending = (int) io.getLong(48);",
         "io.get(off, inlineOut, 0, outLen);",
-        "readInlineOut(s.io, 16, outLen)",
+        "readInlineOut(h.scratch.io, 16,",
         "io.get(56, inlineOut, 0, outLen);",
         "io.putInt(0, status);",
         "io.putLong(4, child.getRemainingGas());",
