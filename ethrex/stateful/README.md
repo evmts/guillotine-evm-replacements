@@ -10,10 +10,11 @@ and the shared [`../../c-stateful/`](../../c-stateful/README.md) C host bridge.
 - Derived from the verified 100-block prior-qualified historical archive (`ethrex.patch`,
   `stateful.rs`, `host.c`, `clean.c`, `bridge.h`), which passed 0 failures / 0 fallbacks
   with canonical state-root and receipt parity against stock `ethrex v34.0.0`.
-- Provenance caveat: the exact upstream git commit SHA of `lambdaclass/ethrex` `v34.0.0`
-  is not stored in this repository's local archive (patch blob prefixes are `5e9b2aa` on
-  `cmd/ethrex/build.rs` and `0647f7a` on `crates/vm/levm/src/vm.rs`). Confirm the release
-  tag `v34.0.0` checkout on the Linux build host before building.
+- The [v34.0.0 release](https://github.com/lambdaclass/ethrex/commit/9fc282ff3fd8296444a29bca8dac2c5226485a0b)
+  matches both patch input blobs. Git exports use the commit in `pins.json`
+  regardless of checkout position. For unpacked trees and tarballs the script
+  checks the workspace manifest, lockfile and both patch inputs. Use a Git
+  clone to establish the identity of the entire source tree.
 
 ## Improvements Over the Historical Archive
 
@@ -37,15 +38,18 @@ and the shared [`../../c-stateful/`](../../c-stateful/README.md) C host bridge.
 ### Local Rust FFI + Real-DSO Verification (Zero External Crate Dependencies)
 
 ```bash
-ethrex/stateful/verify.sh /path/to/libguillotine_evmc.{so,dylib}
+ethrex/stateful/verify.sh "$EVMC_LIB" /path/to/ethrex-v34.0.0
 ```
+
+Omit the repository argument to run only the standalone checks. With a
+repository the test also prepares both the timed and audit source trees.
 
 ### Full Linux Node Build (ethrex v34.0.0)
 
 ```bash
 out=$(mktemp -d)
 ethrex/stateful/prepare.sh /path/to/ethrex-v34.0.0 "$out/ethrex" timed
-(cd "$out/ethrex" && CARGO_BUILD_JOBS=2 cargo build --release --bin ethrex)
+(cd "$out/ethrex" && CARGO_BUILD_JOBS=2 cargo build --locked --release --bin ethrex)
 ```
 
 Pass `audit` as the third argument to `prepare.sh` to build with `c-stateful/host.c`

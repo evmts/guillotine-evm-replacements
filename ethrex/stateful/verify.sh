@@ -3,13 +3,13 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BRIDGE_DIR="$(cd "$HERE/../../c-stateful" && pwd)"
-DSO="${1:?usage: verify.sh /path/to/libguillotine_evmc.so}"
+DSO="${1:?usage: verify.sh /path/to/libguillotine_evmc.so [ethrex-repo]}"
 CC="${CC:-cc}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "==> [1/3] Checking ethrex.patch and stateful.rs structural invariants"
-python3 - "$HERE" "$BRIDGE_DIR" <<'PY'
+python3 -E - "$HERE" "$BRIDGE_DIR" <<'PY'
 from pathlib import Path
 import sys
 
@@ -48,7 +48,7 @@ if ! BENCH_MODE=guillotine GUILLOTINE_EVMC="$DSO" \
     exit 1
 fi
 grep -q '^GUILLOTINE_RUN ' "$TMP/rust.stderr" || { echo "Missing GUILLOTINE_RUN receipt"; cat "$TMP/rust.stderr"; exit 1; }
-python3 - "$TMP/rust.stderr" <<'PY'
+python3 -E - "$TMP/rust.stderr" <<'PY'
 import json, sys
 for line in open(sys.argv[1]):
     if line.startswith("GUILLOTINE_RUN "):
@@ -75,7 +75,7 @@ if ! BENCH_MODE=guillotine GUILLOTINE_EVMC="$DSO" COVERAGE="$TMP/cov.jsonl" \
     cat "$TMP/rust_audit.stderr" >&2
     exit 1
 fi
-python3 - "$TMP/cov.jsonl" <<'PY'
+python3 -E - "$TMP/cov.jsonl" <<'PY'
 import json, sys
 rows = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
 assert len(rows) >= 14, len(rows)
@@ -85,5 +85,17 @@ for r in rows:
     assert len(r["callbacks"]) == 16
 print(f"  audit JSONL validated ({len(rows)} records)")
 PY
+
+if [[ -n "${2:-}" ]]; then
+    echo "==> Checking the patch against the pinned ethrex release"
+    for mode in timed audit; do
+        "$HERE/prepare.sh" "$2" "$TMP/$mode" "$mode"
+        test -s "$TMP/$mode/bridge.o"
+        cmp "$HERE/stateful.rs" "$TMP/$mode/crates/vm/levm/src/stateful.rs"
+    done
+    for path in cmd/ethrex/build.rs crates/vm/levm/src/vm.rs; do
+        cmp "$TMP/timed/$path" "$TMP/audit/$path"
+    done
+fi
 
 echo "==> ethrex/stateful verification PASSED"

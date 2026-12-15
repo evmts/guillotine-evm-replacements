@@ -11,9 +11,9 @@ index 5e9b2aa..0da5752 100644
 +    println!("cargo::rustc-link-arg={}", bridge.display());
      println!("cargo::rerun-if-changed=build.rs");
      println!("cargo:rerun-if-env-changed=COMPILE_CONTRACTS");
-     println!("cargo::rerun-if-changed=../../crates/l2/contracts/src");
+     println!("cargo:rerun-if-changed=../../crates/l2/contracts/src");
 diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
-index 0647f7a..232d249 100644
+index 0647f7a..9933d45 100644
 --- a/crates/vm/levm/src/vm.rs
 +++ b/crates/vm/levm/src/vm.rs
 @@ -2883,6 +2883,17 @@ impl<'a> VM<'a> {

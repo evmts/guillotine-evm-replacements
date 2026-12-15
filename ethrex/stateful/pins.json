@@ -8,8 +8,13 @@
   "ethrex": {
     "repository": "https://github.com/lambdaclass/ethrex.git",
     "version": "v34.0.0",
-    "commit": null,
-    "provenance_note": "Derived from verified historical archive ethrex.patch/stateful.rs (blob prefixes 5e9b2aa on cmd/ethrex/build.rs and 0647f7a on crates/vm/levm/src/vm.rs); exact upstream v34.0.0 git commit SHA is not stored locally and must be confirmed from the release tag on the build host."
+    "commit": "9fc282ff3fd8296444a29bca8dac2c5226485a0b",
+    "blobs": {
+      "Cargo.lock": "2193226a1af36c76aebc893d41bed46f5153655c",
+      "Cargo.toml": "5bc18d22ee441aafd2eefb564514f5231fd37c81",
+      "cmd/ethrex/build.rs": "5e9b2aab25318a80e494f092f520bf67fe52abcc",
+      "crates/vm/levm/src/vm.rs": "0647f7a3c4e90395f4f5eb84b53920107c164856"
+    }
   },
   "c_bridge": "../../c-stateful",
   "expb_windows": {

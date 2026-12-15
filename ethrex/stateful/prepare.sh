@@ -22,14 +22,27 @@ if [[ -e "$OUT" ]]; then
 fi
 mkdir -p "$OUT"
 
-if [[ -d "$SRC/.git" ]]; then
-    git -C "$SRC" archive HEAD | tar -x -C "$OUT"
+if [[ -e "$SRC/.git" ]]; then
+    pin=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ethrex"]["commit"])' "$HERE/pins.json")
+    git -C "$SRC" archive "$pin" | tar -x -C "$OUT"
 elif [[ -f "$SRC" ]]; then
     tar -xf "$SRC" --strip-components=1 -C "$OUT"
 else
     cp -a "$SRC/." "$OUT/"
     rm -rf "$OUT/.git" "$OUT/target"
 fi
+
+# Directory and tar inputs do not carry a commit ID. Check the same
+# release manifests and patch inputs for all three forms before applying.
+python3 - "$HERE/pins.json" "$OUT" <<'PYTHON'
+import hashlib, json, pathlib, sys
+pin = json.loads(pathlib.Path(sys.argv[1]).read_text())["ethrex"]
+for path, expected in pin["blobs"].items():
+    data = (pathlib.Path(sys.argv[2]) / path).read_bytes()
+    actual = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+    if actual != expected:
+        raise SystemExit(f"Expected ethrex {pin['version']} blob {expected} for {path}, got {actual}")
+PYTHON
 
 cp "$HERE/stateful.rs" "$OUT/crates/vm/levm/src/stateful.rs"
 (
