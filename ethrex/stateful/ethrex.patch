@@ -13,10 +13,234 @@ index 5e9b2aa..0da5752 100644
      println!("cargo:rerun-if-env-changed=COMPILE_CONTRACTS");
      println!("cargo:rerun-if-changed=../../crates/l2/contracts/src");
 diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
-index 0647f7a..8825c6a 100644
+index 0647f7a..ca6b98a 100644
 --- a/crates/vm/levm/src/vm.rs
 +++ b/crates/vm/levm/src/vm.rs
-@@ -1612,7 +1612,10 @@ impl<'a> VM<'a> {
+@@ -730,6 +730,9 @@ pub struct VM<'a> {
+     /// generation, the stateless validator itself) — those paths can't supply
+     /// one without a dependency cycle or recursion.
+     pub stateless_validator: Option<&'a dyn crate::StatelessValidator>,
++    /// True only when constructed via `state_new_fast_l1_bpo2` and untouched by slow LEVM paths,
++    /// allowing `reclaim_into` to bypass empty-collection drop glue.
++    pub(crate) state_fast_clean: bool,
+ }
+ 
+ /// secp256k1 group order `n`.
+@@ -944,6 +947,7 @@ impl<'a> VM<'a> {
+     /// to `stack_pool`, the root memory buffer to `memory_pool` and the initcode buffers to
+     /// `initcode_pool`, so the next tx reuses them.
+     #[allow(clippy::too_many_arguments)]
++    #[inline]
+     pub fn new_pooled(
+         env: Environment,
+         db: &'a mut GeneralizedDatabase,
+@@ -966,17 +970,39 @@ impl<'a> VM<'a> {
+         // the root buffer is pooled: sub-frame memories are `Rc` clones of it (`next_memory`).
+         let mut root_memory = memory_pool.pop().unwrap_or_default();
+         root_memory.reset_for_reuse();
+-        let mut vm = Self::new_with_root_stack(
+-            env,
+-            db,
+-            tx,
+-            tracer,
+-            vm_type,
+-            crypto,
+-            stateless_validator,
+-            root_stack,
+-            root_memory,
+-        )?;
++        let mut vm = if state_mode_fast()
++            && env.config.fork == Fork::BPO2
++            && matches!(vm_type, VMType::L1)
++            && tx.tx_type() != TxType::Frame
++            && matches!(tx.to(), ethrex_common::types::TxKind::Call(_))
++            && tx.access_list().is_empty()
++            && tx.authorization_list().is_none()
++            && !tracer.active
++        {
++            Self::state_new_fast_l1_bpo2(
++                env,
++                db,
++                tx,
++                tracer,
++                vm_type,
++                crypto,
++                stateless_validator,
++                root_stack,
++                root_memory,
++            )
++        } else {
++            Self::new_with_root_stack(
++                env,
++                db,
++                tx,
++                tracer,
++                vm_type,
++                crypto,
++                stateless_validator,
++                root_stack,
++                root_memory,
++            )?
++        };
+         // Adopt the caller's pooled stacks for sub-frames; returned via `reclaim_into`.
+         mem::swap(&mut vm.stack_pool, stack_pool);
+         // Likewise the initcode buffers. A pool that started empty with every transaction would
+@@ -991,11 +1017,65 @@ impl<'a> VM<'a> {
+     /// still pooled internally) to `stack_pool`, the root memory buffer to `memory_pool`, and the
+     /// pooled initcode buffers to `initcode_pool`.
+     /// Must run on both the success and error paths of [`VM::execute`].
++    #[inline(always)]
+     pub fn reclaim_into(
+         mut self,
+         stack_pool: &mut Vec<Stack>,
+         memory_pool: &mut Vec<Memory>,
+         initcode_pool: &mut Vec<InitcodeBuffer>,
++    ) {
++        if self.state_fast_clean
++            && self.hooks.capacity() == 0
++            && self.call_frames.capacity() == 0
++            && self.substate.parent.is_none()
++            && self.substate.accessed_addresses.capacity() == 0
++            && self.substate.accessed_storage_slots.capacity() == 0
++            && self.substate.selfdestruct_set.capacity() == 0
++            && self.substate.created_accounts.capacity() == 0
++            && self.substate.transient_storage.capacity() == 0
++            && !self.tracer.active
++            && self.tracer.callframes.capacity() == 0
++            && !self.opcode_tracer.active
++            && self.opcode_tracer.logs.capacity() == 0
++            && self.opcode_tracer.error.is_none()
++            && !self.validation_observer.active
++            && self.validation_observer.touched_sender_slots.capacity() == 0
++            && self.debug_mode.print_buffer.capacity() == 0
++            && self.frame_tx_context.is_none()
++        {
++            mem::swap(&mut self.stack_pool, stack_pool);
++            mem::swap(&mut self.initcode_pool, initcode_pool);
++            let mut s = mem::ManuallyDrop::new(self);
++            #[expect(unsafe_code, reason = "fast reclaim of unallocated Guillotine VM")]
++            unsafe {
++                let mut root_stack = std::ptr::read(&s.current_call_frame.stack);
++                root_stack.clear();
++                stack_pool.push(root_stack);
++                let mut root_memory = std::ptr::read(&s.current_call_frame.memory);
++                debug_assert_eq!(
++                    Rc::strong_count(&root_memory.buffer),
++                    1,
++                    "root memory buffer must be Rc-unique at reclaim",
++                );
++                root_memory.reset_for_reuse();
++                memory_pool.push(root_memory);
++                std::ptr::drop_in_place(&mut s.substate.logs);
++                std::ptr::drop_in_place(&mut s.env);
++                std::ptr::drop_in_place(&mut s.stack_pool);
++                std::ptr::drop_in_place(&mut s.initcode_pool);
++            }
++            return;
++        }
++        self.reclaim_into_slow(stack_pool, memory_pool, initcode_pool);
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn reclaim_into_slow(
++        mut self,
++        stack_pool: &mut Vec<Stack>,
++        memory_pool: &mut Vec<Memory>,
++        initcode_pool: &mut Vec<InitcodeBuffer>,
+     ) {
+         // Hand the internal sub-frame pool back to the caller first.
+         mem::swap(&mut self.stack_pool, stack_pool);
+@@ -1042,6 +1122,28 @@ impl<'a> VM<'a> {
+         root_stack: Stack,
+         root_memory: Memory,
+     ) -> Result<Self, VMError> {
++        if state_mode_fast()
++            && env.config.fork == Fork::BPO2
++            && matches!(vm_type, VMType::L1)
++            && tx.tx_type() != TxType::Frame
++            && matches!(tx.to(), ethrex_common::types::TxKind::Call(_))
++            && tx.access_list().is_empty()
++            && tx.authorization_list().is_none()
++            && !tracer.active
++        {
++            return Ok(Self::state_new_fast_l1_bpo2(
++                env,
++                db,
++                tx,
++                tracer,
++                vm_type,
++                crypto,
++                stateless_validator,
++                root_stack,
++                root_memory,
++            ));
++        }
++
+         db.tx_backup = None; // If BackupHook is enabled, it will contain backup at the end of tx execution.
+ 
+         let mut substate = Substate::initialize(&env, tx)?;
+@@ -1132,6 +1234,7 @@ impl<'a> VM<'a> {
+             opcode_table: VM::build_opcode_table(fork),
+             crypto,
+             stateless_validator,
++            state_fast_clean: false,
+         };
+ 
+         let call_type = if is_create {
+@@ -1158,6 +1261,12 @@ impl<'a> VM<'a> {
+     }
+ 
+     fn add_hook(&mut self, hook: impl Hook + 'static) {
++        self.state_fast_clean = false;
++        if state_mode_fast() && self.hooks.is_empty() && matches!(self.vm_type, VMType::L1) {
++            self.state_materialize_deferred();
++            self.hooks
++                .push(Rc::new(RefCell::new(crate::hooks::DefaultHook)));
++        }
+         // Keep `preserve_top_level_backup` in sync: a hook added after construction (e.g. the
+         // `BackupHook` in `stateless_execute`) may read the top-level backup in `finalize_execution`.
+         self.preserve_top_level_backup |= hook.reads_top_level_backup();
+@@ -1406,6 +1515,9 @@ impl<'a> VM<'a> {
+     /// baseline and the `call_frame_backup` key-space so `fail_prepare_region` can
+     /// later undo exactly the region's writes.
+     pub fn enter_prepare_region(&mut self) {
++        if state_mode_fast() && self.env.config.fork < Fork::Amsterdam {
++            return;
++        }
+         self.prep_baseline_state_gas = self.current_call_frame.state_gas_used_at_entry;
+         self.prep_baseline_reservoir = self.state_gas_reservoir;
+         self.prep_baseline_state_gas_spill = self.state_gas_spill;
+@@ -1549,6 +1661,28 @@ impl<'a> VM<'a> {
+ 
+     /// Executes a whole external transaction. Performing validations at the beginning.
+     pub fn execute(&mut self) -> Result<ExecutionReport, VMError> {
++        if state_mode_fast()
++            && self.env.config.fork == Fork::BPO2
++            && matches!(self.vm_type, VMType::L1)
++            && self.hooks.is_empty()
++            && !self.env.is_system_call
++            && self.tx.tx_type() != TxType::Frame
++            && !self.current_call_frame.is_create
++            && self.tx.authorization_list().is_none()
++            && self.env.tx_max_fee_per_blob_gas.is_none()
++            && self.tx.access_list().is_empty()
++            && !self.tracer.active
++            && !self.opcode_tracer.active
++            && !self.validation_observer.active
++            && self.db.bal_recorder.is_none()
++            && self.db.accessed_accounts.is_none()
++            && self.db.precompile_moves.is_none()
++            && !self.env.trace_eth_transfers
++        {
++            return self.state_execute_bpo2_fast();
++        }
++        self.state_fast_clean = false;
++
+         // Detect frame transaction and branch to specialized execution
+         if self.tx.tx_type() == TxType::Frame {
+             return self.execute_frame_tx();
+@@ -1612,7 +1746,10 @@ impl<'a> VM<'a> {
              }
          }
  
@@ -28,7 +252,15 @@ index 0647f7a..8825c6a 100644
          let context_result = self.run_execution()?;
  
          let report = self.finalize_execution(context_result)?;
-@@ -2834,8 +2837,16 @@ impl<'a> VM<'a> {
+@@ -2800,6 +2937,7 @@ impl<'a> VM<'a> {
+ 
+     /// Main execution loop.
+     pub fn run_execution(&mut self) -> Result<ContextResult, VMError> {
++        self.state_fast_clean = false;
+         // If gas is already exhausted (negative), fail immediately.
+         // This can happen when intrinsic gas exceeds the gas limit in privileged L2 transactions.
+         // Without this check, casting negative gas_remaining to u64 would wrap to a huge value.
+@@ -2834,8 +2972,16 @@ impl<'a> VM<'a> {
          // `refill_frame_state_gas`). Set in-region by `prepare_execution`.
          let top_frame_new_account_charged = self.value_new_account_charged;
  
@@ -46,7 +278,7 @@ index 0647f7a..8825c6a 100644
              // `execute_precompile` itself never touches state gas (it only mutates
              // `gas_remaining`; it takes `&self`, so it cannot change `state_gas_used` /
              // `state_gas_reservoir` / `state_gas_spill`) — the assert below guards that. The
-@@ -2883,6 +2894,25 @@ impl<'a> VM<'a> {
+@@ -2883,6 +3029,25 @@ impl<'a> VM<'a> {
              return result;
          }
  
@@ -72,7 +304,59 @@ index 0647f7a..8825c6a 100644
          // Specialize the dispatch loop on whether a struct-log tracer is active.
          // The `!TRACED` variant compiles out every tracer branch and capture call,
          // leaving a minimal hot loop (the common, non-traced case).
-@@ -3695,3 +3725,5 @@ impl<'a> VM<'a> {
+@@ -3354,6 +3519,11 @@ impl<'a> VM<'a> {
+     }
+ 
+     fn prepare_execution(&mut self) -> Result<(), VMError> {
++        self.state_fast_clean = false;
++        if state_mode_fast() && self.hooks.is_empty() && matches!(self.vm_type, VMType::L1) {
++            self.state_materialize_deferred();
++            return crate::hooks::DefaultHook.prepare_execution(self);
++        }
+         // Clone each hook's `Rc` (cheap refcount bump) so the borrow on `self.hooks` is released
+         // and `self` can be passed mutably — without `self.hooks.clone()`'s per-tx `Vec` realloc.
+         // `self.hooks` is not mutated during the loop, so `get(i)` is always `Some` in range.
+@@ -3389,10 +3559,14 @@ impl<'a> VM<'a> {
+         // entirely because `prepare_dispatch` never runs for a colliding create.
+ 
+         // See `prepare_execution`: per-hook `Rc::clone` avoids the `self.hooks.clone()` realloc.
+-        for i in 0..self.hooks.len() {
+-            if let Some(hook) = self.hooks.get(i).map(Rc::clone) {
+-                hook.borrow_mut()
+-                    .finalize_execution(self, &mut ctx_result)?;
++        if state_mode_fast() && self.hooks.is_empty() && matches!(self.vm_type, VMType::L1) {
++            crate::hooks::DefaultHook.finalize_execution(self, &mut ctx_result)?;
++        } else {
++            for i in 0..self.hooks.len() {
++                if let Some(hook) = self.hooks.get(i).map(Rc::clone) {
++                    hook.borrow_mut()
++                        .finalize_execution(self, &mut ctx_result)?;
++                }
+             }
+         }
+ 
+@@ -3412,7 +3586,11 @@ impl<'a> VM<'a> {
+         // Only include logs if transaction succeeded. When a transaction reverts,
+         // no logs should be emitted (including EIP-7708 Transfer logs).
+         let logs = if ctx_result.is_success() {
+-            self.substate.extract_logs()
++            if state_mode_fast() && self.substate.parent.is_none() {
++                std::mem::take(&mut self.substate.logs)
++            } else {
++                self.substate.extract_logs()
++            }
+         } else {
+             Vec::new()
+         };
+@@ -3658,6 +3836,7 @@ impl<'a> VM<'a> {
+             stateless_validator: None,
+             validation_observer: ValidationObserver::disabled(),
+             frame_tx_context: None,
++            state_fast_clean: false,
+         }
+     }
+ 
+@@ -3695,3 +3874,5 @@ impl<'a> VM<'a> {
          self.current_call_frame.frame_state_gas_spilled
      }
  }

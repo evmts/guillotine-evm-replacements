@@ -44,6 +44,22 @@ and the shared [`../../c-stateful/`](../../c-stateful/README.md) C host bridge.
    8-byte-aligned `FastAddr` BPO2 precompile checks, and `state_mode_fast()`-gated
    top-level `Substate::push_backup` elision on L1 `CALL` transactions (leaving stock
    mode untouched).
+7. **Direct L1 BPO2 `CALL` transaction fast path (`state_new_fast_l1_bpo2`,
+   `state_execute_bpo2_fast`, `VM::reclaim_into` fast reclaim)**: Strictly gated on
+   `state_mode_fast()` for standard L1 BPO2 `CALL` transactions (zero change to stock
+   mode), skips dead per-tx LEVM setup (`Substate::initialize` hash-set allocations,
+   `Vec<Rc<RefCell<DefaultHook>>>`, `CallFrameBackup` cloning, `Code::clone()`,
+   and empty-collection drop glue on `reclaim_into`), runs every consensus validation
+   in exact spec order before mutating sender state, borrows top-level bytecode
+   directly from `db.codes`, executes through `state_run_v2` (no interpreter fallback),
+   and finalizes refunds/fees directly.
+8. **Cache-friendly callback & writeback hot paths**: Const-initializable `StateScratch`
+   with cold `Box<StateOverflow>`, 64-byte-aligned per-tx `code_cache` storing validated
+   account pointers (`cur_acc_ptr` guarded by `current_accounts_state.len()`), per-frame
+   `slot_ptrs` value-pointer cache avoiding redundant `acc.storage` lookups on `wb_apply`,
+   unified tx-start original storage lookup via `slot_undo` + 64-bit `slot_undo_tags`
+   (with lazy `orig_slots_map` sync for >64-write txs), native-endian `FastAddr` + packed
+   4-byte `warm_addr_tails`, and branchless 64-bit U256/tag helpers.
 
 ## Build & Verify
 
