@@ -8,8 +8,8 @@
   "nimbus": {
     "repository": "https://github.com/status-im/nimbus-eth1.git",
     "version": "v0.4.5",
-    "commit": null,
-    "provenance_note": "Derived from verified historical archive nimbus.patch/stateful.nim (blob prefix 7cad215 on execution_chain/evm/interpreter_dispatch.nim); exact upstream v0.4.5 git commit SHA is not stored locally and must be confirmed from the release tag on the build host."
+    "commit": "13599af3830d84403060453afdb33baa4fed1c73",
+    "dispatch_blob": "7cad21531faf879c539a43a7d184b4ccfb6e0b80"
   },
   "c_bridge": "../../c-stateful",
   "expb_windows": {

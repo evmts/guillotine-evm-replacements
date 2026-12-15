@@ -1,5 +1,5 @@
 diff --git a/execution_chain/evm/interpreter_dispatch.nim b/execution_chain/evm/interpreter_dispatch.nim
-index 7cad215..370b69b 100644
+index 7cad215..a0aebb1 100644
 --- a/execution_chain/evm/interpreter_dispatch.nim
 +++ b/execution_chain/evm/interpreter_dispatch.nim
 @@ -193,6 +193,8 @@ template handleEvmError(x: EvmErrorObj) =

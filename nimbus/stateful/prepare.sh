@@ -22,13 +22,24 @@ if [[ -e "$OUT" ]]; then
 fi
 mkdir -p "$OUT"
 
-if [[ -d "$SRC/.git" ]]; then
-    git -C "$SRC" archive HEAD | tar -x -C "$OUT"
+if [[ -e "$SRC/.git" ]]; then
+    # The release Makefile bootstraps vendor/ using the index's gitlinks.
+    # A source archive alone cannot initialize those submodules.
+    pin=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["nimbus"]["commit"])' "$HERE/pins.json")
+    git clone -q --no-checkout --no-hardlinks -- "$SRC" "$OUT"
+    git -C "$OUT" checkout -q --detach "$pin"
 elif [[ -f "$SRC" ]]; then
     tar -xf "$SRC" --strip-components=1 -C "$OUT"
 else
     cp -a "$SRC/." "$OUT/"
     rm -rf "$OUT/.git"
+fi
+
+dispatch="$OUT/execution_chain/evm/interpreter_dispatch.nim"
+expected=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["nimbus"]["dispatch_blob"])' "$HERE/pins.json")
+if [[ $(git hash-object --no-filters "$dispatch") != "$expected" ]]; then
+    echo "Expected the Nimbus v0.4.5 interpreter dispatch source" >&2
+    exit 1
 fi
 
 cp "$HERE/stateful.nim" "$OUT/execution_chain/evm/stateful.nim"

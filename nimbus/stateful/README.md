@@ -10,10 +10,11 @@ and the shared [`../../c-stateful/`](../../c-stateful/README.md) C host bridge.
 - Derived from the verified 100-block prior-qualified historical archive (`nimbus.patch`,
   `stateful.nim`, `host.c`, `clean.c`, `bridge.h`), which passed 0 failures / 0 fallbacks
   with canonical state-root and receipt parity against stock `Nimbus v0.4.5`.
-- Provenance caveat: the exact upstream git commit SHA of `status-im/nimbus-eth1` `v0.4.5`
-  is not stored in this repository's local archive (patch blob prefix is `7cad215` on
-  `execution_chain/evm/interpreter_dispatch.nim`). Confirm the release tag `v0.4.5`
-  checkout on the Linux build host before building.
+- Git inputs use the [v0.4.5 release commit](https://github.com/status-im/nimbus-eth1/commit/13599af3830d84403060453afdb33baa4fed1c73).
+  The script creates an independent clone so the Makefile can initialize
+  pinned vendor submodules without modifying the supplied checkout.
+  Tarballs and plain directories must already include vendor dependencies
+  for a node build. Their dispatch input is checked against the release blob.
 
 ## Improvements Over the Historical Archive
 
@@ -38,15 +39,18 @@ and the shared [`../../c-stateful/`](../../c-stateful/README.md) C host bridge.
 ### Local Structural, ABI Alignment & Real-DSO Bridge Verification
 
 ```bash
-nimbus/stateful/verify.sh /path/to/libguillotine_evmc.{so,dylib}
+nimbus/stateful/verify.sh "$EVMC_LIB" /path/to/nimbus-eth1-v0.4.5
 ```
+
+The optional Git checkout argument enables testing both patched exports
+and their submodule metadata. This check does not compile Nim.
 
 ### Full Linux Node Build (Nimbus v0.4.5)
 
 ```bash
 out=$(mktemp -d)
 nimbus/stateful/prepare.sh /path/to/nimbus-eth1-v0.4.5 "$out/nimbus" timed
-# Then build nimbus_execution_client with the host's pinned Nim toolchain (linking $out/bridge.o).
+(cd "$out/nimbus" && make -j2 nimbus_execution_client)
 ```
 
 Pass `audit` as the third argument to `prepare.sh` to compile `bridge.o` from

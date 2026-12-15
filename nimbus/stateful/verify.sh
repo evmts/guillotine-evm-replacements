@@ -3,10 +3,10 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BRIDGE_DIR="$(cd "$HERE/../../c-stateful" && pwd)"
-DSO="${1:?usage: verify.sh /path/to/libguillotine_evmc.so}"
+DSO="${1:?usage: verify.sh /path/to/libguillotine_evmc.so [nimbus-git-repo]}"
 
 echo "==> [1/2] Checking nimbus.patch and stateful.nim ABI & structural invariants"
-python3 - "$HERE" "$BRIDGE_DIR" <<'PY'
+python3 -E - "$HERE" "$BRIDGE_DIR" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -61,10 +61,18 @@ PY
 echo "==> [2/2] Running shared c-stateful real-DSO verification"
 "$BRIDGE_DIR/verify.sh" "$DSO"
 
-if command -v nim >/dev/null 2>&1; then
-    echo "  (nim found at $(command -v nim); full compile requires Nimbus v0.4.5 checkout via prepare.sh)"
-else
-    echo "  (nim not installed on this host; full Nimbus v0.4.5 compilation verified on Linux build host)"
+if [[ -n "${2:-}" ]]; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    for mode in timed audit; do
+        "$HERE/prepare.sh" "$2" "$tmp/$mode" "$mode"
+        test -s "$tmp/$mode/bridge.o"
+        cmp "$HERE/stateful.nim" "$tmp/$mode/execution_chain/evm/stateful.nim"
+        git -C "$tmp/$mode" submodule status vendor/nimbus-build-system vendor/nimbus-eth2 > "$tmp/$mode.modules"
+        test "$(wc -l < "$tmp/$mode.modules")" -eq 2
+    done
+    cmp "$tmp/timed.modules" "$tmp/audit.modules"
+    cmp "$tmp/timed/execution_chain/evm/interpreter_dispatch.nim" "$tmp/audit/execution_chain/evm/interpreter_dispatch.nim"
 fi
 
-echo "==> nimbus/stateful verification PASSED"
+echo "==> Nimbus bridge checks passed. Compile the node separately with the release Makefile."
