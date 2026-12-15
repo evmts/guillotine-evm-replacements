@@ -32,6 +32,18 @@ and the shared [`../../c-stateful/`](../../c-stateful/README.md) C host bridge.
 5. **Zero-copy empty-slice fast paths**: Skips `Bytes::copy_from_slice`, `state_output`,
    and `state_free` FFI calls when outputs/calldata/release hooks are empty/null, and
    pre-allocates `LOG` topic vectors directly from `[u8; 32]` slices.
+6. **Thread-local flat undo journal & direct nested execution (`StateCtx` / `StateScratch`)**:
+   Replaces per-nested-call LEVM `CallFrame`, `Stack`, `Memory`, `Box<Substate>`, and
+   `CallFrameBackup` allocations and `O(depth^2)` hash-map merges with a reusable
+   thread-local flat undo journal (O(1) 24-byte stack checkpoints, O(1) commit, LIFO
+   rollback), small-vec warm/original/transient sets with overflow hash maps, lazy
+   tx-start original storage tracking, single-lookup writeback (`state_wb_apply`),
+   direct-mapped 32-slot per-tx bytecode cache shared across `get_code_size`,
+   `copy_code`, and `call`, direct child EVMC return ownership transfer, zero-copy
+   child calldata / initcode / precompile execution, empty-code EOA short-circuit,
+   8-byte-aligned `FastAddr` BPO2 precompile checks, and `state_mode_fast()`-gated
+   top-level `Substate::push_backup` elision on L1 `CALL` transactions (leaving stock
+   mode untouched).
 
 ## Build & Verify
 
