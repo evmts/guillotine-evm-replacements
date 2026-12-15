@@ -1,0 +1,101 @@
+[
+  {
+    "case": 98,
+    "phase": "testing",
+    "block": "0x1302fab1c26d2ef5befa6d0118dd68d9d7ff4af95757b383417228873aa47bb1",
+    "state": "0x08dc65871681964719805357e4355a74467181fd4c99154988a34f639b66c683",
+    "root": "0x9764a9b29133339b51f219a18d3bc2b617ce983cb602f95df5647fa4d7362828",
+    "receipts": "dfeb58ae2d999b1bad5529dc8d9caa9e02f8a9b37e5b85503d7987344f5f0180",
+    "gas": 100000000,
+    "fixture_sha256": "e2343ba8957e9216eeff68a598d72519a27323f2692f34383eb0189cd40fdb66",
+    "destination": "0x5F2A67806BA749cACC44de9146f16a6994b02bDf"
+  },
+  {
+    "case": 329,
+    "phase": "testing",
+    "block": "0x05551f16fe4d20bc87524fb9102b1289960f652b355eccead432c521f521e505",
+    "state": "0x735e3804365ca9429e13e57b46d5a77ed1c6e0983cf8f67202008020466d7384",
+    "root": "0x9764a9b29133339b51f219a18d3bc2b617ce983cb602f95df5647fa4d7362828",
+    "receipts": "55d30202cb4376d8db95829553c0688a22eab7f8bdd1f0ed0eecde3172dc8e78",
+    "gas": 100000000,
+    "fixture_sha256": "4faff69c88fdbb77436386ee4b48d843343f3faaf73ff05fb22e1a9cb9e4bfd3",
+    "destination": "0x83926A4B9a741876b13308E2151B96D4A901A571"
+  },
+  {
+    "case": 681,
+    "phase": "setup",
+    "block": "0x08d98e85d0b5dd24e8cbd7637b55845480ece2106540009935f26a42c905e971",
+    "state": "0xaf81e40d3bee33a36708a3db8cdb8714126cbd1b542129c968edddf179d25751",
+    "root": "0x7e1bc87b1054bae7a67966e25a97ac7632b10d0e7d2a44e083638ea7eb822a26",
+    "receipts": "47a5ff43114683c2d46371fd74223e1a93dd774ac539c22acfa3b26a21ce2846",
+    "gas": 439225371,
+    "fixture_sha256": "64f2bfcde8ddef9c9b6250620db65b460c9bf9d20896f61bae86578d4d6fced3",
+    "destination": "0x54817d61619064ee2cEE840Aad472510f5CB10A5"
+  },
+  {
+    "case": 681,
+    "phase": "testing",
+    "block": "0x074bd555ad4e72dd75da7801c1b6509d3b661662530bb83acaa1787e8fb1774c",
+    "state": "0x9fb74b8eee8a9ecf70e10d9d09b5656c7b4d943f8fa8c58282aef2a4a6ca2780",
+    "root": "0xac5612d1572b7756bee679fec2078a34e89d97ba62740d73809ccd7bd6066c01",
+    "receipts": "ef9cd9555a43864f21cdb4e50fe483bf60369e8f0cfa241f3e80fae0d956741f",
+    "gas": 99999162,
+    "fixture_sha256": "9e5025df727b07fcfdd6344124c0e0f89d399dd975efd7555699bfd3fd53e125",
+    "destination": "0x54817d61619064ee2cEE840Aad472510f5CB10A5"
+  },
+  {
+    "case": 682,
+    "phase": "setup",
+    "block": "0x00c0aa175d1aff3b30abebc12f629d83996b3b1795897a3bf5d00445c33fa276",
+    "state": "0x7235439afe8721c7c07956f82e3331424253b1633cb693f3647b1f547e273238",
+    "root": "0x7e1bc87b1054bae7a67966e25a97ac7632b10d0e7d2a44e083638ea7eb822a26",
+    "receipts": "1dd91d2291cf52884b9109760a172d35d0d1e92779156275d5ed32d0905c0bb7",
+    "gas": 439225371,
+    "fixture_sha256": "9aea493fb2fee889458e21d43c599386af0aace02391e5cb02154e3d297f83a5",
+    "destination": "0xD11eA422486a5F0406E39f96c68B443f9795819e"
+  },
+  {
+    "case": 682,
+    "phase": "testing",
+    "block": "0x287d1b7fae129f7fae3735e96b723e025223385688908f46805218fa84e20eb0",
+    "state": "0xc122472dbd7f029e0ecbe62b6e6f73d19e4327de68dabfd1a95a9c4bb5f68e50",
+    "root": "0xdacc9101047b5fcac9b5f51834123392870039b41c407c78f9f74d789c56c198",
+    "receipts": "d1d99c0de370c92f0e763583dff62042cc40d95929e6fa588ee4180960212fff",
+    "gas": 99999156,
+    "fixture_sha256": "81833acb863cb5b6ce2798994c33d5be3c3b19d990393ecca69bd6e11b0723dc",
+    "destination": "0xD11eA422486a5F0406E39f96c68B443f9795819e"
+  },
+  {
+    "case": 689,
+    "phase": "setup",
+    "block": "0x186269448efae4e17cf4316bd791d36837e34144148d8c0f892427042c78c511",
+    "state": "0xaf661fe16a98a04bdacf2c95f73ab2b18f17d1f4e08b9c895a287268de6849d5",
+    "root": "0xe9d879a8cb77cb4606cf99f53db91abdcb3429125e55daf43ea950de21e6b035",
+    "receipts": "4672ee768a6299dd63b3a15119242059df19e4030c2a720e9459df2b47d987fc",
+    "gas": 62923,
+    "fixture_sha256": "98c09ea93a0e7c5a41e39278f0e60e98b3cb482943998fe37831c0c542ee3c71",
+    "destination": "0x73133E01f30f444611b60836ccA6f69ec6FE7716"
+  },
+  {
+    "case": 689,
+    "phase": "testing",
+    "block": "0x4e1133732158add1a8e361450877f8c3f07102f8ac29c9bfb30389ba4da4f4ac",
+    "state": "0xa9e38f5944c17d0de6a37a24ecad5a9e3fa40145c4eb6aca7db630f792c8290e",
+    "root": "0xb50fd309137ebe9164f1ee717b0f3112a0e507a429e11f0ca036c0071e85336f",
+    "receipts": "c504f9d8b2fe1ac072cb3c9f30daebc5f29a027822eda803294e57093d1a679e",
+    "gas": 99987618,
+    "fixture_sha256": "417f3bad82ac00a7331ec198ad310c949577c9c17c830b64df637b910fea4245",
+    "destination": "0x73133E01f30f444611b60836ccA6f69ec6FE7716"
+  },
+  {
+    "case": 704,
+    "phase": "testing",
+    "block": "0x19e6696073466e355498cb13ebd898f431f671357dde2b07da24bd56b7fd61f0",
+    "state": "0x7bc05cae8e0dfc0d7d970fc044a249d111ea925c77c8cd82e1b1b8571ef3326f",
+    "root": "0x9764a9b29133339b51f219a18d3bc2b617ce983cb602f95df5647fa4d7362828",
+    "receipts": "d442b9b021da7f0e205295bbfee15a543ea86c6001369d8f274736943b7ebf98",
+    "gas": 100000000,
+    "fixture_sha256": "363e44179efb6b89d9885b10879a34899e0d75649408cd72f3fa997ba7e5d5d5",
+    "destination": "0x2DA49af180C2eE02D1631E1d798e0272552F0860"
+  }
+]

@@ -1,5 +1,7 @@
 # Reth
 
+For Engine API measurements, use the [stateful full-node replay](stateful/README.md). The example below measures a host-independent loop.
+
 [Reth v2.12.1](https://github.com/paradigmxyz/reth/tree/v2.12.1) exposes `EvmFactory::configure_evm`. The example creates an `EthEvmConfig` with a custom factory that sets evm2's `InterpreterRunner`. It uses the unchanged upstream Reth crates.
 
 The runner hands the example's Osaka ALU loop to Guillotine and returns the same halt reason, gas and output to Reth's EVM. Reth still owns the message lifecycle. The runner accepts the fixed, host-independent fixture, with evm2 handling other bytecode or fork rules. This scope excludes node consensus, synchronization and RPC timing.

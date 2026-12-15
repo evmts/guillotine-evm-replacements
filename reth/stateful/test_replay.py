@@ -1,0 +1,101 @@
+import json
+import unittest
+from copy import deepcopy
+
+import replay
+
+
+class ParityTests(unittest.TestCase):
+    def setUp(self):
+        fields = dict(stack=replay.STACK, frames=1, max_depth=0, gas=100,
+                      revision=13, left=75, refund=0, output="0x", status="success",
+                      stop="Return", children="0x00")
+        self.stock = [dict(fields, backend="evm2", system=i % 5 != 2, to=str(i % 5))
+                      for i in range(45)]
+        self.candidate = [dict(x, backend="evmc", fusion="1", stop="Stop")
+                          for x in self.stock]
+
+    def test_equivalent_empty_success(self):
+        replay.verify_audit(self.stock, self.candidate)
+
+    def test_mismatches(self):
+        for name, value in dict(backend="evm2", gas=99, left=76, refund=1, status="revert",
+                                output="0x01", children="0xab", stack=1, frames=2,
+                                revision=14, max_depth=1, stop="Revert", fusion="0").items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                bad = deepcopy(self.candidate)
+                bad[0][name] = value
+                replay.verify_audit(self.stock, bad)
+
+    def test_nonempty_stop_is_not_return(self):
+        self.candidate[0]["output"] = self.stock[0]["output"] = "0xff"
+        with self.assertRaises(ValueError):
+            replay.verify_audit(self.stock, self.candidate)
+
+    def test_missing_frames_and_duplicate_system_calls(self):
+        with self.assertRaises(ValueError):
+            replay.verify_audit(self.stock[:-1], self.candidate[:-1])
+        self.candidate[0]["to"] = self.stock[0]["to"] = self.stock[1]["to"]
+        with self.assertRaises(ValueError):
+            replay.verify_audit(self.stock, self.candidate)
+
+    def test_per_block_destinations(self):
+        calls = [
+            "0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02",
+            "0x0000F90827F1C53a10cb7A02335B175320002935",
+            "target",
+            "0x00000961Ef480Eb55e80D19ad83579A64c007002",
+            "0x0000BBdDc7CE488642fb579F8B00f3a590007251",
+        ]
+        events = [dict(to=to, system=i != 2) for i, to in enumerate(calls)]
+        replay.verify_group(events, "target")
+        for bad in (events[:4], events[::-1], events * 2):
+            with self.assertRaises(ValueError):
+                replay.verify_group(bad, "target")
+        with self.assertRaises(ValueError):
+            replay.verify_group(events, "other")
+
+    def test_counters(self):
+        wb = dict(frames=45, failures=0, enabled=1, stores=3, published=2, discarded=1)
+        ev = dict(jit=1, initial_state=0, threshold=2, stats_available=1, keccak_cache=1, native=0,
+                  interpreted=45, failures=0, unhashed=0, contention=0)
+
+        def report(stats):
+            return f"RETH_EVMC_STATS {json.dumps(stats)}\nRETH_WB_STATS {json.dumps(wb)}"
+
+        replay.verify_stats(report(ev))
+        for field in ("failures", "unhashed", "contention", "native"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                replay.verify_stats(report(dict(ev, **{field: 1})))
+        with self.assertRaises(ValueError):
+            replay.verify_stats(report(ev) + "\n" + report(ev))
+
+    def test_metrics_include_fork_choice_only_in_combined(self):
+        a = replay.totals([dict(phase="setup", payload_ns=20, fc_ns=1),
+                           dict(phase="testing", payload_ns=30, fc_ns=4)])
+        self.assertEqual(a, dict(setup=20, testing=30, forkchoice=5, combined=55))
+        b = {k: v * 2 for k, v in a.items()}
+        pairs = [dict(stock=a, guillotine=b), dict(stock=b, guillotine=a)]
+        self.assertEqual(replay.summarize(pairs)["combined"], dict(median_ratio=1.25, wins=1))
+
+    def test_missing_child_digest(self):
+        a, b = self.stock[:5], self.candidate[:5]
+        for e in b:
+            e.update(calls=1, tstore=1, logs=1)
+        replay.verify_nested(a, b)
+        b[0]["children"] = "0xff"
+        with self.assertRaisesRegex(ValueError, "children"):
+            replay.verify_nested(a, b)
+
+    def test_wrong_receipt_digest(self):
+        ref = dict(block="hash", case=1, phase="setup", state="s", root="r", gas=5,
+                   receipts="wrong")
+        replies = iter([dict(status="VALID", latestValidHash="hash")] * 2 + [
+            dict(hash="hash", stateRoot="s", receiptsRoot="r", gasUsed="0x5"), []])
+        request = dict(method="test", params=[dict(transactions=[])])
+        with self.assertRaisesRegex(ValueError, "receipts"):
+            replay.replay_block(lambda *_: next(replies), ref, request, request)
+
+
+if __name__ == "__main__":
+    unittest.main()

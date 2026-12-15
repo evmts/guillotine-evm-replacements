@@ -1,0 +1,75 @@
+--- a/reth-2.12.1/Cargo.lock
++++ b/reth-2.12.1/Cargo.lock
+@@ -3757,8 +3757,6 @@
+ [[package]]
+ name = "evm2"
+ version = "1.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "98278115ebae2ab2e5c169e55fdb5698f23ec1aef3438e62b94e24171a9cf646"
+ dependencies = [
+  "alloy-consensus",
+  "alloy-eip7928",
+--- a/reth-2.12.1/Cargo.toml
++++ b/reth-2.12.1/Cargo.toml
+@@ -695,3 +695,6 @@
+
+ # networking
+ ipnet = "2.11"
++
++[patch.crates-io]
++evm2 = { path = "../evm2-1.0.0" }
+--- a/reth-2.12.1/crates/ethereum/evm/src/factory.rs
++++ b/reth-2.12.1/crates/ethereum/evm/src/factory.rs
+@@ -429,10 +429,12 @@
+
+     fn configure_evm(&self, evm: &mut evm2::Evm<'_, Self::Types>) {
+         #[cfg(feature = "jit")]
+-        self.configure_evm(evm);
+-
+-        #[cfg(not(feature = "jit"))]
+-        let _ = evm;
++        assert!(!self.backend().enabled(), "Guillotine requires --jit off");
++        static RUNNER: std::sync::LazyLock<Arc<dyn evm2::evm::InterpreterRunner<evm2::BaseEvmTypes>>> =
++            std::sync::LazyLock::new(|| Arc::new(guillotine::Guillotine {
++                stock: std::env::var("BENCH_MODE").as_deref() == Ok("stock"),
++            }));
++        evm.set_shared_interpreter_runner(Arc::clone(&RUNNER));
+     }
+ }
+
+@@ -705,3 +707,5 @@
+         assert_eq!(evm.config_spec_id(), SpecId::AMSTERDAM);
+     }
+ }
++
++mod guillotine {
+--- /dev/null
++++ b/reth-2.12.1/crates/ethereum/evm/build.rs
+@@ -0,0 +1,7 @@
++fn main() {
++    let dir = std::env::var("FRAME_LIB_DIR").unwrap();
++    println!("cargo:rerun-if-env-changed=FRAME_LIB_DIR");
++    println!("cargo:rerun-if-changed={dir}/libframe.a");
++    println!("cargo:rustc-link-search=native={dir}");
++    println!("cargo:rustc-link-lib=static=frame");
++}
+--- a/evm2-1.0.0/src/evm/mod.rs
++++ b/evm2-1.0.0/src/evm/mod.rs
+@@ -2015,14 +2015,14 @@
+             .as_ref()
+             .filter(|_| guard.evm.runner_supported == Some(true))
+             .cloned();
+-        let stop = if let Some(inspector) = inspector {
+-            interp_ref.run_inspect(guard.evm, inspector)
++        let stop = if inspector.is_some() {
++            std::process::abort()
+         } else if let Some(runner) = runner
+             && let Some(stop) = runner.run(interp_ref, guard.evm)
+         {
+             interp_ref.finish_run(stop)
+         } else {
+-            interp_ref.run(guard.evm)
++            std::process::abort()
+         };
+         guard.evm.current_frame = prev_frame;
+         guard.evm.interpreter_pool.push(interp);
