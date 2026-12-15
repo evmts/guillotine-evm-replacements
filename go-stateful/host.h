@@ -51,6 +51,8 @@ typedef struct {
  uint8_t log_count;
  uint8_t allow_direct;
  uint8_t allow_logs;
+ uint8_t lazy_tx;
+ size_t hash_count;
  int pre_commits;
  int pending_commits;
 } ExecArg;
@@ -75,6 +77,7 @@ typedef struct {
  uint8_t direct_ready;
  uint8_t direct_static;
  uint8_t code_heap;
+ uint8_t code_pinned;
  uint8_t *code_dst;
  size_t code_cap;
  size_t direct_code_len;
@@ -82,8 +85,13 @@ typedef struct {
  A direct_recipient;
  A direct_code_addr;
  W direct_value;
+ TxVal *tx_out;
+ guillotine_fast_call_req_v1 *fc_req;
+ A fc_delegate_addr;
+ uint8_t fc_has_delegate;
+ uint8_t fc_empty_ok;
 } Query;
-enum { EXISTS=1,GET,SET,BALANCE,SIZE,HASH,COPY,DESTROY,CALL,BLOCKHASH,LOG,WARM,SLOT,TLOAD,TSTORE };
+enum { EXISTS=1,GET,SET,BALANCE,SIZE,HASH,COPY,DESTROY,CALL,BLOCKHASH,LOG,WARM,SLOT,TLOAD,TSTORE,FAST_CALL,TXCTX };
 Res execute_host(uintptr_t id,ExecArg *arg,uint8_t *code,size_t len,uint8_t *input,size_t size,W *hashes,int rev);
 void release_host(Res *);
 int start_deep_worker(uintptr_t);

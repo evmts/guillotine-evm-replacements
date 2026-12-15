@@ -41,6 +41,17 @@ var (
 )
 
 func acquireHandle(st *HostStack) uintptr {
+	if st.poolSlot > 0 {
+		poolIdx := uint64(st.poolSlot - 1)
+		slot := &hostStackPool[poolIdx]
+		gen := (slot.gen + 1) & handleGenMask
+		if gen == 0 {
+			gen = 1
+		}
+		slot.gen = gen
+		slot.activeGen.Store(gen)
+		return uintptr((gen << handleBits) | poolIdx)
+	}
 	gen := handleGen.Add(1) & handleGenMask
 	if gen == 0 {
 		gen = handleGen.Add(1) & handleGenMask
@@ -52,6 +63,9 @@ func acquireHandle(st *HostStack) uintptr {
 	start := handleCursor.Add(1)
 	for probe := uint64(0); probe < 32; probe++ {
 		idx := (start + probe*17) & handleMask
+		if idx < hostStackPoolSlots {
+			idx += hostStackPoolSlots
+		}
 		if handleTable[idx].stack.CompareAndSwap(nil, st) {
 			return uintptr((gen << handleBits) | idx)
 		}
@@ -68,6 +82,13 @@ func lookupHandle(id uintptr) *HostStack {
 	}
 	idx := id & handleMask
 	gen := uint64(id) >> handleBits
+	if idx < hostStackPoolSlots {
+		slot := &hostStackPool[idx]
+		if slot.activeGen.Load() != gen {
+			panic("stale EVMC handle")
+		}
+		return &slot.stack
+	}
 	st := handleTable[idx].stack.Load()
 	if st == nil || st.slotGen != gen {
 		panic("stale EVMC handle")
@@ -84,6 +105,10 @@ func releaseHandle(id uintptr) {
 		return
 	}
 	idx := id & handleMask
+	if idx < hostStackPoolSlots {
+		hostStackPool[idx].activeGen.Store(0)
+		return
+	}
 	handleTable[idx].stack.Store(nil)
 }
 
@@ -93,6 +118,8 @@ type activeEntry struct {
 	wh warmCodeHinter
 	ib inputBorrower
 	dc directCaller
+	fc fastCaller
+	tp txProvider
 	lb logBatcher
 }
 
@@ -101,10 +128,15 @@ type activeEntry struct {
 type HostStack struct {
 	id           uintptr
 	slotGen      uint64
+	poolSlot     int32
 	active       []activeEntry
 	inlineActive [4]activeEntry
 	arg          C.ExecArg
+	fcReq        FastCallReq
+	fcPrep       FastCallPrep
 	hashes       []Word
+	pinner       runtime.Pinner
+	pinned       bool
 	deep         bool
 	borrowDepth  uint16
 	borrowOwner  uint16
@@ -116,17 +148,70 @@ type HostStack struct {
 	turn      cancellation
 }
 
+const hostStackPoolSlots = 64
+
+type hostStackPoolSlot struct {
+	inUse     atomic.Bool
+	_         [7]byte
+	activeGen atomic.Uint64
+	gen       uint64
+	_         [40]byte
+	stack     HostStack
+}
+
+var (
+	hostStackPool       [hostStackPoolSlots]hostStackPoolSlot
+	hostStackPoolCursor atomic.Uint64
+)
+
+func AcquireHostStack() *HostStack {
+	start := hostStackPoolCursor.Add(1)
+	for i := uint64(0); i < 8; i++ {
+		idx := (start + i*17) & (hostStackPoolSlots - 1)
+		if hostStackPool[idx].inUse.CompareAndSwap(false, true) {
+			st := &hostStackPool[idx].stack
+			st.poolSlot = int32(idx) + 1
+			return st
+		}
+	}
+	return new(HostStack)
+}
+
+func ReleaseHostStack(st *HostStack) {
+	if st == nil || st.poolSlot <= 0 {
+		return
+	}
+	idx := st.poolSlot - 1
+	st.poolSlot = 0
+	st.Cancelled = false
+	st.fault = nil
+	st.hashes = nil
+	st.fcPrep.Code = nil
+	st.turn = cancellation{}
+	hostStackPool[idx].inUse.Store(false)
+}
+
 func (stack *HostStack) push(h Host) uintptr {
-	if len(stack.active) == 0 {
+	curLen := len(stack.active)
+	if curLen == 0 {
 		stack.active = stack.inlineActive[:0]
 		stack.id = acquireHandle(stack)
+	} else if stack.active[curLen-1].h == h {
+		stack.active = append(stack.active, stack.active[curLen-1])
+		return stack.id
+	}
+	if fh, ok := h.(fullHost); ok {
+		stack.active = append(stack.active, activeEntry{h: h, w: fh, wh: fh, ib: fh, dc: fh, fc: fh, tp: fh, lb: fh})
+		return stack.id
 	}
 	w, _ := h.(writer)
 	wh, _ := h.(warmCodeHinter)
 	ib, _ := h.(inputBorrower)
 	dc, _ := h.(directCaller)
+	fc, _ := h.(fastCaller)
+	tp, _ := h.(txProvider)
 	lb, _ := h.(logBatcher)
-	stack.active = append(stack.active, activeEntry{h: h, w: w, wh: wh, ib: ib, dc: dc, lb: lb})
+	stack.active = append(stack.active, activeEntry{h: h, w: w, wh: wh, ib: ib, dc: dc, fc: fc, tp: tp, lb: lb})
 	return stack.id
 }
 
@@ -135,8 +220,13 @@ func (stack *HostStack) pop() {
 	stack.active[n] = activeEntry{}
 	stack.active = stack.active[:n]
 	if n == 0 {
+		if stack.pinned {
+			stack.pinner.Unpin()
+			stack.pinned = false
+		}
 		stack.fault = nil
 		stack.hashes = nil
+		stack.fcPrep.Code = nil
 		stack.borrowDepth = 0
 		stack.borrowOwner = 0
 		id := stack.id
@@ -164,6 +254,7 @@ type Tx struct {
 	Number, Time, Limit              uint64
 	Hashes                           []Word
 	Reuse                            bool
+	Lazy                             bool
 }
 
 type Result struct {
@@ -294,6 +385,54 @@ type DirectCallPrep struct {
 	CodeAddress       Address
 	Value             Word
 	Code              []byte
+}
+
+type txProvider interface {
+	FillTx() Tx
+}
+
+type FastCallReq struct {
+	Sender, To, CodeAddress Address
+	Value                   Word
+	AvailableGas            uint64
+	RequestedGas            uint64
+	ColdSurcharge           uint64
+	WarmDelegateCost        uint64
+	ColdDelegateCost        uint64
+	Kind                    int
+	Depth                   int
+	Static                  bool
+	PragueDelegation        bool
+	TryDirect               bool
+}
+
+type FastCallPrep struct {
+	DirectCallPrep
+	OOG          bool
+	ExtraGas     uint64
+	ForwardedGas uint64
+	Delegated    bool
+	EffCodeAddr  Address
+	HasDelegate  bool
+	DelegateAddr Address
+	HintLen      int
+	HintCode23   [23]byte
+	HintState    uint8
+}
+
+type fastCaller interface {
+	PrepareFastCall(*FastCallReq, *FastCallPrep)
+}
+
+type fullHost interface {
+	Host
+	writer
+	warmCodeHinter
+	inputBorrower
+	directCaller
+	fastCaller
+	txProvider
+	logBatcher
 }
 
 type directCaller interface {
@@ -438,10 +577,11 @@ func (st *HostStack) guardQuery(q *C.Query, prevBorrow uint16, isCall bool) {
 		// input offset as a length after a fault.
 		q.n = 0
 		q.v = C.W{}
-		if q.op == C.CALL {
+		if q.op == C.CALL || q.op == C.FAST_CALL {
 			q.result.status_code = -1
 			q.result.output_size = 0
 			q.call_out_inline = 0
+			q.direct_ready = 0
 		}
 	}
 }
@@ -450,7 +590,7 @@ func (st *HostStack) guardQuery(q *C.Query, prevBorrow uint16, isCall bool) {
 func goState(id C.uintptr_t, q *C.Query) {
 	stack := lookupHandle(uintptr(id))
 	prevBorrow := stack.borrowDepth
-	isCall := q.op == C.CALL
+	isCall := q.op == C.CALL || q.op == C.FAST_CALL
 	defer stack.guardQuery(q, prevBorrow, isCall)
 	if stack.fault != nil {
 		return
@@ -487,7 +627,214 @@ func goState(id C.uintptr_t, q *C.Query) {
 		}
 	}
 	h := active.h
-	if isCall {
+	if q.op == C.FAST_CALL {
+		req := q.fc_req
+		if req == nil {
+			panic("nil fast call request")
+		}
+		prep := &stack.fcPrep
+		*prep = FastCallPrep{}
+		if active.fc != nil {
+			fcReq := &stack.fcReq
+			*fcReq = FastCallReq{
+				Sender:           address(req.sender),
+				To:               address(req.recipient),
+				CodeAddress:      address(req.code_address),
+				Value:            word(req.value),
+				AvailableGas:     uint64(req.available_gas),
+				RequestedGas:     uint64(req.requested_gas),
+				ColdSurcharge:    uint64(req.cold_surcharge),
+				WarmDelegateCost: uint64(req.warm_delegate_cost),
+				ColdDelegateCost: uint64(req.cold_delegate_cost),
+				Kind:             int(req.kind),
+				Depth:            int(req.depth),
+				Static:           req.flags&1 != 0,
+				PragueDelegation: req.prague_delegation != 0,
+				TryDirect:        q.try_direct != 0,
+			}
+			active.fc.PrepareFastCall(fcReq, prep)
+		} else {
+			target := address(req.code_address)
+			_, wn := h.Query(Warm, target, Address{}, Word{}, Word{}, 0, nil, nil)
+			var extra uint64
+			if wn == 0 {
+				extra = uint64(req.cold_surcharge)
+			}
+			effCode := target
+			delegated := false
+			if req.prague_delegation != 0 {
+				_, sz := h.Query(Size, target, Address{}, Word{}, Word{}, 0, nil, nil)
+				if sz == 23 {
+					var b [23]byte
+					_, cn := h.Query(Copy, target, Address{}, Word{}, Word{}, 0, b[:], nil)
+					if cn == 23 && b[0] == 0xef && b[1] == 0x01 && b[2] == 0x00 {
+						var del Address
+						copy(del[:], b[3:23])
+						_, dwn := h.Query(Warm, del, Address{}, Word{}, Word{}, 0, nil, nil)
+						dcost := uint64(req.cold_delegate_cost)
+						if dwn != 0 {
+							dcost = uint64(req.warm_delegate_cost)
+						}
+						if extra > ^uint64(0)-dcost {
+							extra = ^uint64(0)
+						} else {
+							extra += dcost
+						}
+						prep.HasDelegate = true
+						prep.DelegateAddr = del
+						if del != effCode {
+							delegated = true
+							effCode = del
+						}
+					}
+				}
+			}
+			prep.ExtraGas = extra
+			if extra > uint64(req.available_gas) {
+				prep.OOG = true
+			} else {
+				rem := uint64(req.available_gas) - extra
+				maxFwd := rem - rem/64
+				fwd := uint64(req.requested_gas)
+				if fwd > maxFwd {
+					fwd = maxFwd
+				}
+				prep.ForwardedGas = fwd
+				prep.Delegated = delegated
+				prep.EffCodeAddr = effCode
+			}
+		}
+		req.extra_gas = C.uint64_t(prep.ExtraGas)
+		if prep.OOG {
+			req.oog = 1
+			q.result.status_code = C.EVMC_OUT_OF_GAS
+			return
+		}
+		req.forwarded_gas = C.uint64_t(prep.ForwardedGas)
+		req.oog = 0
+		if prep.HintState != 0 {
+			q.hint_len = C.size_t(prep.HintLen)
+			q.hint_state = C.uint8_t(prep.HintState)
+			if prep.HintState == 2 {
+				*(*[23]byte)(unsafe.Pointer(&q.hint_code23[0])) = prep.HintCode23
+			}
+		}
+		if prep.HasDelegate {
+			q.fc_has_delegate = 1
+			q.fc_delegate_addr = a(prep.DelegateAddr)
+		}
+		if prep.Mode == 2 {
+			q.fc_empty_ok = 1
+			q.result.status_code = 0
+			q.result.gas_left = C.int64_t(prep.ForwardedGas)
+			return
+		}
+		if prep.Mode == 1 {
+			n := len(prep.Code)
+			if n > 256 {
+				p := unsafe.SliceData(prep.Code)
+				stack.pinner.Pin(p)
+				stack.pinned = true
+				q.code_dst = (*C.uint8_t)(unsafe.Pointer(p))
+				q.code_pinned = 1
+			} else {
+				var dst *C.uint8_t
+				if n <= int(q.code_cap) && q.code_dst != nil {
+					dst = q.code_dst
+				} else {
+					p := C.malloc(C.size_t(n))
+					if p == nil {
+						panic("EVMC direct code allocation failed")
+					}
+					dst = (*C.uint8_t)(p)
+					q.code_dst = dst
+					q.code_heap = 1
+				}
+				copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), n), prep.Code)
+			}
+			q.direct_code_len = C.size_t(n)
+			q.direct_sender = a(prep.Sender)
+			q.direct_recipient = a(prep.Recipient)
+			q.direct_code_addr = a(prep.CodeAddress)
+			q.direct_value = w(prep.Value)
+			if prep.Static {
+				q.direct_static = 1
+			}
+			q.direct_ready = 1
+			prep.Code = nil
+			return
+		}
+		canBorrowCall := req.kind == C.EVMC_CALL || req.kind == C.EVMC_DELEGATECALL || req.kind == C.EVMC_CALLCODE
+		if canBorrowCall && len(stack.active) <= 0xffff {
+			stack.borrowDepth = uint16(len(stack.active))
+		} else {
+			stack.borrowDepth = 0
+		}
+		var input []byte
+		if req.input_size == 0 {
+			input = emptyBytes
+		} else if canBorrowCall && active.ib != nil && active.ib.AllowsBorrowedInput() {
+			input = borrowCBytes(req.input_data, req.input_size)
+		} else {
+			input = copyCBytes(req.input_data, req.input_size)
+		}
+		r := h.Call(Message{
+			From:        address(req.sender),
+			To:          address(req.recipient),
+			CodeAddress: prep.EffCodeAddr,
+			Value:       word(req.value),
+			Gas:         prep.ForwardedGas,
+			Kind:        int(req.kind),
+			Depth:       int(req.depth),
+			Static:      req.flags&1 != 0,
+			Delegated:   prep.Delegated,
+			Input:       input,
+		})
+		if stack.fault != nil {
+			return
+		}
+		q.result.status_code = C.enum_evmc_status_code(r.Status)
+		q.result.gas_left = C.int64_t(r.Left)
+		q.result.gas_refund = C.int64_t(r.Refund)
+		q.result.create_address = a(r.Created)
+		if n := len(r.Output); n > 0 {
+			q.result.output_size = C.size_t(n)
+			if n <= int(q.call_out_cap) && q.call_out != nil {
+				copy(unsafe.Slice((*byte)(unsafe.Pointer(q.call_out)), n), r.Output)
+				q.call_out_inline = 1
+			} else {
+				q.result.output_data = (*C.uint8_t)(C.CBytes(r.Output))
+			}
+		}
+		return
+	}
+	if q.op == C.TXCTX {
+		if active.tp == nil {
+			panic("unexpected lazy tx context")
+		}
+		t := active.tp.FillTx()
+		if t.Number > 1<<63-1 || t.Time > 1<<63-1 || t.Limit > 1<<63-1 {
+			panic("EVMC block context exceeds int64")
+		}
+		if q.tx_out == nil {
+			panic("nil tx_out")
+		}
+		*q.tx_out = C.TxVal{
+			price:  w(t.Price),
+			origin: a(t.Origin),
+			miner:  a(t.Miner),
+			number: C.int64_t(t.Number),
+			time:   C.int64_t(t.Time),
+			limit:  C.int64_t(t.Limit),
+			random: w(t.Random),
+			chain:  w(t.Chain),
+			base:   w(t.Base),
+			blob:   w(t.Blob),
+			count:  C.size_t(len(stack.hashes)),
+		}
+		return
+	}
+	if q.op == C.CALL {
 		m := q.msg
 		if m.gas < 0 {
 			panic("negative child gas")
@@ -509,19 +856,27 @@ func goState(id C.uintptr_t, q *C.Query) {
 			}
 			if prep.Mode == 1 {
 				n := len(prep.Code)
-				var dst *C.uint8_t
-				if n <= int(q.code_cap) && q.code_dst != nil {
-					dst = q.code_dst
+				if n > 256 {
+					p := unsafe.SliceData(prep.Code)
+					stack.pinner.Pin(p)
+					stack.pinned = true
+					q.code_dst = (*C.uint8_t)(unsafe.Pointer(p))
+					q.code_pinned = 1
 				} else {
-					p := C.malloc(C.size_t(n))
-					if p == nil {
-						panic("EVMC direct code allocation failed")
+					var dst *C.uint8_t
+					if n <= int(q.code_cap) && q.code_dst != nil {
+						dst = q.code_dst
+					} else {
+						p := C.malloc(C.size_t(n))
+						if p == nil {
+							panic("EVMC direct code allocation failed")
+						}
+						dst = (*C.uint8_t)(p)
+						q.code_dst = dst
+						q.code_heap = 1
 					}
-					dst = (*C.uint8_t)(p)
-					q.code_dst = dst
-					q.code_heap = 1
+					copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), n), prep.Code)
 				}
-				copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), n), prep.Code)
 				q.direct_code_len = C.size_t(n)
 				q.direct_sender = a(prep.Sender)
 				q.direct_recipient = a(prep.Recipient)
@@ -543,7 +898,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 		var input []byte
 		if m.input_size == 0 {
 			input = emptyBytes
-		} else if canBorrowCall && active.ib != nil && active.ib.AllowsBorrowedInput() {
+		} else if (canBorrowCall || m.kind == C.EVMC_CREATE || m.kind == C.EVMC_CREATE2) && active.ib != nil && active.ib.AllowsBorrowedInput() {
 			input = borrowCBytes(m.input_data, m.input_size)
 		} else {
 			input = copyCBytes(m.input_data, m.input_size)
@@ -734,23 +1089,31 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 		panic("unrepresentable message")
 	}
 	if !t.Reuse || len(stack.active) == 1 {
-		if t.Number > 1<<63-1 || t.Time > 1<<63-1 || t.Limit > 1<<63-1 {
-			panic("EVMC block context exceeds int64")
+		if t.Lazy && stack.active[len(stack.active)-1].tp != nil {
+			stack.arg.lazy_tx = 1
+			stack.arg.hash_count = C.size_t(len(t.Hashes))
+			stack.hashes = t.Hashes
+		} else {
+			if t.Number > 1<<63-1 || t.Time > 1<<63-1 || t.Limit > 1<<63-1 {
+				panic("EVMC block context exceeds int64")
+			}
+			stack.arg.lazy_tx = 0
+			stack.arg.tx = C.TxVal{
+				price:  w(t.Price),
+				origin: a(t.Origin),
+				miner:  a(t.Miner),
+				number: C.int64_t(t.Number),
+				time:   C.int64_t(t.Time),
+				limit:  C.int64_t(t.Limit),
+				random: w(t.Random),
+				chain:  w(t.Chain),
+				base:   w(t.Base),
+				blob:   w(t.Blob),
+				count:  C.size_t(len(t.Hashes)),
+			}
+			stack.arg.hash_count = C.size_t(len(t.Hashes))
+			stack.hashes = t.Hashes
 		}
-		stack.arg.tx = C.TxVal{
-			price:  w(t.Price),
-			origin: a(t.Origin),
-			miner:  a(t.Miner),
-			number: C.int64_t(t.Number),
-			time:   C.int64_t(t.Time),
-			limit:  C.int64_t(t.Limit),
-			random: w(t.Random),
-			chain:  w(t.Chain),
-			base:   w(t.Base),
-			blob:   w(t.Blob),
-			count:  C.size_t(len(t.Hashes)),
-		}
-		stack.hashes = t.Hashes
 	}
 	// Client creation owns code deposit. Execute initcode as a funded frame.
 	stack.arg.msg = C.MsgVal{

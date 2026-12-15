@@ -139,6 +139,49 @@ struct evmc_vm {
 struct evmc_vm *evmc_create_guillotine(void);
 /* Filename-derived factory used by evmc_load("libguillotine_evmc.so"). */
 struct evmc_vm *evmc_create_guillotine_evmc(void);
+/* Optional additive entry point: writes output <= out_cap directly into out_buf with release == NULL. */
+typedef struct evmc_result (*guillotine_execute_into_v1)(
+    struct evmc_vm *vm,
+    const struct evmc_host_interface *host,
+    struct evmc_host_context *context,
+    enum evmc_revision rev,
+    const struct evmc_message *msg,
+    const uint8_t *code,
+    size_t code_size,
+    uint8_t *out_buf,
+    size_t out_cap);
+
+/* Optional additive fused warm + EIP-7702 + gas-split + nested call callback. */
+typedef struct guillotine_fast_call_req_v1 {
+    enum evmc_call_kind kind;
+    uint32_t flags;
+    int32_t depth;
+    uint32_t prague_delegation;
+    uint64_t available_gas;
+    uint64_t requested_gas;
+    uint64_t cold_surcharge;
+    uint64_t warm_delegate_cost;
+    uint64_t cold_delegate_cost;
+    evmc_address recipient;
+    evmc_address sender;
+    evmc_address code_address;
+    uint8_t _addr_pad[4];
+    evmc_uint256be value;
+    const uint8_t *input_data;
+    size_t input_size;
+    uint64_t extra_gas;
+    uint64_t forwarded_gas;
+    uint8_t oog;
+    uint8_t _pad[7];
+} guillotine_fast_call_req_v1;
+
+typedef struct evmc_result (*guillotine_fast_call_fn_v1)(
+    struct evmc_host_context *context,
+    guillotine_fast_call_req_v1 *req);
+
+typedef int (*guillotine_fast_call_bind_v1)(
+    struct evmc_vm *vm,
+    guillotine_fast_call_fn_v1 fn);
 
 #ifdef __cplusplus
 }

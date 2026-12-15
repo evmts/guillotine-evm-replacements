@@ -11,9 +11,11 @@ typedef struct {
  uint8_t *code_buf;
  size_t code_used;
 } HostThread;
+_Static_assert(sizeof(guillotine_fast_call_req_v1)==192,"fast_call_req ABI size");
 struct evmc_host_context {
  uintptr_t id;
- const Tx *tx;
+ Tx *tx;
+ int *tx_loaded;
  HostThread *ts;
  int rev;
  int failed;
@@ -61,7 +63,10 @@ extern int goDirectRevert(uintptr_t,int);
 extern void goDirectInvalid(uintptr_t,int,int64_t);
 static guillotine_bind_v1 wb_bind;
 static int (*wb_stats)(struct evmc_vm*,struct guillotine_wb_stats_v1*);
+static guillotine_execute_into_v1 exec_into;
+static guillotine_fast_call_bind_v1 fc_bind;
 static const struct evmc_host_interface callbacks;
+static Res fast_call(H *h,guillotine_fast_call_req_v1 *req);
 static _Thread_local int on_deep_stack;
 static int needs_deep_stack(int depth);
 
@@ -137,6 +142,7 @@ static void register_wb(struct evmc_vm *vm){
  if(!wb_bind || !wb_stats || wb_bind(vm,wb_load,wb_apply)!=1 ||
     vm->set_option(vm,"writeback_empty","0") || vm->set_option(vm,"writeback","1") || vm->set_option(vm,"writeback_batch","1") ||
     wb_stats(vm,&cfg)!=1 || cfg.enabled!=1 || cfg.batched!=1 || cfg.failures)abort();
+ if(fc_bind && fc_bind(vm,fast_call)!=1)abort();
 }
 
 extern void goState(uintptr_t,Query *);
@@ -145,7 +151,7 @@ static void query(H*h,Query*q){
  if(h->failed){
   q->n=0;
   q->v=(W){0};
-  if(q->op==CALL){
+  if(q->op==CALL || q->op==FAST_CALL){
    q->result.status_code=-1;
    q->result.output_size=0;
    q->call_out_inline=0;
@@ -196,68 +202,64 @@ static size_t copy_code(H*h,const A*a,size_t off,uint8_t*p,size_t n){
 }
 static bool destroy(H*h,const A*a,const A*b){ h->hint_state=0; invalidate_warm_hints(); Query q={.op=DESTROY,.a=*a,.b=*b}; query(h,&q);return q.n; }
 static void free_output(const Res*r){free((void*)r->output_data);}
-static Res call(H*h,const Msg*m){
- h->hint_state=0;
- if(h->failed)return (Res){.status_code=-1};
- int try_direct = h->allow_direct &&
-                  (m->kind==EVMC_CALL || m->kind==EVMC_DELEGATECALL || m->kind==EVMC_CALLCODE) &&
-                  (on_deep_stack || !needs_deep_stack(m->depth));
- Query q={.op=CALL,.msg=m,.call_out=h->call_out,.call_out_cap=HOST_INLINE_OUT};
+static void record_warm_entry(const A *a,size_t len,const uint8_t *code23,uint8_t state){
+ for(int i=0;i<tls_warm.count;i++){
+  if(memcmp(&tls_warm.addrs[i],a,sizeof(A))==0){
+   if(state!=0){
+    tls_warm.lens[i]=len;
+    tls_warm.states[i]=state;
+    if(state==2 && code23)memcpy(tls_warm.code23[i],code23,23);
+   }
+   return;
+  }
+ }
+ if(tls_warm.count<HOST_WARM_CACHE){
+  int idx=tls_warm.count++;
+  tls_warm.addrs[idx]=*a;
+  tls_warm.lens[idx]=len;
+  tls_warm.states[idx]=state;
+  if(state==2 && code23)memcpy(tls_warm.code23[idx],code23,23);
+ }
+}
+static Res run_direct_child(H *h,int32_t depth,int64_t gas,const uint8_t *input_data,size_t input_size,Query *q,size_t saved_code_used){
  HostThread *ts=h->ts;
- size_t saved_code_used=0;
- if(try_direct){
-  if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
-  saved_code_used=ts->code_used;
-  q.try_direct=1;
-  if(ts->code_buf && ts->code_used<HOST_CODE_BUF_CAP){
-   q.code_dst=ts->code_buf+ts->code_used;
-   q.code_cap=HOST_CODE_BUF_CAP-ts->code_used;
-  }
- }
- query(h,&q);
- if(!q.direct_ready){
-  invalidate_warm_hints();
-  if(q.call_out_inline){
-   q.result.output_data=h->call_out;
-   q.result.release=NULL;
-  } else if(q.result.output_data){
-   q.result.release=free_output;
-  }
-  return q.result;
- }
- uint8_t *child_code=q.code_dst;
- size_t child_code_len=q.direct_code_len;
- int child_code_heap=q.code_heap;
- if(!child_code_heap)ts->code_used=saved_code_used+child_code_len;
+ uint8_t *child_code=q->code_dst;
+ size_t child_code_len=q->direct_code_len;
+ int child_code_heap=q->code_heap;
+ int child_code_pinned=q->code_pinned;
+ if(!child_code_heap && !child_code_pinned)ts->code_used=saved_code_used+child_code_len;
  int saved_warm=tls_warm.count;
  H ch;
  ch.id=h->id;
  ch.tx=h->tx;
+ ch.tx_loaded=h->tx_loaded;
  ch.ts=ts;
  ch.rev=h->rev;
  ch.failed=0;
  ch.allow_direct=1;
  ch.allow_logs=h->allow_logs;
- ch.is_static=q.direct_static!=0;
+ ch.is_static=q->direct_static!=0;
  ch.hint_state=0;
  Msg cmsg={
   .kind=EVMC_CALL,
-  .flags=q.direct_static ? EVMC_STATIC : 0,
-  .depth=m->depth,
-  .gas=m->gas,
-  .recipient=q.direct_recipient,
-  .sender=q.direct_sender,
-  .input_data=m->input_data,
-  .input_size=m->input_size,
-  .value=q.direct_value,
+  .flags=q->direct_static ? EVMC_STATIC : 0,
+  .depth=depth,
+  .gas=gas,
+  .recipient=q->direct_recipient,
+  .sender=q->direct_sender,
+  .input_data=input_data,
+  .input_size=input_size,
+  .value=q->direct_value,
   .create2_salt=(W){0},
-  .code_address=q.direct_code_addr,
+  .code_address=q->direct_code_addr,
   .code=NULL,
   .code_size=0,
  };
- Res cres=ts->vm->execute(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len);
+ Res cres=exec_into
+  ? exec_into(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len,h->call_out,HOST_INLINE_OUT)
+  : ts->vm->execute(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len);
  if(child_code_heap)free(child_code);
- else ts->code_used=saved_code_used;
+ else if(!child_code_pinned)ts->code_used=saved_code_used;
  if(ch.failed){
   tls_wb.count=0;
   tls_wb.pre_commits=0;
@@ -271,7 +273,7 @@ static Res call(H*h,const Msg*m){
  }
  if(cres.status_code<0 || cres.status_code>17 || cres.status_code==15 || cres.status_code==16 ||
     (cres.output_size!=0 && cres.output_data==NULL) ||
-    cres.gas_left<0 || cres.gas_left>m->gas ||
+    cres.gas_left<0 || cres.gas_left>gas ||
     (cres.status_code!=0 && cres.gas_refund!=0) ||
     (cres.status_code!=0 && cres.status_code!=2 && (cres.gas_left!=0 || cres.output_size!=0))){
   tls_wb.count=0;
@@ -307,7 +309,57 @@ static Res call(H*h,const Msg*m){
  }
  return cres;
 }
-static Tx context(H*h){return *h->tx;}
+static Res call(H*h,const Msg*m){
+ h->hint_state=0;
+ if(h->failed)return (Res){.status_code=-1};
+ int try_direct = h->allow_direct &&
+                  (m->kind==EVMC_CALL || m->kind==EVMC_DELEGATECALL || m->kind==EVMC_CALLCODE) &&
+                  (on_deep_stack || !needs_deep_stack(m->depth));
+ Query q={.op=CALL,.msg=m,.call_out=h->call_out,.call_out_cap=HOST_INLINE_OUT};
+ HostThread *ts=h->ts;
+ size_t saved_code_used=0;
+ if(try_direct){
+  if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
+  saved_code_used=ts->code_used;
+  q.try_direct=1;
+  if(ts->code_buf && ts->code_used<HOST_CODE_BUF_CAP){
+   q.code_dst=ts->code_buf+ts->code_used;
+   q.code_cap=HOST_CODE_BUF_CAP-ts->code_used;
+  }
+ }
+ query(h,&q);
+ if(!q.direct_ready){
+  invalidate_warm_hints();
+  if(q.call_out_inline){
+   q.result.output_data=h->call_out;
+   q.result.release=NULL;
+  } else if(q.result.output_data){
+   q.result.release=free_output;
+  }
+  return q.result;
+ }
+ return run_direct_child(h,m->depth,m->gas,m->input_data,m->input_size,&q,saved_code_used);
+}
+static Tx context(H*h){
+ if(!*h->tx_loaded){
+  TxVal tv;
+  Query q={.op=TXCTX,.tx_out=&tv};
+  query(h,&q);
+  if(h->failed)return (Tx){0};
+  h->tx->price=tv.price;
+  h->tx->origin=tv.origin;
+  h->tx->miner=tv.miner;
+  h->tx->number=tv.number;
+  h->tx->time=tv.time;
+  h->tx->limit=tv.limit;
+  h->tx->random=tv.random;
+  h->tx->chain=tv.chain;
+  h->tx->base=tv.base;
+  h->tx->blob=tv.blob;
+  *h->tx_loaded=1;
+ }
+ return *h->tx;
+}
 static W blockhash(H*h,int64_t n){ Query q={.op=BLOCKHASH,.n=n}; query(h,&q);return q.v; }
 static void emit(H*h,const A*a,const uint8_t*d,size_t n,const W*t,size_t l){
  if(h->failed || h->is_static || l>4 || (n>0 && d==NULL) || (l>0 && t==NULL)){
@@ -378,6 +430,121 @@ static int warm(H*h,const A*a){
 static int slot(H*h,const A*a,const W*k){ Query q={.op=SLOT,.a=*a,.k=*k}; query(h,&q);return q.n; }
 static W tload(H*h,const A*a,const W*k){ Query q={.op=TLOAD,.a=*a,.k=*k}; query(h,&q);return q.v; }
 static void tstore(H*h,const A*a,const W*k,const W*v){ Query q={.op=TSTORE,.a=*a,.k=*k,.v=*v}; query(h,&q); }
+static Res fast_call(H *h,guillotine_fast_call_req_v1 *req){
+ if(h->failed)return (Res){.status_code=-1};
+ if(!h->allow_direct){
+  uint64_t extra=0;
+  if(!warm(h,&req->code_address))extra=req->cold_surcharge;
+  if(h->failed)return (Res){.status_code=-1};
+  A eff_code=req->code_address;
+  uint32_t flags=req->flags;
+  if(req->prague_delegation){
+   if(size(h,&req->code_address)==23){
+    uint8_t buf[23];
+    if(copy_code(h,&req->code_address,0,buf,23)==23 && buf[0]==0xef && buf[1]==0x01 && buf[2]==0x00){
+     A del;
+     memcpy(del.bytes,buf+3,20);
+     uint64_t dcost=warm(h,&del) ? req->warm_delegate_cost : req->cold_delegate_cost;
+     extra=(extra > UINT64_MAX - dcost) ? UINT64_MAX : extra + dcost;
+     if(memcmp(del.bytes,eff_code.bytes,20)!=0){
+      flags|=2u;
+      eff_code=del;
+     }
+    }
+   }
+   if(h->failed)return (Res){.status_code=-1};
+  }
+  if(extra > req->available_gas){
+   req->extra_gas=extra;
+   req->oog=1;
+   return (Res){.status_code=EVMC_OUT_OF_GAS};
+  }
+  uint64_t rem=req->available_gas - extra;
+  uint64_t max_fwd=rem - rem/64;
+  uint64_t fwd=req->requested_gas < max_fwd ? req->requested_gas : max_fwd;
+  req->extra_gas=extra;
+  req->forwarded_gas=fwd;
+  req->oog=0;
+  Msg m={
+   .kind=req->kind,
+   .flags=flags,
+   .depth=req->depth,
+   .gas=(int64_t)fwd,
+   .recipient=req->recipient,
+   .sender=req->sender,
+   .input_data=req->input_data,
+   .input_size=req->input_size,
+   .value=req->value,
+   .create2_salt=(W){0},
+   .code_address=eff_code,
+   .code=NULL,
+   .code_size=0,
+  };
+  return call(h,&m);
+ }
+ h->hint_state=0;
+ for(int i=0;i<tls_warm.count;i++){
+  if(memcmp(&tls_warm.addrs[i],&req->code_address,sizeof(A))==0){
+   if(tls_warm.states[i]==1 || !req->prague_delegation){
+    uint64_t rem=req->available_gas;
+    uint64_t max_fwd=rem - rem/64;
+    uint64_t fwd=req->requested_gas < max_fwd ? req->requested_gas : max_fwd;
+    req->extra_gas=0;
+    req->forwarded_gas=fwd;
+    req->oog=0;
+    Msg m={
+     .kind=req->kind,
+     .flags=req->flags,
+     .depth=req->depth,
+     .gas=(int64_t)fwd,
+     .recipient=req->recipient,
+     .sender=req->sender,
+     .input_data=req->input_data,
+     .input_size=req->input_size,
+     .value=req->value,
+     .create2_salt=(W){0},
+     .code_address=req->code_address,
+     .code=NULL,
+     .code_size=0,
+    };
+    return call(h,&m);
+   }
+   break;
+  }
+ }
+ int try_direct=(req->kind==EVMC_CALL || req->kind==EVMC_DELEGATECALL || req->kind==EVMC_CALLCODE) &&
+                (on_deep_stack || !needs_deep_stack(req->depth));
+ Query q={.op=FAST_CALL,.fc_req=req,.call_out=h->call_out,.call_out_cap=HOST_INLINE_OUT};
+ HostThread *ts=h->ts;
+ size_t saved_code_used=0;
+ if(try_direct){
+  if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
+  saved_code_used=ts->code_used;
+  q.try_direct=1;
+  if(ts->code_buf && ts->code_used<HOST_CODE_BUF_CAP){
+   q.code_dst=ts->code_buf+ts->code_used;
+   q.code_cap=HOST_CODE_BUF_CAP-ts->code_used;
+  }
+ }
+ query(h,&q);
+ if(h->failed)return (Res){.status_code=-1};
+ if(req->oog)return (Res){.status_code=EVMC_OUT_OF_GAS};
+ record_warm_entry(&req->code_address,q.hint_len,q.hint_state==2 ? q.hint_code23 : NULL,q.hint_state);
+ if(q.fc_has_delegate){
+  record_warm_entry(&q.fc_delegate_addr,0,NULL,0);
+ }
+ if(!q.direct_ready){
+  if(!q.fc_empty_ok)invalidate_warm_hints();
+  if(q.call_out_inline){
+   q.result.output_data=h->call_out;
+   q.result.release=NULL;
+  } else if(q.result.output_data){
+   q.result.release=free_output;
+  }
+  return q.result;
+ }
+ return run_direct_child(h,req->depth,(int64_t)req->forwarded_gas,req->input_data,req->input_size,&q,saved_code_used);
+}
 struct evmc_host_interface {
  bool (*exists)(H*,const A*);
  W (*get)(H*,const A*,const W*);
@@ -427,6 +594,8 @@ static void init_host(void){
   approved_dso=lib;
   wb_bind=dlsym(lib,"guillotine_evmc_writeback_v1");
   wb_stats=dlsym(lib,"guillotine_evmc_writeback_stats_v1");
+  exec_into=dlsym(lib,"guillotine_evmc_execute_into_v1");
+  fc_bind=dlsym(lib,"guillotine_evmc_fast_call_v1");
  }
  if(!wb_bind||!wb_stats||!lib||!(factory=dlsym(lib,"evmc_create_guillotine"))||pthread_key_create(&key,drop))abort();
 }
@@ -448,25 +617,36 @@ static Res invoke(uintptr_t id,ExecArg *arg,uint8_t *code,size_t len,uint8_t *in
   if(!ts||pthread_setspecific(key,ts))abort();
   ts->vm=vm;
  }
- Tx root_tx={
-  .price=arg->tx.price,
-  .origin=arg->tx.origin,
-  .miner=arg->tx.miner,
-  .number=arg->tx.number,
-  .time=arg->tx.time,
-  .limit=arg->tx.limit,
-  .random=arg->tx.random,
-  .chain=arg->tx.chain,
-  .base=arg->tx.base,
-  .blob=arg->tx.blob,
-  .hashes=hashes,
-  .count=arg->tx.count,
-  .initcodes=NULL,
-  .n=0,
- };
+ Tx root_tx;
+ int root_tx_loaded=0;
+ if(!arg->lazy_tx){
+  root_tx=(Tx){
+   .price=arg->tx.price,
+   .origin=arg->tx.origin,
+   .miner=arg->tx.miner,
+   .number=arg->tx.number,
+   .time=arg->tx.time,
+   .limit=arg->tx.limit,
+   .random=arg->tx.random,
+   .chain=arg->tx.chain,
+   .base=arg->tx.base,
+   .blob=arg->tx.blob,
+   .hashes=hashes,
+   .count=arg->tx.count,
+   .initcodes=NULL,
+   .n=0,
+  };
+  root_tx_loaded=1;
+ } else {
+  root_tx.hashes=hashes;
+  root_tx.count=arg->hash_count;
+  root_tx.initcodes=NULL;
+  root_tx.n=0;
+ }
  H h;
  h.id=id;
  h.tx=&root_tx;
+ h.tx_loaded=&root_tx_loaded;
  h.ts=ts;
  h.rev=rev;
  h.failed=0;
@@ -499,7 +679,9 @@ static Res invoke(uintptr_t id,ExecArg *arg,uint8_t *code,size_t len,uint8_t *in
   .code_size=0,
  };
  int no_inline=arg->no_inline;
- Res result=ts->vm->execute(ts->vm,&callbacks,&h,rev,&msg,code,len);
+ Res result=(!no_inline && exec_into)
+  ? exec_into(ts->vm,&callbacks,&h,rev,&msg,code,len,arg->out,HOST_INLINE_OUT)
+  : ts->vm->execute(ts->vm,&callbacks,&h,rev,&msg,code,len);
  arg->wb_count=0;
  arg->log_count=0;
  arg->log_data_len=0;
@@ -574,8 +756,10 @@ static Res invoke(uintptr_t id,ExecArg *arg,uint8_t *code,size_t len,uint8_t *in
   }
  }
  if(can_inline_out){
-  memcpy(arg->out,result.output_data,result.output_size);
-  if(result.release)result.release(&result);
+  if(result.output_data!=arg->out){
+   memcpy(arg->out,result.output_data,result.output_size);
+   if(result.release)result.release(&result);
+  }
   result.output_data=NULL;
   result.release=NULL;
   arg->copied=1;

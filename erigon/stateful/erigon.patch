@@ -26,7 +26,7 @@
 +	evmcDelegate    *[20]byte
 +	evmcDelegateVal [20]byte
 +	frameTrace      fulltrace.Trace
-+	workerHosts     fulltrace.HostStack
++	workerHosts     *fulltrace.HostStack
 +	host            stateHost
  	// Context provides auxiliary blockchain related information
  	Context evmtypes.BlockContext

@@ -175,3 +175,45 @@ func (s *StateDB) GuillotineWarmWithCodeHint(addr common.Address) (warm bool, co
 	}
 	return warm, 0, code23, 0
 }
+
+// GuillotineWarmAddress warms addr in the access list and returns true if already warm.
+func (s *StateDB) GuillotineWarmAddress(addr common.Address) bool {
+	if s.accessList.AddAddress(addr) {
+		s.journal.accessListAddAccount(addr)
+		return false
+	}
+	return true
+}
+
+// GuillotineWarmAndDirectCall warms target in the access list and, when witness
+// and BAL tracking are inactive and non-delegated non-empty code is resident in
+// RAM (and caller exists if required), returns the code in a single lookup.
+func (s *StateDB) GuillotineWarmAndDirectCall(caller, target common.Address, needCallerExist bool) (warm bool, code []byte, fastOK bool, codeSize int, code23 [23]byte, hintState uint8) {
+	if s.accessList.AddAddress(target) {
+		s.journal.accessListAddAccount(target)
+	} else {
+		warm = true
+	}
+	if s.witness != nil || s.stateAccessList != nil {
+		return warm, nil, false, 0, code23, 0
+	}
+	obj := s.stateObjects[target]
+	if obj == nil {
+		return warm, nil, false, 0, code23, 0
+	}
+	if len(obj.code) != 0 {
+		n := len(obj.code)
+		if n == 23 {
+			copy(code23[:], obj.code)
+			return warm, nil, false, 23, code23, 2
+		}
+		if !obj.empty() && (!needCallerExist || s.stateObjects[caller] != nil) {
+			return warm, obj.code, true, n, code23, 1
+		}
+		return warm, nil, false, n, code23, 1
+	}
+	if bytes.Equal(obj.CodeHash(), types.EmptyCodeHash.Bytes()) {
+		return warm, nil, false, 0, code23, 1
+	}
+	return warm, nil, false, 0, code23, 0
+}

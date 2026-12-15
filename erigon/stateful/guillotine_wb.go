@@ -42,9 +42,13 @@ func (ibs *IntraBlockState) GuillotineReadSlot(addr accounts.Address, key accoun
 		warm = !added
 	}
 	if ibs.versionMap == nil {
-		so, err := ibs.getStateObject(addr, true)
-		if err != nil {
-			return orig, cur, warm, false
+		so := ibs.stateObjects[addr]
+		if so == nil {
+			var err error
+			so, err = ibs.getStateObject(addr, true)
+			if err != nil {
+				return orig, cur, warm, false
+			}
 		}
 		if so == nil || so.deleted {
 			return orig, cur, warm, true
@@ -79,10 +83,21 @@ func (ibs *IntraBlockState) GuillotineReadSlot(addr accounts.Address, key accoun
 // batch using a single state-object lookup on serial blocks while preserving
 // full versioned OCC writes when versionMap != nil.
 func (ibs *IntraBlockState) GuillotinePublish(addr accounts.Address, changes []GuillotineChange) bool {
+	return ibs.GuillotinePublishHint(addr, changes, [32]byte{}, accounts.StorageKey{}, false)
+}
+
+// GuillotinePublishHint is identical to GuillotinePublish, reusing a cached
+// interned StorageKey when a change key matches hintWord.
+func (ibs *IntraBlockState) GuillotinePublishHint(addr accounts.Address, changes []GuillotineChange, hintWord [32]byte, hintKey accounts.StorageKey, hasHint bool) bool {
 	if ibs.versionMap != nil {
 		for i := range changes {
 			r := &changes[i]
-			k := accounts.InternKey(r.Key)
+			var k accounts.StorageKey
+			if hasHint && r.Key == hintWord {
+				k = hintKey
+			} else {
+				k = accounts.InternKey(r.Key)
+			}
 			cur, err := ibs.GetState(addr, k)
 			if err != nil || cur.Bytes32() != r.Expected {
 				return false
@@ -95,14 +110,23 @@ func (ibs *IntraBlockState) GuillotinePublish(addr accounts.Address, changes []G
 		}
 		return true
 	}
-	so, err := ibs.getStateObject(addr, true)
-	if err != nil {
-		return false
+	so := ibs.stateObjects[addr]
+	if so == nil {
+		var err error
+		so, err = ibs.getStateObject(addr, true)
+		if err != nil {
+			return false
+		}
 	}
 	wrote := false
 	for i := range changes {
 		r := &changes[i]
-		k := accounts.InternKey(r.Key)
+		var k accounts.StorageKey
+		if hasHint && r.Key == hintWord {
+			k = hintKey
+		} else {
+			k = accounts.InternKey(r.Key)
+		}
 		if so == nil || so.deleted {
 			if r.Expected != ([32]byte{}) {
 				return false
@@ -187,4 +211,53 @@ func (ibs *IntraBlockState) GuillotineWarmWithCodeHint(addr accounts.Address) (w
 		}
 	}
 	return warm, 0, code23, 0
+}
+
+// GuillotineDirectCallCode resolves non-delegated, non-empty cached contract
+// code and marks read access in a single state-object lookup on serial blocks.
+// Returns ok=false for absent, deleted, empty, 23-byte EIP-7702, versioned,
+// or uncached code so the caller falls back to full ResolveCode/Exist/Transfer.
+func (ibs *IntraBlockState) GuillotineDirectCallCode(addr accounts.Address) (accounts.Code, bool) {
+	if ibs.versionMap != nil || ibs.codeAccess != nil {
+		return accounts.Code{}, false
+	}
+	so := ibs.stateObjects[addr]
+	if so == nil || so.deleted || so.code.Bytes == nil {
+		return accounts.Code{}, false
+	}
+	n := len(so.code.Bytes)
+	if n == 0 || n == 23 || so.data.Empty() {
+		return accounts.Code{}, false
+	}
+	ibs.MarkAddressAccess(addr, false)
+	return so.code, true
+}
+
+// GuillotineWarmAndDirectCall warms addr in the access list and, on serial
+// execution when non-delegated non-empty cached code is resident in RAM,
+// returns the code in a single stateObjects lookup.
+func (ibs *IntraBlockState) GuillotineWarmAndDirectCall(addr accounts.Address) (warm bool, code accounts.Code, fastOK bool, codeSize int, code23 [23]byte, hintState uint8) {
+	warm = !ibs.AddAddressToAccessList(addr)
+	if ibs.versionMap != nil || ibs.codeAccess != nil {
+		return warm, code, false, 0, code23, 0
+	}
+	so := ibs.stateObjects[addr]
+	if so == nil || so.deleted {
+		return warm, code, false, 0, code23, 0
+	}
+	if so.code.Bytes != nil {
+		n := len(so.code.Bytes)
+		if n == 23 {
+			copy(code23[:], so.code.Bytes)
+			return warm, code, false, 23, code23, 2
+		}
+		if n > 0 && !so.data.Empty() {
+			return warm, so.code, true, n, code23, 1
+		}
+		return warm, code, false, n, code23, 1
+	}
+	if so.data.CodeHash.IsEmpty() {
+		return warm, code, false, 0, code23, 1
+	}
+	return warm, code, false, 0, code23, 0
 }
