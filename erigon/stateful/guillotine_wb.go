@@ -17,6 +17,7 @@
 package state
 
 import (
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/holiman/uint256"
 )
@@ -103,7 +104,7 @@ func (ibs *IntraBlockState) GuillotinePublishHint(addr accounts.Address, changes
 				return false
 			}
 			var next uint256.Int
-			next.SetBytes(r.Value[:])
+			next.SetBytes32(r.Value[:])
 			if err = ibs.SetState(addr, k, next); err != nil {
 				return false
 			}
@@ -142,7 +143,7 @@ func (ibs *IntraBlockState) GuillotinePublishHint(addr accounts.Address, changes
 				return false
 			}
 			var next uint256.Int
-			next.SetBytes(r.Value[:])
+			next.SetBytes32(r.Value[:])
 			ibs.journal.fakeStorageChange(so.address, k, prev)
 			so.fakeStorage[k] = next
 			wrote = true
@@ -153,7 +154,7 @@ func (ibs *IntraBlockState) GuillotinePublishHint(addr accounts.Address, changes
 			return false
 		}
 		var next uint256.Int
-		next.SetBytes(r.Value[:])
+		next.SetBytes32(r.Value[:])
 		if prev == next {
 			continue
 		}
@@ -260,4 +261,62 @@ func (ibs *IntraBlockState) GuillotineWarmAndDirectCall(addr accounts.Address) (
 		return warm, code, false, 0, code23, 1
 	}
 	return warm, code, false, 0, code23, 0
+}
+
+// GuillotineDirectCreateCaller checks caller nonce and balance in a single
+// stateObjects lookup on serial blocks for direct C-stack CREATE/CREATE2.
+func (ibs *IntraBlockState) GuillotineDirectCreateCaller(caller accounts.Address, val uint256.Int) (nonce uint64, balOK, fast bool) {
+	if ibs.versionMap != nil || ibs.noMaterialize || ibs.tracingHooks != nil {
+		return 0, false, false
+	}
+	so := ibs.stateObjects[caller]
+	if so == nil || so.deleted {
+		return 0, false, false
+	}
+	nonce = so.data.Nonce
+	if nonce+1 < nonce {
+		return nonce, false, true
+	}
+	if !val.IsZero() && so.data.Balance.Lt(&val) {
+		return nonce, false, true
+	}
+	return nonce, true, true
+}
+
+// GuillotineDirectCreateSetup increments caller nonce, warms contractAddr,
+// checks for creation collision, captures the journal mark, and initializes the
+// new contract stateObject in a single contract lookup on serial blocks.
+// status: 1=ready, 4=collision.
+func (ibs *IntraBlockState) GuillotineDirectCreateSetup(caller accounts.Address, nonce uint64, contractAddr accounts.Address, val uint256.Int, systemCaller bool) (jLen, revLen int, status uint8, needTransfer bool, err error) {
+	callerSO := ibs.stateObjects[caller]
+	callerSO.SetNonce(nonce+1, true, tracing.NonceChangeContractCreator)
+	ibs.MarkAddressAccess(caller, true)
+	ibs.AddAddressToAccessList(contractAddr)
+	ibs.MarkAddressAccess(contractAddr, false)
+
+	previous, err := ibs.getStateObject(contractAddr, true)
+	if err != nil {
+		return 0, 0, 0, false, err
+	}
+	if previous != nil && !previous.deleted && (previous.data.Nonce != 0 || !previous.data.CodeHash.IsEmpty()) {
+		return 0, 0, 4, false, nil
+	}
+	jLen, revLen = ibs.GuillotineJournalMark()
+	if previous == nil {
+		newObj := ibs.createObject(contractAddr, nil)
+		newObj.createdContract = true
+		newObj.data.Incarnation = 1
+		newObj.SetNonce(1, true, tracing.NonceChangeNewContract)
+		ibs.MarkAddressAccess(contractAddr, true)
+		return jLen, revLen, 1, !val.IsZero() || systemCaller, nil
+	}
+	if err = ibs.CreateAccount(contractAddr, true); err != nil {
+		ibs.GuillotineRevertMark(jLen, revLen)
+		return 0, 0, 0, false, err
+	}
+	if err = ibs.SetNonce(contractAddr, 1, tracing.NonceChangeNewContract); err != nil {
+		ibs.GuillotineRevertMark(jLen, revLen)
+		return 0, 0, 0, false, err
+	}
+	return jLen, revLen, 1, true, nil
 }
