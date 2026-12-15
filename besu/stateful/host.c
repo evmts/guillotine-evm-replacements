@@ -158,6 +158,23 @@ typedef struct {
 static pthread_key_t slab_key;
 static _Thread_local ThreadState tls;
 
+typedef jlong (*besu_load_wb_upcall_fn)(jlong small_key);
+typedef jlong (*besu_dispatch_io_upcall_fn)(jint op, jint arg1, jlong arg2);
+static besu_load_wb_upcall_fn load_wb_upcall;
+static besu_dispatch_io_upcall_fn dispatch_io_upcall;
+
+JNIEXPORT void JNICALL Java_org_hyperledger_besu_evm_FullHost_bindUpcalls(
+    JNIEnv *e, jclass cls, jlong loadWbAddr, jlong dispatchIoAddr) {
+    (void)e;
+    (void)cls;
+    if (loadWbAddr != -1) {
+        __atomic_store_n(&load_wb_upcall, (besu_load_wb_upcall_fn)(uintptr_t)loadWbAddr, __ATOMIC_RELEASE);
+    }
+    if (dispatchIoAddr != -1) {
+        __atomic_store_n(&dispatch_io_upcall, (besu_dispatch_io_upcall_fn)(uintptr_t)dispatchIoAddr, __ATOMIC_RELEASE);
+    }
+}
+
 static pthread_mutex_t jni_mu = PTHREAD_MUTEX_INITIALIZER;
 static int jni_ready;
 static jclass cls_ise;
@@ -203,8 +220,17 @@ static jbyteArray array(JNIEnv *e, const void *data, size_t n) {
 }
 
 static jlong call_io(H *h, int op, jint arg1, jlong arg2) {
-    JNIEnv *e = h->env;
     if (host_failed(h)) return -1;
+    besu_dispatch_io_upcall_fn up = __atomic_load_n(&dispatch_io_upcall, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(up != NULL, 1)) {
+        jlong res = up((jint)op, arg1, arg2);
+        if (__builtin_expect(res == INT64_MIN, 0)) {
+            h->java_error = 1;
+            return -1;
+        }
+        return res;
+    }
+    JNIEnv *e = h->env;
     jlong res = (*e)->CallLongMethod(e, h->host, mid_dispatch_io, (jint)op, arg1, arg2);
     if ((*e)->ExceptionCheck(e)) {
         fail(h, "host callback");
@@ -550,10 +576,16 @@ static int load_wb(void *raw, const uint8_t *a, const uint8_t *k, uint8_t *origi
     if (__builtin_expect(small_key < 0, 0)) {
         memcpy(h->io, k, 32);
     }
-    JNIEnv *e = h->env;
-    jvalue arg;
-    arg.j = small_key;
-    jlong res = (*e)->CallLongMethodA(e, h->host, mid_load_wb, &arg);
+    besu_load_wb_upcall_fn up = __atomic_load_n(&load_wb_upcall, __ATOMIC_ACQUIRE);
+    jlong res;
+    if (__builtin_expect(up != NULL, 1)) {
+        res = up(small_key);
+    } else {
+        JNIEnv *e = h->env;
+        jvalue arg;
+        arg.j = small_key;
+        res = (*e)->CallLongMethodA(e, h->host, mid_load_wb, &arg);
+    }
     if (__builtin_expect((res & (jlong)BESU_LOADWB_PACKED_BIT) != 0 && res > 0, 1)) {
         memset(original, 0, 32);
         memset(current, 0, 32);
@@ -575,7 +607,7 @@ static int load_wb(void *raw, const uint8_t *a, const uint8_t *k, uint8_t *origi
         h->last_wb_valid = 1;
         return (int)(res - 1);
     }
-    if ((*e)->ExceptionCheck(e)) {
+    if (up == NULL && (*h->env)->ExceptionCheck(h->env)) {
         fail(h, "load_wb callback");
     } else {
         h->java_error = 1;

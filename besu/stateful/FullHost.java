@@ -1,5 +1,13 @@
 package org.hyperledger.besu.evm;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -23,6 +31,7 @@ final class FullHost {
   static { System.load(System.getenv("BESU_JNI")); }
   static native long[] processStats();
   private static native boolean hasExecuteInto();
+  private static native void bindUpcalls(long loadWbAddr, long dispatchIoAddr);
   private native long executeFast(long gas, long packedMeta);
   private native byte[] takeLargeOutput();
   private native byte[] executePacked(byte[] largeCode, int inlineCodeLen,
@@ -48,11 +57,92 @@ final class FullHost {
   private static final byte[] ZERO64 = new byte[64];
   private static final Bytes32[] SMALL_KEYS = new Bytes32[65];
   static {
-    SMALL_KEYS[0] = Bytes32.ZERO;
-    for (int i = 1; i <= 64; i++) {
+    for (int i = 0; i <= 64; i++) {
       byte[] b = new byte[32];
       b[31] = (byte) i;
       SMALL_KEYS[i] = Bytes32.wrap(b);
+    }
+  }
+  private static volatile boolean loadWbUpcallAttempted;
+  private static volatile boolean dispatchIoUpcallAttempted;
+
+  private static final class LoadWbUpcall {
+    static final MemorySegment STUB;
+    static final long ADDR;
+
+    static {
+      try {
+        MethodHandle mh = MethodHandles.lookup().findStatic(
+            FullHost.class, "loadWbUpcall", MethodType.methodType(long.class, long.class));
+        STUB = Linker.nativeLinker().upcallStub(
+            mh, FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG), Arena.global());
+        ADDR = STUB.address();
+      } catch (ReflectiveOperationException e) {
+        throw new ExceptionInInitializerError(e);
+      }
+    }
+  }
+
+  private static final class DispatchIoUpcall {
+    static final MemorySegment STUB;
+    static final long ADDR;
+
+    static {
+      try {
+        MethodHandle mh = MethodHandles.lookup().findStatic(
+            FullHost.class, "dispatchIoUpcall",
+            MethodType.methodType(long.class, int.class, int.class, long.class));
+        STUB = Linker.nativeLinker().upcallStub(
+            mh,
+            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG),
+            Arena.global());
+        ADDR = STUB.address();
+      } catch (ReflectiveOperationException e) {
+        throw new ExceptionInInitializerError(e);
+      }
+    }
+  }
+
+  private static void ensureLoadWbUpcall() {
+    if (loadWbUpcallAttempted) return;
+    synchronized (FullHost.class) {
+      if (loadWbUpcallAttempted) return;
+      loadWbUpcallAttempted = true;
+      try {
+        bindUpcalls(LoadWbUpcall.ADDR, -1L);
+      } catch (Throwable ignored) {
+        // Fall back transparently to JNI CallLongMethodA.
+      }
+    }
+  }
+
+  private static void ensureDispatchIoUpcall() {
+    if (dispatchIoUpcallAttempted) return;
+    synchronized (FullHost.class) {
+      if (dispatchIoUpcallAttempted) return;
+      dispatchIoUpcallAttempted = true;
+      try {
+        bindUpcalls(-1L, DispatchIoUpcall.ADDR);
+      } catch (Throwable ignored) {
+        // Fall back transparently to JNI CallLongMethod.
+      }
+    }
+  }
+
+  private static long loadWbUpcall(long smallKey) {
+    FullHost h = Coverage.activeHost();
+    return h != null ? h.loadWbCore(smallKey) : -1L;
+  }
+
+  private static long dispatchIoUpcall(int op, int arg1, long arg2) {
+    FullHost h = Coverage.activeHost();
+    if (h == null) return Long.MIN_VALUE;
+    try {
+      return h.dispatchIoCore(op, arg1, arg2);
+    } catch (Throwable t) {
+      h.pendingError = t;
+      return Long.MIN_VALUE;
     }
   }
 
@@ -243,6 +333,7 @@ final class FullHost {
             current = new Scratch(needed);
             c.scratch = current;
             c.rootHost = null;
+            c.activeHost = null;
           }
         }
       }
@@ -404,6 +495,7 @@ final class FullHost {
       h.clearFrame();
       if (s.arenaBound) {
         c.rootHost = h;
+        c.activeHost = h;
         Coverage.lastTimed = c;
       }
       if (frame.getState() != State.CODE_SUSPENDED) {
@@ -633,7 +725,23 @@ final class FullHost {
     return warm ? 2L : 1L;
   }
 
+  private Account resolveWbAccount() {
+    if (!f.isStatic()) {
+      MutableAccount ma = f.getWorldUpdater().getAccount(recipient);
+      writeAccount = ma;
+      return ma;
+    }
+    Account ac = f.getWorldUpdater().get(recipient);
+    readAccount = ac;
+    return ac;
+  }
+
   private long loadWb(long smallKey) {
+    if (!loadWbUpcallAttempted) ensureLoadWbUpcall();
+    return loadWbCore(smallKey);
+  }
+
+  private long loadWbCore(long smallKey) {
     try {
       if (!Totals.timed) counts.callbacks[16]++;
       dirtyStorage = true;
@@ -650,10 +758,7 @@ final class FullHost {
       }
       boolean warm = f.warmUpStorage(recipient, key32);
       Account ac = writeAccount != null ? writeAccount : readAccount;
-      if (ac == null) {
-        ac = f.getWorldUpdater().get(recipient);
-        readAccount = ac;
-      }
+      if (ac == null) ac = resolveWbAccount();
       if (ac == null) return LOADWB_PACKED | (warm ? 1L : 0L);
       UInt256 orig = ac.getOriginalStorageValue(k);
       UInt256 cur = ac.getStorageValue(k);
@@ -891,7 +996,14 @@ final class FullHost {
           | ((evmcRev & 0xffL) << 32)
           | ((depth & 0xfffL) << 40)
           | (f.isStatic() ? (1L << 52) : 0L);
-      long res = executeFast(gas, meta);
+      FullHost prevHost = counts.activeHost;
+      counts.activeHost = this;
+      long res;
+      try {
+        res = executeFast(gas, meta);
+      } finally {
+        counts.activeHost = prevHost;
+      }
       Reference.reachabilityFence(scratch.arena);
       counts.evmcFrames++;
       if (res >= 0L) {
@@ -950,10 +1062,17 @@ final class FullHost {
     long gas = f.getRemainingGas();
     long[] detailedFields = (!Totals.timed && depth == 0) ? new long[21] : null;
     ByteBuffer arenaArg = (depth == 0 && !scratch.arenaBound) ? scratch.arena : null;
-    byte[] largeOutput = executePacked(
-        largeCode, inlineCodeLen,
-        largeInput, inlineInputLen,
-        arenaArg, txLen, evmcRev, depth, f.isStatic(), gas, detailedFields);
+    FullHost prevHost = counts.activeHost;
+    counts.activeHost = this;
+    byte[] largeOutput;
+    try {
+      largeOutput = executePacked(
+          largeCode, inlineCodeLen,
+          largeInput, inlineInputLen,
+          arenaArg, txLen, evmcRev, depth, f.isStatic(), gas, detailedFields);
+    } finally {
+      counts.activeHost = prevHost;
+    }
     Reference.reachabilityFence(scratch.arena);
     if (pendingError != null) rethrowPendingError();
     if (depth == 0 && !scratch.arenaBound) {
@@ -1067,6 +1186,11 @@ final class FullHost {
   }
 
   private long dispatchIO(int op, int arg1, long arg2) {
+    if (!dispatchIoUpcallAttempted) ensureDispatchIoUpcall();
+    return dispatchIoCore(op, arg1, arg2);
+  }
+
+  private long dispatchIoCore(int op, int arg1, long arg2) {
     if (Coverage.writebackEnabled && (op == 1 || op == 2 || op == 13))
       throw new IllegalStateException("Direct storage callback in write-back mode");
     if (op == 17) {

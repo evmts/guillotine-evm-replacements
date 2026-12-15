@@ -32,9 +32,12 @@ via EVMC v12 + batched write-back (`writeback_v1`).
 
    The host looks up `dispatchIO`, `loadWb`, `emitLogLarge`, `childCall`, and
    `IllegalStateException` once per process (eliminating `GetObjectClass`+`GetMethodID`
-   churn and nested local ref leaks) and routes storage write-back loads through a dedicated
-   1-arg `CallLongMethodA` `loadWb(long smallKey)` callback with packed 60-bit inline
-   returns and C-side exception poisoning (`java_error`).
+   churn and nested local ref leaks), lazily binds separate JDK 25 FFM `Linker.upcallStub`
+   entrypoints (`bindUpcalls`) on the first `loadWb` or `dispatchIO` call (zero FFM startup
+   overhead on pure calls, transparent JNI fallback when unbound) with C-side exception
+   poisoning (`-1` / `INT64_MIN` -> `java_error`), and resolves the mutable recipient
+   account once in `loadWbCore` for non-static frames (preserving read-only `get()` for
+   `STATICCALL` and eliminating duplicate `WorldUpdater` map lookups on write-back).
 2. **Coalesced write-back flushes + single-slot fast write-back (`wbCode == 127`)**: Buffers
    `apply_wb` batches (`1..64` records) in C and piggybacks them onto `childCall`, `emit`
    (`LOG0..LOG4`), or frame return. When a single pending write matches the frame's verified

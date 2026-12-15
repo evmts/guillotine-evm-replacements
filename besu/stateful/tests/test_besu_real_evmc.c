@@ -25,6 +25,8 @@
 
 extern JNIEXPORT jlongArray JNICALL Java_org_hyperledger_besu_evm_FullHost_processStats(JNIEnv *e, jclass cls);
 extern JNIEXPORT jboolean JNICALL Java_org_hyperledger_besu_evm_FullHost_hasExecuteInto(JNIEnv *e, jclass cls);
+extern JNIEXPORT void JNICALL Java_org_hyperledger_besu_evm_FullHost_bindUpcalls(
+    JNIEnv *e, jclass cls, jlong loadWbAddr, jlong dispatchIoAddr);
 extern JNIEXPORT jlong JNICALL Java_org_hyperledger_besu_evm_FullHost_executeFast(
     JNIEnv *e, jobject obj, jlong gas, jlong packedMeta);
 extern JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(
@@ -122,10 +124,14 @@ static uint64_t g_get_object_class_calls;
 static uint64_t g_get_method_id_calls;
 static uint64_t g_get_direct_buf_calls, g_get_capacity_calls;
 static uint64_t g_new_byte_array_calls;
+static uint64_t g_jni_load_wb_calls, g_jni_dispatch_io_calls;
+static uint64_t g_upcall_load_wb_calls, g_upcall_dispatch_io_calls;
 static int64_t g_live_local_refs;
 
 static _Thread_local jthrowable tls_pending_exc = NULL;
 static _Thread_local jthrowable tls_thrown_exc = NULL;
+static _Thread_local BesuState *tls_upcall_state = NULL;
+static _Thread_local JNIEnv *tls_upcall_env = NULL;
 
 static MockObj *alloc_obj(ObjKind kind, size_t len) {
     MockObj *o = calloc(1, sizeof *o);
@@ -298,16 +304,12 @@ static int apply_wb_from_buf(JNIEnv *e, BesuState *s, int count) {
     return 1;
 }
 
-static jlong jni_CallLongMethodA(JNIEnv *e, jobject obj, jmethodID mid, const jvalue *args) {
-    (void)e;
-    assert(mid == &g_mid_load_wb);
+static jlong handle_load_wb(BesuState *s, jlong small_key) {
     if (g_load_wb_fail_next) {
         g_load_wb_fail_next = 0;
         return -1;
     }
-    BesuState *s = ((MockObj *)obj)->data;
     uint8_t *io = s->io;
-    jlong small_key = args[0].j;
     uint8_t key32[32];
     if (small_key >= 0) {
         memset(key32, 0, 32);
@@ -336,16 +338,15 @@ static jlong jni_CallLongMethodA(JNIEnv *e, jobject obj, jmethodID mid, const jv
     return w ? 2 : 1;
 }
 
-static jlong jni_CallLongMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) {
-    assert(mid == &g_mid_dispatch);
-    va_list ap;
-    va_start(ap, mid);
-    jint op = va_arg(ap, jint);
-    jint arg1 = va_arg(ap, jint);
-    jlong arg2 = va_arg(ap, jlong);
-    va_end(ap);
-
+static jlong jni_CallLongMethodA(JNIEnv *e, jobject obj, jmethodID mid, const jvalue *args) {
+    (void)e;
+    assert(mid == &g_mid_load_wb);
+    g_jni_load_wb_calls++;
     BesuState *s = ((MockObj *)obj)->data;
+    return handle_load_wb(s, args[0].j);
+}
+
+static jlong handle_dispatch_io(JNIEnv *e, BesuState *s, jint op, jint arg1, jlong arg2) {
     uint8_t *io = s->io;
 
     switch (op) {
@@ -449,6 +450,38 @@ static jlong jni_CallLongMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) {
         }
         default: abort();
     }
+}
+
+static jlong jni_CallLongMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) {
+    assert(mid == &g_mid_dispatch);
+    g_jni_dispatch_io_calls++;
+    va_list ap;
+    va_start(ap, mid);
+    jint op = va_arg(ap, jint);
+    jint arg1 = va_arg(ap, jint);
+    jlong arg2 = va_arg(ap, jlong);
+    va_end(ap);
+
+    BesuState *s = ((MockObj *)obj)->data;
+    return handle_dispatch_io(e, s, op, arg1, arg2);
+}
+
+static jlong mock_upcall_load_wb(jlong small_key) {
+    assert(tls_upcall_state != NULL);
+    g_upcall_load_wb_calls++;
+    return handle_load_wb(tls_upcall_state, small_key);
+}
+
+static jlong mock_upcall_dispatch_io(jint op, jint arg1, jlong arg2) {
+    assert(tls_upcall_state != NULL && tls_upcall_env != NULL);
+    g_upcall_dispatch_io_calls++;
+    jlong res = handle_dispatch_io(tls_upcall_env, tls_upcall_state, op, arg1, arg2);
+    if (tls_pending_exc) {
+        jni_DeleteLocalRef(tls_upcall_env, tls_pending_exc);
+        tls_pending_exc = NULL;
+        return INT64_MIN;
+    }
+    return res;
 }
 
 static void jni_CallVoidMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) {
@@ -1364,6 +1397,109 @@ int main(int argc, char **argv) {
             assert(rok.status == 0 && rok.out_len == 32 && ((((uint64_t)rok.out_data[30] << 8) | rok.out_data[31]) == 313));
             assert(s->lazy_tx_calls == 1);
         }
+    }
+
+    // 4e. Direct upcall stubs (bindUpcalls): load_wb_upcall + dispatch_io_upcall with zero JNI
+    //     CallLongMethodA/CallLongMethod traffic, nested executeFast calls, exception poisoning
+    //     via -1 and INT64_MIN, and clean unbind fallback to JNI.
+    {
+        uint8_t inc[] = {0x5f, 0x54, 0x60, 0x01, 0x01, 0x80, 0x5f, 0x55, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
+        init_besu(s, 320, EVMC_OSAKA);
+        s->tx_len = 224;
+        add_acct(s, 0x55, inc, sizeof inc, 1);
+        assert(run_top(&env, s, inc, sizeof inc, NULL, 0, 1000000, NULL).status == 0);
+        assert(read_slot_byte(s, 0x55, 0) == 1);
+
+        tls_upcall_state = s;
+        tls_upcall_env = &env;
+        Java_org_hyperledger_besu_evm_FullHost_bindUpcalls(
+            &env, NULL,
+            (jlong)(uintptr_t)mock_upcall_load_wb,
+            (jlong)(uintptr_t)mock_upcall_dispatch_io);
+
+        uint64_t jni_wb0 = g_jni_load_wb_calls;
+        uint64_t jni_io0 = g_jni_dispatch_io_calls;
+        uint64_t up_wb0 = g_upcall_load_wb_calls;
+        uint64_t up_io0 = g_upcall_dispatch_io_calls;
+
+        // Increment runs purely through load_wb_upcall (zero JNI CallLongMethodA).
+        TopRes ru1 = run_top_fast(&env, s, inc, sizeof inc, NULL, 0, 1000000);
+        assert(ru1.status == 0 && ru1.out_len == 32 && ru1.out_data[31] == 2);
+        assert(read_slot_byte(s, 0x55, 0) == 2);
+        assert(g_upcall_load_wb_calls == up_wb0 + 1);
+        assert(g_jni_load_wb_calls == jni_wb0);
+        assert(g_jni_dispatch_io_calls == jni_io0);
+
+        // Nested call + lazy tx + LOG1 + BALANCE + SSTORE all run through upcalls (zero JNI dispatchIO/loadWb).
+        Code child_u = {0};
+        ep1(&child_u, 0); e1(&child_u, 0x54); ep1(&child_u, 5); e1(&child_u, 0x01); // SLOAD(0)+5
+        e1(&child_u, 0x80); ep1(&child_u, 0); e1(&child_u, 0x55);                   // SSTORE(0, v)
+        e1(&child_u, 0x43); e1(&child_u, 0x01);                                     // + NUMBER
+        ep1(&child_u, 0); e1(&child_u, 0x52); ep1(&child_u, 32); ep1(&child_u, 0); e1(&child_u, 0xf3);
+
+        Code parent_u = {0};
+        ep1(&parent_u, 0xaa); ep1(&parent_u, 32); ep1(&parent_u, 0); e1(&parent_u, 0xa1); // LOG1
+        ep1(&parent_u, 32); ep1(&parent_u, 0); ep1(&parent_u, 0); ep1(&parent_u, 0);
+        ep1(&parent_u, 0); ep1(&parent_u, 0x77); ep2(&parent_u, 0xC000); e1(&parent_u, 0xf1); e1(&parent_u, 0x50);
+        ep1(&parent_u, 32); ep1(&parent_u, 0); e1(&parent_u, 0xf3);
+
+        s->child_use_fast = 1;
+        add_acct(s, 0x77, child_u.buf, child_u.len, 1);
+        memset(s->tx, 0, 224);
+        s->lazy_tx_calls = 0;
+        TopRes run = run_top_fast_flags(&env, s, parent_u.buf, parent_u.len, NULL, 0, 2000000, 1ULL << 54);
+        assert(run.status == 0 && run.out_len == 32);
+        uint64_t got_u = ((uint64_t)run.out_data[30] << 8) | run.out_data[31];
+        assert(got_u == 325u); // 0 + 5 + 320
+        assert(read_slot_byte(s, 0x77, 0) == 5);
+        assert(s->world.small_logs == 1 && s->lazy_tx_calls == 1);
+        assert(g_upcall_load_wb_calls > up_wb0 + 1);
+        assert(g_upcall_dispatch_io_calls > up_io0);
+        assert(g_jni_load_wb_calls == jni_wb0);
+        assert(g_jni_dispatch_io_calls == jni_io0);
+
+        // dispatch_io_upcall exception poisoning via INT64_MIN suppresses subsequent TSTORE cleanly.
+        Code c_bal = {0};
+        ep1(&c_bal, 0x66); e1(&c_bal, 0x31); e1(&c_bal, 0x50); // BALANCE(0x66) -> INT64_MIN
+        ep1(&c_bal, 0xAB); ep1(&c_bal, 0); e1(&c_bal, 0x5d);   // TSTORE MUST NOT run!
+        e1(&c_bal, 0x00);
+        s->fail_on_balance = 1;
+        s->tstore_after_fail = 0;
+        TopRes rbf = run_top_fast(&env, s, c_bal.buf, c_bal.len, NULL, 0, 500000);
+        assert(rbf.status == -98 && s->tstore_after_fail == 0);
+        assert(g_jni_dispatch_io_calls == jni_io0);
+        s->fail_on_balance = 0;
+
+        // load_wb_upcall exception poisoning via -1 (forked so main process wb_stats.failures stays 0).
+        {
+            pid_t pid = fork();
+            assert(pid >= 0);
+            if (pid == 0) {
+                Code poison = {0};
+                ep1(&poison, 0); e1(&poison, 0x54); e1(&poison, 0x50);
+                ep1(&poison, 0xAB); ep1(&poison, 0); e1(&poison, 0x5d);
+                e1(&poison, 0x00);
+                s->fail_on_balance = 1;
+                s->tstore_after_fail = 0;
+                g_load_wb_fail_next = 1;
+                uint64_t jw0 = g_jni_load_wb_calls;
+                TopRes rp = run_top_fast(&env, s, poison.buf, poison.len, NULL, 0, 500000);
+                assert(rp.status == -98 && s->tstore_after_fail == 0 && g_jni_load_wb_calls == jw0);
+                _exit(0);
+            }
+            int st = 0;
+            assert(waitpid(pid, &st, 0) == pid);
+            assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+
+        // Unbind upcalls -> transparent fallback back to JNI CallLongMethodA.
+        Java_org_hyperledger_besu_evm_FullHost_bindUpcalls(&env, NULL, 0, 0);
+        tls_upcall_state = NULL;
+        tls_upcall_env = NULL;
+        uint64_t jni_wb1 = g_jni_load_wb_calls;
+        TopRes rfb = run_top_fast(&env, s, inc, sizeof inc, NULL, 0, 1000000);
+        assert(rfb.status == 0 && rfb.out_len == 32 && rfb.out_data[31] == 3);
+        assert(g_jni_load_wb_calls == jni_wb1 + 1);
     }
 
     // 5. Deep recursion (depth 18 > 16-slot code slab pool!) + multi-fork Cancun/Prague/Osaka

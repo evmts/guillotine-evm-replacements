@@ -50,6 +50,19 @@ CASES = {
     ),
     # Exceptional halt (INVALID opcode 0xfe) after SSTORE: verifies rollback + status mapping
     "halt_invalid": "602a5f55fe",
+    # STATICCALL SLOAD + forbidden SSTORE: verifies recipient account reuse stays read-only in static frames
+    # and is invalidated across child calls.
+    "static_sload_sstore": (
+        "3680600114603857"                  # if CALLDATASIZE == 1 -> pc 0x38 (static SLOAD)
+        "600214604157"                      # if CALLDATASIZE == 2 -> pc 0x41 (static SSTORE -> illegal)
+        "60335f55"                          # SSTORE(0, 0x33)
+        "60205f60015f3062010000fa602052"    # STATICCALL(self, in=1B, out=0..32); MSTORE(32, ok1)
+        "5f5f60025f3062010000fa604052"      # STATICCALL(self, in=2B, out=0..0); MSTORE(64, ok2)
+        "5f54606052"                        # MSTORE(96, SLOAD(0))
+        "60805ff3"                          # RETURN(0, 128)
+        "5b5f545f5260205ff3"                # 0x38: JUMPDEST; MSTORE(0, SLOAD(0)); RETURN(0, 32)
+        "5b60995f5500"                      # 0x41: JUMPDEST; SSTORE(0, 0x99); STOP
+    ),
 }
 
 EXPECTED_STATUS = {

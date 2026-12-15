@@ -14,6 +14,14 @@ final class Coverage {
     Coverage c = lastTimed;
     return (c != null && c.owner == Thread.currentThread()) ? c : current.get();
   }
+  static FullHost activeHost() {
+    Coverage c = lastTimed;
+    return (c != null && c.owner == Thread.currentThread()) ? c.activeHost : activeHostSlow();
+  }
+  private static FullHost activeHostSlow() {
+    Coverage c = current.get();
+    return c != null ? c.activeHost : null;
+  }
   static final Address SYSTEM=Address.fromHexString("0xfffffffffffffffffffffffffffffffffffffffe");
   final Thread owner=Thread.currentThread();
   final long[] callbacks=Totals.timed?null:new long[18];
@@ -24,6 +32,7 @@ final class Coverage {
   Totals.ThreadTotals totals;
   FullHost.Scratch scratch;
   FullHost rootHost;
+  FullHost activeHost;
   static final boolean writebackEnabled=replace && !"0".equals(System.getenv("GUILLOTINE_WRITEBACK"));
   static final boolean jit=replace && !"0".equals(System.getenv("GUILLOTINE_JIT"));
   static String stats(long[] values) {
@@ -48,6 +57,7 @@ final class Coverage {
       Coverage c=current.get();
       if (c!=null) {
         c.active=false;
+        c.activeHost=c.rootHost;
         if (c.delegatedFrames!=null) c.delegatedFrames.clear();
       }
     } else {

@@ -35,11 +35,14 @@ def main():
     # 2. Exact JNI method signatures C <-> Java
     for sig in (
         'private static native boolean hasExecuteInto();',
+        'private static native void bindUpcalls(long loadWbAddr, long dispatchIoAddr);',
         'private native long executeFast(long gas, long packedMeta);',
         'private native byte[] takeLargeOutput();',
         'private native byte[] executePacked(byte[] largeCode, int inlineCodeLen,',
         'private long dispatchIO(int op, int arg1, long arg2)',
         'private long loadWb(long smallKey)',
+        'private static long loadWbUpcall(long smallKey)',
+        'private static long dispatchIoUpcall(int op, int arg1, long arg2)',
         'private void emitLogLarge(byte[] data, int topicsCount, int wbCount)',
         'private byte[] childCall(byte[] largeInput, int inlineInputLen, long gas, int wbCount)',
     ):
@@ -54,6 +57,7 @@ def main():
         assert c_sig in host_c, f"Missing C JNI lookup: {c_sig}"
 
     assert "Java_org_hyperledger_besu_evm_FullHost_hasExecuteInto(" in host_c
+    assert "Java_org_hyperledger_besu_evm_FullHost_bindUpcalls(" in host_c
     assert "Java_org_hyperledger_besu_evm_FullHost_executeFast(" in host_c
     assert "guillotine_evmc_execute_into_v1" in host_c
     assert "Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(" in host_c
@@ -89,7 +93,8 @@ def main():
         "putWei32(io, 60, f.getApparentValue());",
         "io.put(92, exact(inputBytes), 0, inSize);",
         "io.put(92 + inlineInOff, exact(codeBytes), 0, codeLen);",
-        "long res = executeFast(gas, meta);",
+        "res = executeFast(gas, meta);",
+        "long res = h.executeFast(gas, meta);",
         "int status = (int) io.getLong(0);",
         "long left = io.getLong(8);",
         "long refund = io.getLong(16);",
