@@ -10,7 +10,17 @@ struct evmc_host_context {
  Tx tx;
  int failed;
  uint8_t call_out[HOST_INLINE_OUT];
+ A hint_addr;
+ size_t hint_len;
+ uint8_t hint_code23[23];
+ uint8_t hint_state;
 };
+typedef struct {
+ A addr;
+ uint8_t buf[HOST_WB_INLINE * HOST_WB_REC];
+ int count;
+} PendingWB;
+static _Thread_local PendingWB tls_wb;
 #include "writeback.h"
 #include "worker.h"
 static void *approved_dso;
@@ -18,14 +28,38 @@ extern int goWBLoad(uintptr_t,uint8_t*,uint8_t*,uint8_t*,uint8_t*);
 extern int goWBApply(uintptr_t,uint8_t*,uint8_t*,size_t);
 static guillotine_bind_v1 wb_bind;
 static int (*wb_stats)(struct evmc_vm*,struct guillotine_wb_stats_v1*);
+static int flush_wb_c(H *h){
+ if(tls_wb.count<=0)return 1;
+ int n=tls_wb.count;
+ tls_wb.count=0;
+ int ok=goWBApply(h->id,tls_wb.addr.bytes,tls_wb.buf,(size_t)n);
+ if(ok!=1)h->failed=1;
+ return ok;
+}
 static int wb_load(void *ctx,const uint8_t *addr,const uint8_t *k,uint8_t *original,uint8_t *current){
  H *h=ctx;
+ if(h->failed)return -1;
+ if(tls_wb.count>0 && !flush_wb_c(h))return -1;
  int status=goWBLoad(h->id,(uint8_t*)addr,(uint8_t*)k,original,current);
  if(status!=0 && status!=1)h->failed=1;
  return status;
 }
 static int wb_apply(void *ctx,const uint8_t *addr,const uint8_t *records,size_t n){
  H *h=ctx;
+ if(h->failed)return 0;
+ if(tls_wb.count==0 && n>0 && n<=HOST_WB_INLINE){
+  memcpy(tls_wb.addr.bytes,addr,20);
+  memcpy(tls_wb.buf,records,n*HOST_WB_REC);
+  tls_wb.count=(int)n;
+  return 1;
+ }
+ if(!flush_wb_c(h))return 0;
+ if(n>0 && n<=HOST_WB_INLINE){
+  memcpy(tls_wb.addr.bytes,addr,20);
+  memcpy(tls_wb.buf,records,n*HOST_WB_REC);
+  tls_wb.count=(int)n;
+  return 1;
+ }
  int ok=goWBApply(h->id,(uint8_t*)addr,(uint8_t*)records,n);
  if(ok!=1)h->failed=1;
  return ok;
@@ -38,17 +72,47 @@ static void register_wb(struct evmc_vm *vm){
 }
 
 extern void goState(uintptr_t,Query *);
-static void query(H*h,Query*q){if(q->op==SET||q->op==SLOT||q->op==GET)abort(); goState(h->id,q);}
+static void query(H*h,Query*q){
+ if(q->op==SET||q->op==SLOT||q->op==GET)abort();
+ if(h->failed){
+  q->n=0;
+  q->v=(W){0};
+  if(q->op==CALL){
+   q->result.status_code=-1;
+   q->result.output_size=0;
+   q->call_out_inline=0;
+  }
+  return;
+ }
+ if(tls_wb.count>0){
+  q->wb_addr=tls_wb.addr;
+  q->wb_data=tls_wb.buf;
+  q->wb_count=tls_wb.count;
+  tls_wb.count=0;
+ }
+ goState(h->id,q);
+ if(q->wb_failed)h->failed=1;
+}
 static bool exists(H*h,const A*a){ Query q={.op=EXISTS,.a=*a}; query(h,&q);return q.n; }
 static W get(H*h,const A*a,const W*k){ Query q={.op=GET,.a=*a,.k=*k}; query(h,&q);return q.v; }
 static int set(H*h,const A*a,const W*k,const W*v){ Query q={.op=SET,.a=*a,.k=*k,.v=*v}; query(h,&q);return q.n; }
 static W balance(H*h,const A*a){ Query q={.op=BALANCE,.a=*a}; query(h,&q);return q.v; }
-static size_t size(H*h,const A*a){ Query q={.op=SIZE,.a=*a}; query(h,&q);return q.n; }
+static size_t size(H*h,const A*a){
+ if(!h->failed && h->hint_state!=0 && memcmp(&h->hint_addr,a,sizeof(A))==0)return h->hint_len;
+ Query q={.op=SIZE,.a=*a}; query(h,&q);return q.n;
+}
 static W hash(H*h,const A*a){ Query q={.op=HASH,.a=*a}; query(h,&q);return q.v; }
-static size_t copy_code(H*h,const A*a,size_t off,uint8_t*p,size_t n){ Query q={.op=COPY,.a=*a,.n=off,.data=p,.len=n}; query(h,&q);return q.n; }
-static bool destroy(H*h,const A*a,const A*b){ Query q={.op=DESTROY,.a=*a,.b=*b}; query(h,&q);return q.n; }
+static size_t copy_code(H*h,const A*a,size_t off,uint8_t*p,size_t n){
+ if(!h->failed && h->hint_state==2 && off==0 && n==23 && memcmp(&h->hint_addr,a,sizeof(A))==0){
+  memcpy(p,h->hint_code23,23);
+  return 23;
+ }
+ Query q={.op=COPY,.a=*a,.n=off,.data=p,.len=n}; query(h,&q);return q.n;
+}
+static bool destroy(H*h,const A*a,const A*b){ h->hint_state=0; Query q={.op=DESTROY,.a=*a,.b=*b}; query(h,&q);return q.n; }
 static void free_output(const Res*r){free((void*)r->output_data);}
 static Res call(H*h,const Msg*m){
+ h->hint_state=0;
  Query q={.op=CALL,.msg=m,.call_out=h->call_out,.call_out_cap=HOST_INLINE_OUT};
  query(h,&q);
  if(q.call_out_inline){
@@ -62,7 +126,19 @@ static Res call(H*h,const Msg*m){
 static Tx context(H*h){return h->tx;}
 static W blockhash(H*h,int64_t n){ Query q={.op=BLOCKHASH,.n=n}; query(h,&q);return q.v; }
 static void emit(H*h,const A*a,const uint8_t*d,size_t n,const W*t,size_t l){Query q={.op=LOG,.a=*a,.data=(uint8_t*)d,.len=n,.topics=(W*)t,.n=l};query(h,&q);}
-static int warm(H*h,const A*a){ Query q={.op=WARM,.a=*a}; query(h,&q);return q.n; }
+static int warm(H*h,const A*a){
+ Query q={.op=WARM,.a=*a};
+ query(h,&q);
+ if(!h->failed && q.hint_state!=0){
+  h->hint_addr=*a;
+  h->hint_len=q.hint_len;
+  h->hint_state=q.hint_state;
+  if(q.hint_state==2)memcpy(h->hint_code23,q.hint_code23,23);
+ } else {
+  h->hint_state=0;
+ }
+ return q.n;
+}
 static int slot(H*h,const A*a,const W*k){ Query q={.op=SLOT,.a=*a,.k=*k}; query(h,&q);return q.n; }
 static W tload(H*h,const A*a,const W*k){ Query q={.op=TLOAD,.a=*a,.k=*k}; query(h,&q);return q.v; }
 static void tstore(H*h,const A*a,const W*k,const W*v){ Query q={.op=TSTORE,.a=*a,.k=*k,.v=*v}; query(h,&q); }
@@ -129,20 +205,68 @@ static Res invoke(uintptr_t id,ExecArg *arg,uint8_t *code,size_t len,uint8_t *in
  }
  H h;
  h.id=id;
- h.tx=arg->tx;
- h.tx.hashes=hashes;
+ h.tx=(Tx){
+  .price=arg->tx.price,
+  .origin=arg->tx.origin,
+  .miner=arg->tx.miner,
+  .number=arg->tx.number,
+  .time=arg->tx.time,
+  .limit=arg->tx.limit,
+  .random=arg->tx.random,
+  .chain=arg->tx.chain,
+  .base=arg->tx.base,
+  .blob=arg->tx.blob,
+  .hashes=hashes,
+  .count=arg->tx.count,
+  .initcodes=NULL,
+  .n=0,
+ };
  h.failed=0;
- Msg msg=arg->msg;
- msg.input_data=input;
- msg.input_size=n;
+ h.hint_state=0;
+ tls_wb.count=0;
+ Msg msg={
+  .kind=(enum evmc_call_kind)arg->msg.kind,
+  .flags=arg->msg.flags,
+  .depth=arg->msg.depth,
+  .gas=arg->msg.gas,
+  .recipient=arg->msg.recipient,
+  .sender=arg->msg.sender,
+  .input_data=input,
+  .input_size=n,
+  .value=arg->msg.value,
+  .create2_salt=arg->msg.salt,
+  .code_address=arg->msg.code_address,
+  .code=NULL,
+  .code_size=0,
+ };
  int no_inline=arg->no_inline;
  Res result=vm->execute(vm,&callbacks,&h,rev,&msg,code,len);
+ arg->wb_count=0;
  if(h.failed){
+  tls_wb.count=0;
   if(result.release)result.release(&result);
   arg->copied=0;
   return (Res){.status_code=-1};
  }
- if(!no_inline && result.output_size>0 && result.output_size<=HOST_INLINE_OUT && result.output_data!=NULL){
+ int can_inline_out=!no_inline && result.output_size>0 && result.output_size<=HOST_INLINE_OUT && result.output_data!=NULL;
+ size_t out_used=can_inline_out ? ((result.output_size+7u)&~(size_t)7u) : 0;
+ if(result.status_code!=EVMC_SUCCESS){
+  tls_wb.count=0;
+ } else if(tls_wb.count>0){
+  size_t wb_bytes=(size_t)tls_wb.count*HOST_WB_REC;
+  if(!no_inline && out_used+wb_bytes<=HOST_INLINE_OUT){
+   arg->wb_addr=tls_wb.addr;
+   arg->wb_off=(uint16_t)out_used;
+   memcpy(arg->out+out_used,tls_wb.buf,wb_bytes);
+   arg->wb_count=(uint8_t)tls_wb.count;
+   tls_wb.count=0;
+  } else if(!flush_wb_c(&h)){
+   if(result.release)result.release(&result);
+   arg->copied=0;
+   return (Res){.status_code=-1};
+  }
+ }
+ if(can_inline_out){
   memcpy(arg->out,result.output_data,result.output_size);
   if(result.release)result.release(&result);
   result.output_data=NULL;
@@ -238,6 +362,7 @@ Res execute_host(uintptr_t id,ExecArg *arg,uint8_t *code,size_t len,uint8_t *inp
  pthread_once(&once,init_host);
  if(!on_deep_stack && needs_deep_stack(arg->msg.depth)){
   arg->copied=0;
+  arg->wb_count=0;
   return (Res){.status_code=EVMC_NEED_DEEP_STACK};
  }
  return invoke(id,arg,code,len,input,n,hashes,rev);

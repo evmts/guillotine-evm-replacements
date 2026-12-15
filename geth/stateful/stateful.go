@@ -20,8 +20,9 @@ var (
 )
 
 type stateHost struct {
-	e *EVM
-	c *Contract
+	e  *EVM
+	c  *Contract
+	db *state.StateDB
 }
 
 func (h *stateHost) Query(op int, a, b s.Address, k, v s.Word, n uint64, data []byte, topics []s.Word) (out s.Word, num uint64) {
@@ -213,24 +214,26 @@ func (e *EVM) Run(c *Contract, input []byte, readOnly bool) (out []byte, err err
 		if !ok {
 			panic("unsupported state hooks")
 		}
-		snapshot := db.Snapshot()
+		jLen, revLen := db.GuillotineJournalMark()
 		prev := e.readOnly
 		e.readOnly = prev || readOnly
 		e.returnData = nil
 		e.depth++
 		h := &e.host
 		prevC := h.c
+		prevDB := h.db
 		h.e = e
 		h.c = c
+		h.db = db
 		defer func() {
 			h.c = prevC
+			h.db = prevDB
 			e.depth--
 			e.readOnly = prev
 			if x := recover(); x != nil {
-				db.RevertToSnapshot(snapshot)
+				db.GuillotineRevertMark(jLen, revLen)
 				panic(x)
 			}
-			db.GuillotinePopSnapshot(snapshot)
 		}()
 		var t s.Tx
 		if depth > 0 {
@@ -328,9 +331,12 @@ func (h *stateHost) AllowsBorrowedInput() bool {
 	return h.e.Config.Tracer == nil
 }
 
+func (h *stateHost) WarmWithCodeHint(a s.Address) (bool, int, [23]byte, uint8) {
+	return h.db.GuillotineWarmWithCodeHint(a)
+}
+
 func (h *stateHost) ReadSlot(a s.Address, k s.Word) (orig, cur s.Word, warm, ok bool) {
-	db := h.e.StateDB.(*state.StateDB)
-	return db.GuillotineReadSlot(a, k)
+	return h.db.GuillotineReadSlot(a, k)
 }
 
 func (h *stateHost) Publish(a s.Address, changes []s.Change) bool {
@@ -340,7 +346,6 @@ func (h *stateHost) Publish(a s.Address, changes []s.Change) bool {
 	if unsafe.Sizeof(state.GuillotineChange{}) != unsafe.Sizeof(s.Change{}) {
 		panic("writeback change layout mismatch")
 	}
-	db := h.e.StateDB.(*state.StateDB)
 	batch := unsafe.Slice((*state.GuillotineChange)(unsafe.Pointer(unsafe.SliceData(changes))), len(changes))
-	return db.GuillotinePublish(a, batch)
+	return h.db.GuillotinePublish(a, batch)
 }

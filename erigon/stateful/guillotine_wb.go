@@ -145,3 +145,41 @@ func (ibs *IntraBlockState) GuillotinePublish(addr accounts.Address, changes []G
 	}
 	return true
 }
+
+// GuillotineJournalMark captures the current journal and revision-stack lengths
+// without mutating revisions on the normal non-panicking path.
+func (ibs *IntraBlockState) GuillotineJournalMark() (int, int) {
+	return ibs.journal.length(), len(ibs.revisions.valid)
+}
+
+// GuillotineRevertMark rolls back all journal entries and revisions appended
+// after a mark captured by GuillotineJournalMark.
+func (ibs *IntraBlockState) GuillotineRevertMark(journalLen, revLen int) {
+	ibs.revisions.valid = ibs.revisions.valid[:revLen]
+	ibs.journal.revert(ibs, journalLen)
+}
+
+// GuillotineWarmWithCodeHint warms addr in the access list and returns a
+// side-effect-free RAM-only code size (plus 23-byte EIP-7702 prefix when
+// len==23) if already resident on serial execution without touching disk,
+// OCC versionMap, or codeAccess hooks.
+func (ibs *IntraBlockState) GuillotineWarmWithCodeHint(addr accounts.Address) (warm bool, codeSize int, code23 [23]byte, hintState uint8) {
+	warm = !ibs.AddAddressToAccessList(addr)
+	if ibs.versionMap != nil || ibs.codeAccess != nil {
+		return warm, 0, code23, 0
+	}
+	if so := ibs.stateObjects[addr]; so != nil && !so.deleted {
+		if so.code.Bytes != nil {
+			codeSize = so.code.Len()
+			if codeSize == 23 {
+				copy(code23[:], so.code.Bytes)
+				return warm, 23, code23, 2
+			}
+			return warm, codeSize, code23, 1
+		}
+		if so.data.CodeHash.IsEmpty() {
+			return warm, 0, code23, 1
+		}
+	}
+	return warm, 0, code23, 0
+}

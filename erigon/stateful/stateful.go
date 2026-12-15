@@ -22,8 +22,11 @@ var (
 )
 
 type stateHost struct {
-	e *EVM
-	c Contract
+	e        *EVM
+	c        Contract
+	warmAddr s.Address
+	warmKey  accounts.Address
+	hasWarm  bool
 }
 
 func mustState[T any](v T, err error) T { checkState(err); return v }
@@ -135,9 +138,17 @@ func (h *stateHost) Call(m s.Message) (r s.Result) {
 	}
 	var dest accounts.Address
 	if m.Kind == 0 {
-		dest = accounts.InternAddress(m.To)
+		if h.hasWarm && m.To == h.warmAddr {
+			dest = h.warmKey
+		} else {
+			dest = accounts.InternAddress(m.To)
+		}
 	} else if m.Kind < 3 {
-		dest = accounts.InternAddress(m.CodeAddress)
+		if h.hasWarm && m.CodeAddress == h.warmAddr {
+			dest = h.warmKey
+		} else {
+			dest = accounts.InternAddress(m.CodeAddress)
+		}
 	}
 	var err error
 	var created accounts.Address
@@ -231,7 +242,7 @@ func (e *EVM) Run(c Contract, gas mdgas.MdGas, input []byte, readOnly bool) (out
 			panic("unsupported state hooks")
 		}
 		db := e.IntraBlockState()
-		snapshot := db.PushSnapshot()
+		jLen, revLen := db.GuillotineJournalMark()
 		prev := e.readOnly
 		e.readOnly = prev || readOnly
 		e.returnData = nil
@@ -245,11 +256,9 @@ func (e *EVM) Run(c Contract, gas mdgas.MdGas, input []byte, readOnly bool) (out
 			e.depth--
 			e.readOnly = prev
 			if x := recover(); x != nil {
-				db.RevertToSnapshot(snapshot, errWritebackFailure)
-				db.PopSnapshot(snapshot)
+				db.GuillotineRevertMark(jLen, revLen)
 				panic(x)
 			}
-			db.PopSnapshot(snapshot)
 		}()
 		var t s.Tx
 		if depth > 0 {
@@ -345,9 +354,26 @@ func (h *stateHost) AllowsBorrowedInput() bool {
 	return h.e.config.Tracer == nil
 }
 
+func (h *stateHost) WarmWithCodeHint(addr s.Address) (bool, int, [23]byte, uint8) {
+	var a accounts.Address
+	if h.hasWarm && addr == h.warmAddr {
+		a = h.warmKey
+	} else {
+		a = accounts.InternAddress(addr)
+		h.warmAddr = addr
+		h.warmKey = a
+		h.hasWarm = true
+	}
+	return h.e.IntraBlockState().GuillotineWarmWithCodeHint(a)
+}
+
 func (h *stateHost) ReadSlot(addr s.Address, key s.Word) (orig, cur s.Word, warm, ok bool) {
+	a := h.c.Address()
+	if addr != a.Value() {
+		a = accounts.InternAddress(addr)
+	}
 	d := h.e.IntraBlockState()
-	return d.GuillotineReadSlot(accounts.InternAddress(addr), accounts.InternKey(key))
+	return d.GuillotineReadSlot(a, accounts.InternKey(key))
 }
 
 func (h *stateHost) Publish(addr s.Address, changes []s.Change) bool {
@@ -357,9 +383,13 @@ func (h *stateHost) Publish(addr s.Address, changes []s.Change) bool {
 	if unsafe.Sizeof(state.GuillotineChange{}) != unsafe.Sizeof(s.Change{}) {
 		panic("writeback change layout mismatch")
 	}
+	a := h.c.Address()
+	if addr != a.Value() {
+		a = accounts.InternAddress(addr)
+	}
 	d := h.e.IntraBlockState()
 	batch := unsafe.Slice((*state.GuillotineChange)(unsafe.Pointer(unsafe.SliceData(changes))), len(changes))
-	return d.GuillotinePublish(accounts.InternAddress(addr), batch)
+	return d.GuillotinePublish(a, batch)
 }
 
 func (e *EVM) BeginFrameCount()         { e.workerHosts.Cancelled = false; e.frameTrace.BeginAttempt() }

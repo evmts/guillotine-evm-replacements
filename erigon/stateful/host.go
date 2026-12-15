@@ -88,8 +88,10 @@ func releaseHandle(id uintptr) {
 }
 
 type activeEntry struct {
-	h Host
-	w writer
+	h  Host
+	w  writer
+	wh warmCodeHinter
+	ib inputBorrower
 }
 
 // One handle spans the synchronous invocation tree. The caller is blocked
@@ -118,7 +120,9 @@ func (stack *HostStack) push(h Host) uintptr {
 		stack.id = acquireHandle(stack)
 	}
 	w, _ := h.(writer)
-	stack.active = append(stack.active, activeEntry{h: h, w: w})
+	wh, _ := h.(warmCodeHinter)
+	ib, _ := h.(inputBorrower)
+	stack.active = append(stack.active, activeEntry{h: h, w: w, wh: wh, ib: ib})
 	return stack.id
 }
 
@@ -231,7 +235,12 @@ func a(v Address) C.A         { return *(*C.A)(unsafe.Pointer(&v)) }
 func w(v Word) C.W            { return *(*C.W)(unsafe.Pointer(&v)) }
 func address(v C.A) Address   { return *(*Address)(unsafe.Pointer(&v)) }
 func word(v C.W) Word         { return *(*Word)(unsafe.Pointer(&v)) }
-func ptr(b []byte) *C.uint8_t { return (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(b))) }
+func ptr(b []byte) *C.uint8_t {
+	if len(b) == 0 {
+		return nil
+	}
+	return (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(b)))
+}
 func copyCBytes(p *C.uint8_t, n C.size_t) []byte {
 	if n > 0x7fffffff {
 		panic("oversize EVMC output")
@@ -259,6 +268,30 @@ func borrowCBytes(p *C.uint8_t, n C.size_t) []byte {
 
 type inputBorrower interface {
 	AllowsBorrowedInput() bool
+}
+
+type warmCodeHinter interface {
+	WarmWithCodeHint(Address) (warm bool, codeSize int, code23 [23]byte, hintState uint8)
+}
+
+//go:noinline
+func (st *HostStack) flushWBSlice(addr Address, data *C.uint8_t, n int) (ok bool) {
+	if n <= 0 || n > C.HOST_WB_INLINE || data == nil || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
+		return false
+	}
+	w := st.active[len(st.active)-1].w
+	if w == nil {
+		return false
+	}
+	defer func() {
+		if x := recover(); x != nil {
+			st.poison(x, "apply")
+			atomic.AddUint64(&poisonedStorage, 1)
+			ok = false
+		}
+	}()
+	records := unsafe.Slice((*Change)(unsafe.Pointer(data)), n)
+	return w.Publish(addr, records)
 }
 
 var poisonedTrees, poisonedFrames, poisonedStorage, cancelledInternal, cancelledOther uint64
@@ -347,7 +380,17 @@ func goState(id C.uintptr_t, q *C.Query) {
 	if stack.fault != nil {
 		return
 	}
-	h := stack.active[len(stack.active)-1].h
+	if q.wb_count != 0 {
+		if !stack.flushWBSlice(address(q.wb_addr), q.wb_data, int(q.wb_count)) {
+			q.wb_failed = 1
+			if isCall {
+				q.result.status_code = -1
+			}
+			return
+		}
+	}
+	active := &stack.active[len(stack.active)-1]
+	h := active.h
 	if isCall {
 		m := q.msg
 		if m.gas < 0 {
@@ -362,12 +405,8 @@ func goState(id C.uintptr_t, q *C.Query) {
 		var input []byte
 		if m.input_size == 0 {
 			input = emptyBytes
-		} else if canBorrowCall {
-			if ib, ok := h.(inputBorrower); ok && ib.AllowsBorrowedInput() {
-				input = borrowCBytes(m.input_data, m.input_size)
-			} else {
-				input = copyCBytes(m.input_data, m.input_size)
-			}
+		} else if canBorrowCall && active.ib != nil && active.ib.AllowsBorrowedInput() {
+			input = borrowCBytes(m.input_data, m.input_size)
 		} else {
 			input = copyCBytes(m.input_data, m.input_size)
 		}
@@ -398,6 +437,18 @@ func goState(id C.uintptr_t, q *C.Query) {
 				q.call_out_inline = 1
 			} else {
 				q.result.output_data = (*C.uint8_t)(C.CBytes(r.Output))
+			}
+		}
+		return
+	}
+	if q.op == C.WARM && active.wh != nil {
+		warm, sz, code23, state := active.wh.WarmWithCodeHint(address(q.a))
+		q.n = C.uint64_t(Bool(warm))
+		if state != 0 {
+			q.hint_len = C.size_t(sz)
+			q.hint_state = C.uint8_t(state)
+			if state == 2 {
+				*(*[23]byte)(unsafe.Pointer(&q.hint_code23[0])) = code23
 			}
 		}
 		return
@@ -543,7 +594,7 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 		if t.Number > 1<<63-1 || t.Time > 1<<63-1 || t.Limit > 1<<63-1 {
 			panic("EVMC block context exceeds int64")
 		}
-		stack.arg.tx = C.Tx{
+		stack.arg.tx = C.TxVal{
 			price:  w(t.Price),
 			origin: a(t.Origin),
 			miner:  a(t.Miner),
@@ -559,7 +610,7 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 		stack.hashes = t.Hashes
 	}
 	// Client creation owns code deposit. Execute initcode as a funded frame.
-	stack.arg.msg = C.Msg{
+	stack.arg.msg = C.MsgVal{
 		code_address: a(m.CodeAddress),
 		sender:       a(m.From),
 		recipient:    a(m.To),
@@ -574,9 +625,26 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 	} else {
 		stack.arg.no_inline = 0
 	}
-	r := C.execute_host(C.uintptr_t(id), &stack.arg, ptr(code), C.size_t(len(code)), ptr(m.Input), C.size_t(len(m.Input)), (*C.W)(unsafe.Pointer(unsafe.SliceData(stack.hashes))), C.int(m.Revision))
+	var hashesPtr *C.W
+	if len(stack.hashes) > 0 {
+		hashesPtr = (*C.W)(unsafe.Pointer(unsafe.SliceData(stack.hashes)))
+	}
+	r := C.execute_host(C.uintptr_t(id), &stack.arg, ptr(code), C.size_t(len(code)), ptr(m.Input), C.size_t(len(m.Input)), hashesPtr, C.int(m.Revision))
 	if r.status_code == C.EVMC_NEED_DEEP_STACK {
 		return Result{}, true
+	}
+	if stack.fault == nil && r.status_code == 0 && stack.arg.wb_count != 0 {
+		off := int(stack.arg.wb_off)
+		cnt := int(stack.arg.wb_count)
+		stack.arg.wb_count = 0
+		if off < 0 || cnt <= 0 || cnt > C.HOST_WB_INLINE || off+cnt*C.HOST_WB_REC > C.HOST_INLINE_OUT ||
+			!stack.flushWBSlice(address(stack.arg.wb_addr), &stack.arg.out[off], cnt) {
+			r.status_code = -1
+			if stack.fault == nil && len(stack.active) > 1 {
+				stack.poison(fmt.Sprintf("invalid EVMC result -1 gas %d", r.gas_left), "apply")
+				atomic.AddUint64(&poisonedStorage, 1)
+			}
+		}
 	}
 	copied := stack.arg.copied != 0
 	if stack.fault != nil {

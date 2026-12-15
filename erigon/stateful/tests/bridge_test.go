@@ -565,6 +565,218 @@ type optInInputHost struct {
 
 func (h *optInInputHost) AllowsBorrowedInput() bool { return h.allow }
 
+type coalesceTestHost struct {
+	stack       HostStack
+	slots       map[byte]byte
+	events      []string
+	sizeQueries int
+	copyQueries int
+	rejectWB    bool
+	panicWB     any
+	hintLen     int
+	hintCode23  [23]byte
+	hintState   uint8
+}
+
+func (h *coalesceTestHost) Query(op int, a, b Address, k, v Word, n uint64, data []byte, topics []Word) (Word, uint64) {
+	switch op {
+	case Log:
+		h.events = append(h.events, "log")
+	case Size:
+		h.sizeQueries++
+		return Word{}, uint64(h.hintLen)
+	case Copy:
+		h.copyQueries++
+		if h.hintState == 2 && n < 23 {
+			return Word{}, uint64(copy(data, h.hintCode23[n:]))
+		}
+		return Word{}, 0
+	}
+	return Word{}, 0
+}
+
+func (h *coalesceTestHost) Call(m Message) Result {
+	h.events = append(h.events, "call")
+	if h.hintState == 2 {
+		h.hintLen = 40
+		h.hintState = 0
+	}
+	return Result{Status: 0, Left: m.Gas}
+}
+
+func (h *coalesceTestHost) ReadSlot(a Address, k Word) (Word, Word, bool, bool) {
+	var cur Word
+	cur[31] = h.slots[k[31]]
+	return Word{}, cur, false, true
+}
+
+func (h *coalesceTestHost) Publish(a Address, changes []Change) bool {
+	h.events = append(h.events, "publish")
+	if h.panicWB != nil {
+		panic(h.panicWB)
+	}
+	if h.rejectWB {
+		return false
+	}
+	for _, c := range changes {
+		if h.slots[c.Key[31]] != c.Expected[31] {
+			return false
+		}
+		h.slots[c.Key[31]] = c.Value[31]
+	}
+	return true
+}
+
+func (h *coalesceTestHost) WarmWithCodeHint(a Address) (bool, int, [23]byte, uint8) {
+	return false, h.hintLen, h.hintCode23, h.hintState
+}
+
+type swallowWBHost struct {
+	*coalesceTestHost
+	childCode []byte
+}
+
+func (h *swallowWBHost) Call(m Message) (r Result) {
+	defer func() {
+		if recover() != nil {
+			r = Result{Status: 0, Left: m.Gas}
+		}
+	}()
+	return Execute(h.coalesceTestHost, Tx{Reuse: true}, Message{Stack: &h.stack, Revision: 14, Gas: m.Gas, Depth: m.Depth}, h.childCode)
+}
+
+type siblingBorrowWBHost struct {
+	stack      HostStack
+	slots      map[byte]byte
+	sib1, sib2 []byte
+	firstByte  byte
+	secondByte byte
+}
+
+func (h *siblingBorrowWBHost) Query(int, Address, Address, Word, Word, uint64, []byte, []Word) (Word, uint64) {
+	return Word{}, 0
+}
+func (h *siblingBorrowWBHost) ReadSlot(a Address, k Word) (Word, Word, bool, bool) {
+	var cur Word
+	cur[31] = h.slots[k[31]]
+	return Word{}, cur, false, true
+}
+func (h *siblingBorrowWBHost) Publish(a Address, changes []Change) bool {
+	for _, c := range changes {
+		h.slots[c.Key[31]] = c.Value[31]
+	}
+	return true
+}
+func (h *siblingBorrowWBHost) Call(m Message) Result {
+	r1 := Execute(h, Tx{Reuse: true}, Message{Stack: &h.stack, Revision: 14, Gas: m.Gas, Depth: m.Depth, BorrowOutput: true}, h.sib1)
+	r2 := Execute(h, Tx{Reuse: true}, Message{Stack: &h.stack, Revision: 14, Gas: m.Gas, Depth: m.Depth, BorrowOutput: true}, h.sib2)
+	if len(r1.Output) == 32 {
+		h.firstByte = r1.Output[31]
+	}
+	if len(r2.Output) == 32 {
+		h.secondByte = r2.Output[31]
+	}
+	return Result{Status: 0, Left: m.Gas}
+}
+
+func TestCoalescedWritebackAndWarmHint(t *testing.T) {
+	for _, count := range []int{1, 2, 5, 6, 12} {
+		var code []byte
+		for i := 0; i < count; i++ {
+			code = append(code, 0x60, byte(0x10+i), 0x60, byte(i), 0x55)
+		}
+		code = append(code, 0x60, byte(0x80+count), 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3)
+		h := &coalesceTestHost{slots: make(map[byte]byte)}
+		r := Execute(h, Tx{Number: 1}, Message{Stack: &h.stack, Revision: 14, Gas: 2000000}, code)
+		if r.Status != 0 || len(r.Output) != 32 || r.Output[31] != byte(0x80+count) {
+			t.Fatalf("count=%d failed: %+v out=%x", count, r, r.Output)
+		}
+		for i := 0; i < count; i++ {
+			if got := h.slots[byte(i)]; got != byte(0x10+i) {
+				t.Fatalf("count=%d slot %d got %x want %x", count, i, got, 0x10+i)
+			}
+		}
+	}
+
+	{
+		childCode := unhex("60cc5f5560425f5260205ff3")
+		parentCode := unhex("5f5f5f5f5f60445af15060dd5f5500")
+		sw := &coalesceTestHost{slots: make(map[byte]byte), rejectWB: true}
+		swHost := &swallowWBHost{coalesceTestHost: sw, childCode: childCode}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			Execute(swHost, Tx{Number: 1}, Message{Stack: &sw.stack, Revision: 14, Gas: 2000000}, parentCode)
+		}()
+		if caught == nil || !sw.stack.Cancelled || sw.stack.id != 0 || len(sw.stack.active) != 0 {
+			t.Fatalf("swallowed child WB reject did not fail closed: caught=%v cancelled=%v id=%d active=%d", caught, sw.stack.Cancelled, sw.stack.id, len(sw.stack.active))
+		}
+	}
+
+	{
+		sib1 := unhex("60aa5f5260205ff3")
+		sib2 := unhex("60ef5f5560bb5f5260205ff3")
+		parentCode := unhex("5f5f5f5f5f60445af15000")
+		sh := &siblingBorrowWBHost{slots: make(map[byte]byte), sib1: sib1, sib2: sib2}
+		r := Execute(sh, Tx{Number: 1}, Message{Stack: &sh.stack, Revision: 14, Gas: 2000000}, parentCode)
+		if r.Status != 0 || sh.slots[0] != 0xef || sh.firstByte != 0xaa || sh.secondByte != 0xbb {
+			t.Fatalf("sibling borrow+WB bad: r=%+v slots=%v b1=%x b2=%x", r, sh.slots, sh.firstByte, sh.secondByte)
+		}
+	}
+
+	sstoreLog := unhex("60aa5f555f5fa000")
+	sstoreCall := unhex("60bb5f555f5f5f5f5f60445af15000")
+	for _, tc := range []struct {
+		name  string
+		code  []byte
+		event string
+	}{
+		{"log", sstoreLog, "log"},
+		{"call", sstoreCall, "call"},
+	} {
+		h := &coalesceTestHost{slots: make(map[byte]byte)}
+		r := Execute(h, Tx{Number: 1}, Message{Stack: &h.stack, Revision: 14, Gas: 2000000}, tc.code)
+		if r.Status != 0 || len(h.events) != 2 || h.events[0] != "publish" || h.events[1] != tc.event {
+			t.Fatalf("%s ordering bad: r=%+v events=%v", tc.name, r, h.events)
+		}
+		h2 := &coalesceTestHost{slots: make(map[byte]byte), rejectWB: true}
+		var caught any
+		func() { defer func() { caught = recover() }(); Execute(h2, Tx{Number: 1}, Message{Stack: &h2.stack, Revision: 14, Gas: 2000000}, tc.code) }()
+		if caught == nil || len(h2.events) != 1 || h2.events[0] != "publish" {
+			t.Fatalf("%s reject did not block barrier: caught=%v events=%v", tc.name, caught, h2.events)
+		}
+		tok := new(int)
+		h3 := &coalesceTestHost{slots: make(map[byte]byte), panicWB: tok}
+		caught = nil
+		func() { defer func() { caught = recover() }(); Execute(h3, Tx{Number: 1}, Message{Stack: &h3.stack, Revision: 14, Gas: 2000000}, tc.code) }()
+		if caught != tok || h3.stack.turn.Kind != "apply" || len(h3.events) != 1 || h3.events[0] != "publish" {
+			t.Fatalf("%s panic did not block barrier or wrong kind: caught=%v kind=%q events=%v", tc.name, caught, h3.stack.turn.Kind, h3.events)
+		}
+	}
+
+	codeHint := unhex("60443b5f5260175f602060443c5f5f5f5f5f60445af15060443b60405260605ff3")
+	var deleg [23]byte
+	deleg[0], deleg[1], deleg[2], deleg[22] = 0xef, 0x01, 0x00, 0x77
+	hh := &coalesceTestHost{slots: make(map[byte]byte), hintLen: 23, hintCode23: deleg, hintState: 2}
+	r := Execute(hh, Tx{Number: 1}, Message{Stack: &hh.stack, Revision: 14, Gas: 2000000}, codeHint)
+	if r.Status != 0 || len(r.Output) != 96 || r.Output[31] != 23 || r.Output[32] != 0xef || r.Output[54] != 0x77 || r.Output[95] != 40 {
+		t.Fatalf("warm hint output bad: %+v out=%x", r, r.Output)
+	}
+	if hh.sizeQueries != 1 || hh.copyQueries != 0 {
+		t.Fatalf("warm hint query counts bad: size=%d copy=%d (want 1, 0)", hh.sizeQueries, hh.copyQueries)
+	}
+	extSizes := 0
+	ext := &borrowTestHost{onQuery: func(h *borrowTestHost, op int) (Word, uint64) {
+		if op == Size {
+			extSizes++
+		}
+		return Word{}, 0
+	}}
+	if r2 := Execute(ext, Tx{Number: 1}, Message{Stack: &ext.stack, Revision: 14, Gas: 2000000}, unhex("60443b5000")); r2.Status != 0 || extSizes != 1 {
+		t.Fatalf("external host skipped Size query: r=%+v sizes=%d", r2, extSizes)
+	}
+}
+
 func BenchmarkBridge(b *testing.B) {
 	for _, tc := range []struct {
 		name string

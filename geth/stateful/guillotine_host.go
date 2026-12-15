@@ -16,7 +16,12 @@
 
 package state
 
-import "github.com/ethereum/go-ethereum/common"
+import (
+	"bytes"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+)
 
 // GuillotineStore performs the same state object, journal, and dirty write as
 // SetState while returning both the previous and committed original values.
@@ -113,4 +118,46 @@ func (s *StateDB) GuillotinePopSnapshot(revid int) {
 	if n := len(s.journal.validRevisions); n > 0 && s.journal.validRevisions[n-1].id == revid {
 		s.journal.validRevisions = s.journal.validRevisions[:n-1]
 	}
+}
+
+// GuillotineJournalMark captures the current journal and revision-stack lengths
+// without allocating or mutating validRevisions on the normal path.
+func (s *StateDB) GuillotineJournalMark() (int, int) {
+	return len(s.journal.entries), len(s.journal.validRevisions)
+}
+
+// GuillotineRevertMark rolls back all journal entries and revisions appended
+// after a mark captured by GuillotineJournalMark.
+func (s *StateDB) GuillotineRevertMark(journalLen, revLen int) {
+	s.journal.revert(s, journalLen)
+	s.journal.validRevisions = s.journal.validRevisions[:revLen]
+}
+
+// GuillotineWarmWithCodeHint warms addr in the access list in a single lookup
+// and returns a side-effect-free RAM-only code size (plus 23-byte EIP-7702
+// prefix when len==23) if already resident without touching disk, witness, or
+// BAL state.
+func (s *StateDB) GuillotineWarmWithCodeHint(addr common.Address) (warm bool, codeSize int, code23 [23]byte, hintState uint8) {
+	if s.accessList.AddAddress(addr) {
+		s.journal.accessListAddAccount(addr)
+	} else {
+		warm = true
+	}
+	if s.witness != nil || s.stateAccessList != nil {
+		return warm, 0, code23, 0
+	}
+	if obj := s.stateObjects[addr]; obj != nil {
+		if len(obj.code) != 0 {
+			codeSize = len(obj.code)
+			if codeSize == 23 {
+				copy(code23[:], obj.code)
+				return warm, 23, code23, 2
+			}
+			return warm, codeSize, code23, 1
+		}
+		if bytes.Equal(obj.CodeHash(), types.EmptyCodeHash.Bytes()) {
+			return warm, 0, code23, 1
+		}
+	}
+	return warm, 0, code23, 0
 }
