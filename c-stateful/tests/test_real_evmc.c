@@ -1,6 +1,11 @@
 // Real-DSO parity, rollback, nested call, Tier 2 lifecycle, multi-threaded LIFO pool,
 // and fail-closed regression suite for c-stateful/{host.c,clean.c,bridge.h}.
 // Runs real EVM bytecode against libguillotine_evmc.{so,dylib}.
+// The fixture uses assertions to execute calls as well as check their results.
+// Keep them active even when the compiler defines NDEBUG at -O2.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <dlfcn.h>
 #include <inttypes.h>

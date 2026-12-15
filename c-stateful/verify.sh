@@ -28,11 +28,11 @@ fi
 python3 -c '
 import json, sys
 lines = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
-assert len(lines) >= 20, f"Expected >=20 coverage JSONL lines, got {len(lines)}"
-for rec in lines:
-    assert rec["engine"] == "guillotine"
-    assert rec["wb"]["failures"] == 0
-    assert len(rec["callbacks"]) == 16
+if len(lines) < 20:
+    raise SystemExit(f"Expected >=20 coverage JSONL lines, got {len(lines)}")
+for n, rec in enumerate(lines, 1):
+    if rec["engine"] != "guillotine" or rec["wb"]["failures"] != 0 or len(rec["callbacks"]) != 16:
+        raise SystemExit(f"Invalid engine, writeback or callbacks in coverage record {n}")
 print(f"  audit JSONL validated ({len(lines)} records)")
 ' "$TMP/coverage.jsonl"
 
