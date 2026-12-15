@@ -75,9 +75,9 @@ typedef struct {
 } World;
 
 typedef struct {
-    uint8_t arena[32768 + 8192 + 224 + 32 * 128];
+    uint8_t arena[32768 + 8192 + 96 + 24576 + 224 + 32 * 128];
     jint tx_len;
-    uint8_t *io, *wb, *tx;
+    uint8_t *io, *wb, *hdr0, *code0, *tx;
     MockObj arena_obj, host_obj;
     int arena_bound;
     uint8_t recipient[20];
@@ -568,7 +568,9 @@ static void init_besu(BesuState *s, int64_t block_num, int rev) {
     s->recipient[19] = 0x55;
     s->io = s->arena;
     s->wb = s->arena + 32768;
-    s->tx = s->arena + 40960;
+    s->hdr0 = s->arena + 40960;
+    s->code0 = s->arena + 41056;
+    s->tx = s->arena + 65632;
     s->tx_len = 256;
     s->arena_obj = (MockObj){ .kind = OBJ_DIRBUF, .len = sizeof s->arena, .data = s->arena };
     s->host_obj = (MockObj){ .kind = OBJ_HOST, .data = s };
@@ -589,12 +591,12 @@ static TopRes run_top_fast(JNIEnv *e, BesuState *s, const uint8_t *code, size_t 
                            const uint8_t *in, size_t in_len, int64_t gas) {
     TopRes tr = {0};
     assert(s->arena_bound && s->tx_len == 224 && code_len <= 24576 && in_len <= 4096);
-    memset(s->io, 0, 92);
-    memcpy(s->io, s->recipient, 20);
-    s->io[20 + 19] = 0x11;
-    memcpy(s->io + 40, s->recipient, 20);
-    if (in_len > 0) memcpy(s->io + 92, in, in_len);
-    if (code_len > 0) memcpy(s->io + 92 + in_len, code, code_len);
+    memset(s->hdr0, 0, 92);
+    memcpy(s->hdr0, s->recipient, 20);
+    s->hdr0[20 + 19] = 0x11;
+    memcpy(s->hdr0 + 40, s->recipient, 20);
+    if (in_len > 0) memcpy(s->io, in, in_len);
+    if (code_len > 0) memcpy(s->code0, code, code_len);
 
     uint64_t meta = ((uint64_t)code_len & 0xffffULL)
                   | (((uint64_t)in_len & 0xffffULL) << 16)

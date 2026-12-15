@@ -23,6 +23,9 @@ static uint64_t (*memory_limit)(void);
 
 #define BESU_IO_MIN_CAP 32768
 #define BESU_WB_MIN_CAP 8192
+#define BESU_HDR0_CAP 96
+#define BESU_CODE0_CAP 24576
+#define BESU_ARENA_FIXED (BESU_IO_MIN_CAP + BESU_WB_MIN_CAP + BESU_HDR0_CAP + BESU_CODE0_CAP)
 #define BESU_INLINE_INPUT 512
 #define BESU_INLINE_EXEC_IN 4096
 #define BESU_INLINE_CODE 24576
@@ -232,10 +235,13 @@ static bool destroy(H *h, const A *a, const A *b) {
     return call_io(h, 7, 0, 0) == 1;
 }
 static Tx context(H *h) {
-    Tx t = {0};
+    Tx t;
     memcpy(&t, h->context, 224);
-    t.blob_count = (h->context_len - 224) / 32;
-    if (t.blob_count) t.blobs = (W *)(h->context + 224);
+    size_t bc = (h->context_len - 224) >> 5;
+    t.blob_count = bc;
+    t.blobs = bc ? (W *)(h->context + 224) : NULL;
+    t.initcodes = NULL;
+    t.initcode_count = 0;
     return t;
 }
 static W blockhash(H *h, int64_t n) {
@@ -544,9 +550,6 @@ static _Thread_local uint8_t *tls_arena;
 static _Thread_local size_t tls_arena_cap;
 static _Thread_local int tls_cache_state;
 static _Thread_local uint64_t tls_root_calls;
-static _Thread_local uint8_t *active_io;
-static _Thread_local uint8_t *active_wb;
-static _Thread_local unsigned char *active_tx;
 static _Thread_local size_t active_tx_len;
 
 static void delta(const Stats *after, const Stats *before, jlong *d) {
@@ -700,9 +703,6 @@ static inline int sample_timed_cache_state(void) {
 static inline void release_root_state(void) {
     struct evmc_vm *done_vm = active_vm;
     active_vm = NULL;
-    active_io = NULL;
-    active_wb = NULL;
-    active_tx = NULL;
     active_tx_len = 0;
     checkin_vm(done_vm);
 }
@@ -723,10 +723,6 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_takeLargeOut
 
 JNIEXPORT jlong JNICALL Java_org_hyperledger_besu_evm_FullHost_executeFast(
     JNIEnv *e, jobject obj, jlong gas, jlong packedMeta) {
-    if (__builtin_expect(!__atomic_load_n(&vm_init_done, __ATOMIC_ACQUIRE), 0)) {
-        pthread_once(&once, init_vm);
-    }
-    init_jni_ids(e, obj);
     uint64_t meta = (uint64_t)packedMeta;
     size_t code_n = (size_t)(meta & BESU_FAST_CODE_MASK);
     size_t in_n = (size_t)((meta >> BESU_FAST_IN_SHIFT) & BESU_FAST_IN_MASK);
@@ -738,67 +734,89 @@ JNIEXPORT jlong JNICALL Java_org_hyperledger_besu_evm_FullHost_executeFast(
     if (__builtin_expect(depth < 0 || depth > 1024 || in_n > BESU_INLINE_EXEC_IN || code_n > BESU_INLINE_CODE, 0))
         abort();
 
-    uint8_t *io;
-    uint8_t *wb;
-    unsigned char *ctx;
+    uint8_t *io = tls_arena;
+    if (__builtin_expect(!io, 0)) abort();
+    uint8_t *wb = io + BESU_IO_MIN_CAP;
+    uint8_t *hdr0 = wb + BESU_WB_MIN_CAP;
+    uint8_t *code0 = hdr0 + BESU_HDR0_CAP;
+    unsigned char *ctx = code0 + BESU_CODE0_CAP;
     size_t ctx_len;
-    if (depth == 0) {
-        if (__builtin_expect(!tls_arena || tls_arena_cap < BESU_IO_MIN_CAP + BESU_WB_MIN_CAP + 224 || active_vm != NULL, 0))
+
+    if (__builtin_expect(depth == 0, 1)) {
+        if (__builtin_expect(tls_arena_cap < BESU_ARENA_FIXED + 224 || active_vm != NULL, 0))
             abort();
-        io = tls_arena;
-        wb = io + BESU_IO_MIN_CAP;
-        ctx = wb + BESU_WB_MIN_CAP;
         ctx_len = 224;
-        active_io = io;
-        active_wb = wb;
-        active_tx = ctx;
-        active_tx_len = ctx_len;
+        active_tx_len = 224;
         active_vm = checkout_vm();
     } else {
-        if (__builtin_expect(!active_vm || !active_io || !active_wb || !active_tx || active_tx_len < 224, 0))
+        if (__builtin_expect(!active_vm || active_tx_len < 224, 0))
             abort();
-        io = active_io;
-        wb = active_wb;
-        ctx = active_tx;
         ctx_len = active_tx_len;
     }
 
-    H h = {
-        .env = e,
-        .host = obj,
-        .io = io,
-        .wb = wb,
-        .context = ctx,
-        .context_len = ctx_len,
-    };
+    H h;
+    h.env = e;
+    h.host = obj;
+    h.error = NULL;
+    h.io = io;
+    h.wb = wb;
+    h.context = ctx;
+    h.context_len = ctx_len;
+    h.wb_pending = 0;
+    h.hint_len = 0;
+    h.hint_state = 0;
     struct evmc_vm *vm = active_vm;
 
-    M m = {.kind = EVMC_CALL, .flags = readonly ? EVMC_STATIC : 0, .gas = gas, .depth = depth};
-    memcpy(&m.recipient, io, 20);
-    memcpy(&m.sender, io + 20, 20);
-    memcpy(&m.code_address, io + 40, 20);
-    memcpy(&m.value, io + 60, 32);
+    M m;
+    m.kind = EVMC_CALL;
+    m.flags = readonly ? EVMC_STATIC : 0;
+    m.depth = depth;
+    m.gas = gas;
+    m.input_data = NULL;
+    m.input_size = 0;
+    memset(&m.create2_salt, 0, sizeof m.create2_salt);
+    m.code = NULL;
+    m.code_size = 0;
 
     uint8_t input_stack[BESU_INLINE_INPUT];
     uint8_t *input_heap = NULL;
-    if (__builtin_expect(in_n > 0, 0)) {
-        m.input_size = in_n;
-        uint8_t *dst = in_n <= BESU_INLINE_INPUT ? input_stack : (input_heap = malloc(in_n));
-        if (!dst) abort();
-        memcpy(dst, io + 92, in_n);
-        m.input_data = dst;
-    }
-
     int code_from_pool = 0;
     uint8_t *c = NULL;
-    if (__builtin_expect(code_n > 0, 1)) {
-        c = borrow_code_slab(code_n, &code_from_pool);
-        memcpy(c, io + 92 + in_n, code_n);
+
+    if (__builtin_expect(depth == 0, 1)) {
+        memcpy(&m.recipient, hdr0, 20);
+        memcpy(&m.sender, hdr0 + 20, 20);
+        memcpy(&m.code_address, hdr0 + 40, 20);
+        memcpy(&m.value, hdr0 + 60, 32);
+        if (__builtin_expect(in_n > 0, 0)) {
+            m.input_size = in_n;
+            uint8_t *dst = in_n <= BESU_INLINE_INPUT ? input_stack : (input_heap = malloc(in_n));
+            if (!dst) abort();
+            memcpy(dst, io, in_n);
+            m.input_data = dst;
+        }
+        c = code_n > 0 ? code0 : NULL;
+    } else {
+        memcpy(&m.recipient, io, 20);
+        memcpy(&m.sender, io + 20, 20);
+        memcpy(&m.code_address, io + 40, 20);
+        memcpy(&m.value, io + 60, 32);
+        if (in_n > 0) {
+            m.input_size = in_n;
+            uint8_t *dst = in_n <= BESU_INLINE_INPUT ? input_stack : (input_heap = malloc(in_n));
+            if (!dst) abort();
+            memcpy(dst, io + 92, in_n);
+            m.input_data = dst;
+        }
+        if (code_n > 0) {
+            c = borrow_code_slab(code_n, &code_from_pool);
+            memcpy(c, io + 92 + in_n, code_n);
+        }
     }
 
     R r = vm->execute(vm, &host, &h, (enum evmc_revision)rev, &m, c, code_n);
 
-    return_code_slab(c, code_from_pool);
+    if (__builtin_expect(depth != 0, 0)) return_code_slab(c, code_from_pool);
     if (__builtin_expect(input_heap != NULL, 0)) free(input_heap);
 
     if (__builtin_expect(h.error != NULL, 0)) {
@@ -861,7 +879,7 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
     size_t ctx_len;
     if (depth == 0) {
         if (txLen < 224 || (txLen - 224) % 32) abort();
-        size_t required = (size_t)txLen + BESU_IO_MIN_CAP + BESU_WB_MIN_CAP;
+        size_t required = (size_t)txLen + BESU_ARENA_FIXED;
         if (arena) {
             io = (uint8_t *)(*e)->GetDirectBufferAddress(e, arena);
             jlong capacity = (*e)->GetDirectBufferCapacity(e, arena);
@@ -873,30 +891,30 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
             io = tls_arena;
         }
         wb = io + BESU_IO_MIN_CAP;
-        ctx = wb + BESU_WB_MIN_CAP;
+        ctx = io + BESU_ARENA_FIXED;
         ctx_len = (size_t)txLen;
         if (active_vm) abort();
-        active_io = io;
-        active_wb = wb;
-        active_tx = ctx;
         active_tx_len = ctx_len;
         active_vm = checkout_vm();
     } else {
-        if (!active_vm || !active_io || !active_wb || !active_tx || active_tx_len < 224) abort();
-        io = active_io;
-        wb = active_wb;
-        ctx = active_tx;
+        if (!active_vm || !tls_arena || active_tx_len < 224) abort();
+        io = tls_arena;
+        wb = io + BESU_IO_MIN_CAP;
+        ctx = io + BESU_ARENA_FIXED;
         ctx_len = active_tx_len;
     }
 
-    H h = {
-        .env = e,
-        .host = obj,
-        .io = io,
-        .wb = wb,
-        .context = ctx,
-        .context_len = ctx_len,
-    };
+    H h;
+    h.env = e;
+    h.host = obj;
+    h.error = NULL;
+    h.io = io;
+    h.wb = wb;
+    h.context = ctx;
+    h.context_len = ctx_len;
+    h.wb_pending = 0;
+    h.hint_len = 0;
+    h.hint_state = 0;
     struct evmc_vm *vm = active_vm;
 
     M m = {.kind = EVMC_CALL, .flags = readonly ? EVMC_STATIC : 0, .gas = gas, .depth = depth};

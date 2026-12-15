@@ -28,56 +28,255 @@ final class FullHost {
 
   private static final int IO_CAP = 32768;
   private static final int WB_CAP = 8192;
+  private static final int HDR0_CAP = 96;
+  private static final int CODE0_CAP = 24576;
+  private static final int ARENA_FIXED = IO_CAP + WB_CAP + HDR0_CAP + CODE0_CAP;
   private static final int TX_INIT_CAP = 4096;
   private static final int INLINE_EXEC_IN_CAP = 4096;
   private static final int INLINE_CODE_CAP = 24576;
   private static final int INLINE_OUT_CAP = 16384;
   private static final int CHILD_INLINE_OUT_CAP = 512;
+  private static final boolean NATIVE_LE = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
   private static final byte[] EMPTY = {};
   private static final byte[] ZERO64 = new byte[64];
 
-  private static final class Scratch {
+  static final class Scratch {
     final ByteBuffer arena;
     final ByteBuffer io;
     final ByteBuffer wb;
+    final ByteBuffer hdr0;
+    final ByteBuffer code0;
     final ByteBuffer tx;
     final byte[] word32 = new byte[32];
     boolean arenaBound;
 
+    Address lastRec, lastSnd, lastCtr;
+    long recLo, recHi;
+    int recTail;
+    Wei lastVal;
+    Code lastCode;
+
+    Wei lastGasPrice, lastBlobFee, lastBaseFee;
+    long lastBaseFeeLong = -1L;
+    Address lastOrigin, lastCoinbase;
+    BlockValues lastBlock;
+    Bytes32 lastRandao;
+    EVM lastEvm;
+
     Scratch(int txCapacity) {
-      arena = ByteBuffer.allocateDirect(Math.addExact(IO_CAP + WB_CAP, txCapacity));
-      io = arena.slice(0, IO_CAP).order(ByteOrder.nativeOrder());
-      wb = arena.slice(IO_CAP, WB_CAP).order(ByteOrder.nativeOrder());
-      tx = arena.slice(IO_CAP + WB_CAP, txCapacity).order(ByteOrder.nativeOrder());
+      arena = ByteBuffer.allocateDirect(Math.addExact(ARENA_FIXED, txCapacity));
+      ByteOrder order = ByteOrder.nativeOrder();
+      io = arena.slice(0, IO_CAP).order(order);
+      wb = arena.slice(IO_CAP, WB_CAP).order(order);
+      hdr0 = arena.slice(IO_CAP + WB_CAP, HDR0_CAP).order(order);
+      code0 = arena.slice(IO_CAP + WB_CAP + HDR0_CAP, CODE0_CAP).order(order);
+      tx = arena.slice(ARENA_FIXED, txCapacity).order(order);
+    }
+
+    void stageRec(Address rec) {
+      hdr0.put(0, bytes(rec), 0, 20);
+      recLo = hdr0.getLong(0);
+      recHi = hdr0.getLong(8);
+      recTail = hdr0.getInt(16);
+      lastRec = rec;
+    }
+
+    void stageSnd(Address snd) {
+      hdr0.put(20, bytes(snd), 0, 20);
+      lastSnd = snd;
+    }
+
+    void stageCtr(Address ctr) {
+      hdr0.put(40, bytes(ctr), 0, 20);
+      lastCtr = ctr;
+    }
+
+    void stageVal(Wei val) {
+      putWei32(hdr0, 60, val);
+      lastVal = val;
+    }
+
+    void stageCode(Code code, int codeLen) {
+      if (codeLen > 0) code0.put(0, exact(code.getBytes()), 0, codeLen);
+      lastCode = code;
+    }
+
+    long stageRootFast(EVM evm, MessageFrame frame, Address rec, int rev) {
+      if (!arenaBound || !frame.getVersionedHashes().isEmpty()) return -1L;
+      Code codeObj = frame.getCode();
+      int codeLen = codeObj.getSize();
+      Bytes inputBytes = frame.getInputData();
+      int inSize = inputBytes.size();
+      if (codeLen > INLINE_CODE_CAP || inSize > INLINE_EXEC_IN_CAP) return -1L;
+      if (rec != lastRec) stageRec(rec);
+      Address snd = frame.getSenderAddress();
+      if (snd != lastSnd) stageSnd(snd);
+      Address ctr = frame.getContractAddress();
+      if (ctr != lastCtr) stageCtr(ctr);
+      Wei val = frame.getApparentValue();
+      if (val != lastVal) stageVal(val);
+      if (codeLen > 0 && codeObj != lastCode) stageCode(codeObj, codeLen);
+      if (inSize > 0) io.put(0, exact(inputBytes), 0, inSize);
+      syncTxFixed(evm, frame);
+      return (codeLen & 0xffffL)
+          | ((inSize & 0xffffL) << 16)
+          | ((rev & 0xffL) << 32)
+          | (frame.isStatic() ? (1L << 52) : 0L);
+    }
+
+    void syncTxFixed(EVM evm, MessageFrame f) {
+      Wei gp = f.getGasPrice();
+      if (gp != lastGasPrice) {
+        putWei32(tx, 0, gp);
+        lastGasPrice = gp;
+      }
+      Address orig = f.getOriginatorAddress();
+      if (orig != lastOrigin) {
+        tx.put(32, bytes(orig), 0, 20);
+        lastOrigin = orig;
+      }
+      Address cb = f.getMiningBeneficiary();
+      if (cb != lastCoinbase) {
+        tx.put(52, bytes(cb), 0, 20);
+        lastCoinbase = cb;
+      }
+      BlockValues block = f.getBlockValues();
+      if (block != lastBlock) syncBlock(block);
+      if (evm != lastEvm) {
+        tx.put(128, evm.chainId32(), 0, 32);
+        lastEvm = evm;
+      }
+      Wei bgp = f.getBlobGasPrice();
+      if (bgp != lastBlobFee) {
+        putWei32(tx, 192, bgp);
+        lastBlobFee = bgp;
+      }
+    }
+
+    private void syncBlock(BlockValues block) {
+      tx.putLong(72, block.getNumber());
+      tx.putLong(80, block.getTimestamp());
+      tx.putLong(88, block.getGasLimit());
+      Bytes32 randao = block.getMixHashOrPrevRandao();
+      boolean immutableRandao = (randao instanceof Hash) || randao == Bytes32.ZERO;
+      if (randao != lastRandao || !immutableRandao) {
+        putWord32(tx, 96, randao);
+        lastRandao = immutableRandao ? randao : null;
+      }
+      Optional<Wei> optBf = block.getBaseFee();
+      Wei bf = optBf.isPresent() ? optBf.get() : Wei.ZERO;
+      if (bf != lastBaseFee) {
+        UInt256 u = bf.toUInt256();
+        if (u.fitsLong()) {
+          long v = u.toLong();
+          if (v != lastBaseFeeLong) {
+            putLongWord32(tx, 160, v);
+            lastBaseFeeLong = v;
+          }
+        } else {
+          putWord32Slow(tx, 160, u);
+          lastBaseFeeLong = -1L;
+        }
+        lastBaseFee = bf;
+      }
+      lastBlock = block;
     }
   }
-  private static final ThreadLocal<Scratch> SCRATCH =
-      ThreadLocal.withInitial(() -> new Scratch(TX_INIT_CAP));
 
-  private static Scratch scratchFor(MessageFrame frame) {
-    Scratch current = SCRATCH.get();
-    // Descendants must use the region held by the root JNI invocation.
+  private static Scratch ensureScratch(Coverage c, MessageFrame frame) {
+    Scratch current = c.scratch;
+    if (current == null) {
+      current = new Scratch(TX_INIT_CAP);
+      c.scratch = current;
+    }
     if (frame.getDepth() == 0) {
-      int hashes = frame.getVersionedHashes().orElse(List.of()).size();
-      int needed = Math.addExact(224, Math.multiplyExact(32, hashes));
-      if (needed > current.tx.capacity()) {
-        current = new Scratch(needed);
-        SCRATCH.set(current);
+      Optional<List<VersionedHash>> optHashes = frame.getVersionedHashes();
+      if (optHashes.isPresent()) {
+        int hashes = optHashes.get().size();
+        if (hashes > 0) {
+          int needed = Math.addExact(224, Math.multiplyExact(32, hashes));
+          if (needed > current.tx.capacity()) {
+            current = new Scratch(needed);
+            c.scratch = current;
+          }
+        }
       }
     }
     return current;
   }
 
-  private final EVM evm;
-  private final MessageFrame f;
-  private final OperationTracer tracer;
-  private final Coverage counts;
-  private final int evmcRev;
-  private final Scratch scratch;
-  private final Address recipient;
-  private final long recLo;
-  private final long recHi;
-  private final int recTail;
+  static void runTimed(EVM evm, MessageFrame frame, OperationTracer tracer) {
+    Coverage c = Coverage.current.get();
+    if (frame.getDepth() == 0) {
+      if (c == null || c.rootHost == null) c = initThreadCoverage(c);
+      if (!c.active) {
+        c.active = true;
+        c.frames = 0L;
+        c.evmcFrames = 0L;
+        c.cacheState = 0L;
+        if (c.delegatedFrames != null) c.delegatedFrames.clear();
+      }
+      if (frame.getPC() == 0) c.frames++;
+      try {
+        c.rootHost.runRootTimed(evm, frame, tracer, c);
+        if (frame.getState() != State.CODE_SUSPENDED) {
+          c.active = false;
+          if (c.delegatedFrames != null) c.delegatedFrames.clear();
+          if (c.evmcFrames != c.frames) Coverage.throwIncomplete();
+          c.totals.record(c.frames, c.evmcFrames, c.cacheState);
+        }
+      } catch (Throwable failure) {
+        onTimedFailure(c, failure);
+      }
+      return;
+    }
+    runChildTimedEntry(evm, frame, tracer, c);
+  }
+
+  private static Coverage initThreadCoverage(Coverage c) {
+    if (c == null) {
+      c = new Coverage();
+      Coverage.current.set(c);
+    }
+    if (c.totals == null) c.totals = Totals.registerThread();
+    if (c.scratch == null) c.scratch = new Scratch(TX_INIT_CAP);
+    if (c.rootHost == null) c.rootHost = new FullHost();
+    return c;
+  }
+
+  private static void onTimedFailure(Coverage c, Throwable failure) {
+    if (c != null && c.rootHost != null) c.rootHost.clearFrame();
+    Coverage.clearCurrent();
+    Coverage.write("{\"engine\":\"failed\"}");
+    if (failure instanceof RuntimeException re) throw re;
+    if (failure instanceof Error err) throw err;
+    throw new IllegalStateException(failure);
+  }
+
+  private static void runChildTimedEntry(EVM evm, MessageFrame frame, OperationTracer tracer, Coverage c) {
+    if (c == null || !c.active) throw new IllegalStateException("Root missing");
+    if (frame.getPC() == 0) c.frames++;
+    try {
+      new FullHost(evm, frame, tracer, c, evm.evmcRev()).run();
+    } catch (Throwable failure) {
+      Coverage.clearCurrent();
+      Coverage.write("{\"engine\":\"failed\"}");
+      throw failure;
+    }
+  }
+
+  private EVM evm;
+  private MessageFrame f;
+  private OperationTracer tracer;
+  private Coverage counts;
+  private int evmcRev;
+  private Scratch scratch;
+  private Address recipient;
+  private long recLo;
+  private long recHi;
+  private int recTail;
+
+  private FullHost() {}
 
   FullHost(EVM evm, MessageFrame f, OperationTracer tracer, Coverage counts, int evmcRev) {
     this.evm = evm;
@@ -85,9 +284,8 @@ final class FullHost {
     this.tracer = tracer;
     this.counts = counts;
     this.evmcRev = evmcRev;
-    this.scratch = scratchFor(f);
+    this.scratch = ensureScratch(counts, f);
     this.recipient = f.getRecipientAddress();
-    // FullHost is constructed immediately before run. Stage the recipient once.
     ByteBuffer rb = scratch.io;
     rb.put(0, bytes(recipient), 0, 20);
     this.recLo = rb.getLong(0);
@@ -100,13 +298,31 @@ final class FullHost {
     byte[] bytes = b.toArrayUnsafe();
     return bytes.length == b.size() ? bytes : b.toArray();
   }
-  private static byte[] bytes(Address a) { return exact(a.getBytes()); }
+  private static byte[] bytes(Address a) {
+    byte[] raw = a.getBytes().toArrayUnsafe();
+    return raw.length == 20 ? raw : a.getBytes().toArray();
+  }
 
   private static void putZero32(ByteBuffer buf, int off) {
     buf.putLong(off, 0L);
     buf.putLong(off + 8, 0L);
     buf.putLong(off + 16, 0L);
     buf.putLong(off + 24, 0L);
+  }
+
+  private static void putLongWord32(ByteBuffer buf, int off, long v) {
+    buf.putLong(off, 0L);
+    buf.putLong(off + 8, 0L);
+    buf.putLong(off + 16, 0L);
+    buf.putLong(off + 24, NATIVE_LE ? Long.reverseBytes(v) : v);
+  }
+
+  private static void putWei32(ByteBuffer buf, int off, Wei w) {
+    if (w == Wei.ZERO) {
+      putZero32(buf, off);
+      return;
+    }
+    putWord32(buf, off, w.toUInt256());
   }
 
   private static void putWord32(ByteBuffer buf, int off, Bytes v) {
@@ -121,9 +337,28 @@ final class FullHost {
   private static void putWord32(ByteBuffer buf, int off, UInt256 v) {
     if (v.isZero()) {
       putZero32(buf, off);
-      return;
+    } else if (v.fitsLong()) {
+      putLongWord32(buf, off, v.toLong());
+    } else {
+      putWord32Slow(buf, off, v);
     }
-    putWord32(buf, off, (Bytes) v);
+  }
+
+  private static void putWord32Slow(ByteBuffer buf, int off, UInt256 v) {
+    long w0 = v.getLong(0);
+    long w1 = v.getLong(8);
+    long w2 = v.getLong(16);
+    long w3 = v.getLong(24);
+    if (NATIVE_LE) {
+      w0 = Long.reverseBytes(w0);
+      w1 = Long.reverseBytes(w1);
+      w2 = Long.reverseBytes(w2);
+      w3 = Long.reverseBytes(w3);
+    }
+    buf.putLong(off, w0);
+    buf.putLong(off + 8, w1);
+    buf.putLong(off + 16, w2);
+    buf.putLong(off + 24, w3);
   }
 
   private boolean equalsRecipient(ByteBuffer buf, int off) {
@@ -136,21 +371,29 @@ final class FullHost {
     if (actual.isZero()) {
       return (buf.getLong(off) | buf.getLong(off + 8) | buf.getLong(off + 16) | buf.getLong(off + 24)) == 0L;
     }
-    byte[] raw = exact(actual);
-    int len = raw.length;
-    int pad = 32 - len;
-    if (pad == 0) {
-      byte[] tmp = scratch.word32;
-      buf.get(off, tmp, 0, 32);
-      return Arrays.equals(tmp, 0, 32, raw, 0, 32);
+    if (actual.fitsLong()) {
+      long lo = actual.toLong();
+      return (buf.getLong(off) | buf.getLong(off + 8) | buf.getLong(off + 16)) == 0L
+          && (NATIVE_LE ? Long.reverseBytes(buf.getLong(off + 24)) : buf.getLong(off + 24)) == lo;
     }
-    for (int i = 0; i < pad; i++) {
-      if (buf.get(off + i) != 0) return false;
+    return equalsWord32Slow(buf, off, actual);
+  }
+
+  private boolean equalsWord32Slow(ByteBuffer buf, int off, UInt256 actual) {
+    long w0 = buf.getLong(off);
+    long w1 = buf.getLong(off + 8);
+    long w2 = buf.getLong(off + 16);
+    long w3 = buf.getLong(off + 24);
+    if (NATIVE_LE) {
+      w0 = Long.reverseBytes(w0);
+      w1 = Long.reverseBytes(w1);
+      w2 = Long.reverseBytes(w2);
+      w3 = Long.reverseBytes(w3);
     }
-    for (int i = 0; i < len; i++) {
-      if (buf.get(off + pad + i) != raw[i]) return false;
-    }
-    return true;
+    return w0 == actual.getLong(0)
+        && w1 == actual.getLong(8)
+        && w2 == actual.getLong(16)
+        && w3 == actual.getLong(24);
   }
 
   private static Address readAddress(ByteBuffer buf, int off) {
@@ -182,26 +425,122 @@ final class FullHost {
     }
   }
 
-  private int writeTx(ByteBuffer out) {
-    var block = f.getBlockValues();
-    var hashes = f.getVersionedHashes().orElse(List.of());
-    int total = 224 + hashes.size() * 32;
-    putWord32(out, 0, f.getGasPrice().toUInt256());
-    out.put(32, bytes(f.getOriginatorAddress()), 0, 20);
-    out.put(52, bytes(f.getMiningBeneficiary()), 0, 20);
-    out.putLong(72, block.getNumber());
-    out.putLong(80, block.getTimestamp());
-    out.putLong(88, block.getGasLimit());
-    putWord32(out, 96, block.getMixHashOrPrevRandao());
-    putWord32(out, 128, evm.getChainId().orElseThrow());
-    putWord32(out, 160, block.getBaseFee().orElse(Wei.ZERO).toUInt256());
-    putWord32(out, 192, f.getBlobGasPrice().toUInt256());
+  private int writeTx(Scratch s) {
+    s.syncTxFixed(evm, f);
+    Optional<List<VersionedHash>> optHashes = f.getVersionedHashes();
+    if (optHashes.isEmpty()) return 224;
+    List<VersionedHash> hashes = optHashes.get();
+    if (hashes.isEmpty()) return 224;
+    ByteBuffer out = s.tx;
     int off = 224;
     for (var hash : hashes) {
       putWord32(out, off, hash.getBytes());
       off += 32;
     }
-    return total;
+    return off;
+  }
+
+  private void clearFrame() {
+    this.evm = null;
+    this.f = null;
+    this.tracer = null;
+    this.counts = null;
+    this.scratch = null;
+    this.recipient = null;
+  }
+
+  private static Bytes readInlineOut(ByteBuffer io, int off, int outLen) {
+    byte[] inlineOut = new byte[outLen];
+    io.get(off, inlineOut, 0, outLen);
+    return Bytes.wrap(inlineOut);
+  }
+
+  private static void checkEntry(MessageFrame frame, OperationTracer tracer) {
+    if (frame.getState() != State.CODE_EXECUTING || frame.getPC() != 0 || frame.memoryByteSize() != 0 ||
+        frame.getMaxStackSize() != 1024 || tracer.tracesOperations()) {
+      throwUnsupportedEntry();
+    }
+  }
+
+  private void runRootTimed(EVM evm, MessageFrame frame, OperationTracer tracer, Coverage c) {
+    checkEntry(frame, tracer);
+    this.evm = evm;
+    this.f = frame;
+    this.tracer = tracer;
+    this.counts = c;
+    int rev = evm.evmcRev();
+    this.evmcRev = rev;
+    Scratch s = c.scratch;
+    this.scratch = s;
+    Address rec = frame.getRecipientAddress();
+    this.recipient = rec;
+
+    long meta = s.stageRootFast(evm, frame, rec, rev);
+    if (meta < 0L) {
+      runRootTimedSlow(frame);
+      clearFrame();
+      return;
+    }
+    this.recLo = s.recLo;
+    this.recHi = s.recHi;
+    this.recTail = s.recTail;
+
+    long gas = frame.getRemainingGas();
+    long res = executeFast(gas, meta);
+    Reference.reachabilityFence(s.arena);
+    c.evmcFrames++;
+
+    int wbPending = (int) ((res >>> 8) & 0xffL);
+    long left = s.io.getLong(0);
+    int outLen = (int) (res >>> 24);
+    if (wbPending > 0 && (res & (1L << 17)) == 0) applyWriteback(wbPending);
+    if ((res & 0x700ffL) == 0L && left >= 0 && left <= gas && outLen >= 0) {
+      c.cacheState = (res >>> 19) & 3L;
+      frame.setGasRemaining(left);
+      frame.setOutputData(outLen == 0 ? Bytes.EMPTY : readInlineOut(s.io, 16, outLen));
+      frame.setState(State.CODE_SUCCESS);
+      clearFrame();
+      return;
+    }
+    finishFastSlow(res, left, gas, wbPending, outLen, c);
+    clearFrame();
+  }
+
+  private void finishFastSlow(long res, long left, long gas, int wbPending, int outLen, Coverage c) {
+    int status = (byte) res;
+    long refund = (res & (1L << 16)) != 0 ? scratch.io.getLong(8) : 0L;
+    long cacheState = (res & (1L << 18)) != 0 ? -1L : ((res >>> 19) & 3L);
+    byte[] largeOutput = (res & (1L << 17)) != 0 ? takeLargeOutput() : null;
+    if (wbPending > 0 && largeOutput != null) applyWriteback(wbPending);
+    if (cacheState < 0) throwCacheDisabled();
+    c.cacheState = cacheState;
+    if (status == 0 && left >= 0 && left <= gas && outLen >= 0) {
+      Bytes data = outLen == 0 ? Bytes.EMPTY
+          : (largeOutput != null ? Bytes.wrap(largeOutput) : readInlineOut(scratch.io, 16, outLen));
+      f.setGasRemaining(left);
+      f.setOutputData(data);
+      if (refund != 0) f.incrementGasRefund(refund);
+      f.setState(State.CODE_SUCCESS);
+      return;
+    }
+    finishNonSuccess(status, left, refund, gas, outLen, largeOutput, 16);
+  }
+
+  private void runRootTimedSlow(MessageFrame frame) {
+    Bytes inputBytes = frame.getInputData();
+    Code codeObj = frame.getCode();
+    Scratch s = ensureScratch(counts, frame);
+    this.scratch = s;
+    ByteBuffer io = s.io;
+    io.put(0, bytes(recipient), 0, 20);
+    this.recLo = io.getLong(0);
+    this.recHi = io.getLong(8);
+    this.recTail = io.getInt(16);
+    io.put(20, bytes(frame.getSenderAddress()), 0, 20);
+    io.put(40, bytes(frame.getContractAddress()), 0, 20);
+    putWei32(io, 60, frame.getApparentValue());
+    int txLen = writeTx(s);
+    runSlow(inputBytes, inputBytes.size(), codeObj.getBytes(), codeObj.getSize(), 0, txLen);
   }
 
   void run() {
@@ -212,7 +551,7 @@ final class FullHost {
     ByteBuffer io = scratch.io;
     io.put(20, bytes(f.getSenderAddress()), 0, 20);
     io.put(40, bytes(f.getContractAddress()), 0, 20);
-    putWord32(io, 60, f.getApparentValue().toUInt256());
+    putWei32(io, 60, f.getApparentValue());
 
     Bytes inputBytes = f.getInputData();
     int inSize = inputBytes.size();
@@ -220,60 +559,55 @@ final class FullHost {
     int codeLen = codeBytes.size();
     int depth = f.getDepth();
 
-    if (Totals.timed && inSize <= INLINE_EXEC_IN_CAP && codeLen <= INLINE_CODE_CAP
-        && (depth > 0 || scratch.arenaBound)) {
-      int txLen = depth == 0 ? writeTx(scratch.tx) : 224;
-      if (txLen == 224) {
-        if (inSize > 0) io.put(92, exact(inputBytes), 0, inSize);
-        if (codeLen > 0) io.put(92 + inSize, exact(codeBytes), 0, codeLen);
-        long gas = f.getRemainingGas();
-        long meta = (codeLen & 0xffffL)
-            | ((inSize & 0xffffL) << 16)
-            | ((evmcRev & 0xffL) << 32)
-            | ((depth & 0xfffL) << 40)
-            | (f.isStatic() ? (1L << 52) : 0L);
-        long res = executeFast(gas, meta);
-        Reference.reachabilityFence(scratch.arena);
-        counts.evmcFrames++;
-        int status = (byte) res;
-        int wbPending = (int) ((res >>> 8) & 0xffL);
-        int outLen = (int) (res >>> 24);
-        long left = io.getLong(0);
-        long refund = (res & (1L << 16)) != 0 ? io.getLong(8) : 0L;
-        long cacheState = (res & (1L << 18)) != 0 ? -1L : ((res >>> 19) & 3L);
-        byte[] largeOutput = (res & (1L << 17)) != 0 ? takeLargeOutput() : null;
-        if (wbPending > 0) applyWriteback(wbPending);
-        if (cacheState < 0) throw new IllegalStateException("Keccak cache disabled");
-        if (depth == 0) counts.cacheState = cacheState;
-        if (status == 0 && left >= 0 && left <= gas && outLen >= 0) {
-          Bytes data;
-          if (outLen == 0) {
-            data = Bytes.EMPTY;
-          } else if (largeOutput != null) {
-            data = Bytes.wrap(largeOutput);
-          } else {
-            byte[] inlineOut = new byte[outLen];
-            io.get(16, inlineOut, 0, outLen);
-            data = Bytes.wrap(inlineOut);
-          }
-          f.setGasRemaining(left);
-          f.setOutputData(data);
-          if (refund != 0) f.incrementGasRefund(refund);
-          f.setState(State.CODE_SUCCESS);
-          return;
+    if (Totals.timed && depth > 0 && inSize <= INLINE_EXEC_IN_CAP && codeLen <= INLINE_CODE_CAP) {
+      if (inSize > 0) io.put(92, exact(inputBytes), 0, inSize);
+      if (codeLen > 0) io.put(92 + inSize, exact(codeBytes), 0, codeLen);
+      long gas = f.getRemainingGas();
+      long meta = (codeLen & 0xffffL)
+          | ((inSize & 0xffffL) << 16)
+          | ((evmcRev & 0xffL) << 32)
+          | ((depth & 0xfffL) << 40)
+          | (f.isStatic() ? (1L << 52) : 0L);
+      long res = executeFast(gas, meta);
+      Reference.reachabilityFence(scratch.arena);
+      counts.evmcFrames++;
+      int status = (byte) res;
+      int wbPending = (int) ((res >>> 8) & 0xffL);
+      int outLen = (int) (res >>> 24);
+      long left = io.getLong(0);
+      long refund = (res & (1L << 16)) != 0 ? io.getLong(8) : 0L;
+      byte[] largeOutput = (res & (1L << 17)) != 0 ? takeLargeOutput() : null;
+      if (wbPending > 0) applyWriteback(wbPending);
+      if (status == 0 && left >= 0 && left <= gas && outLen >= 0) {
+        Bytes data;
+        if (outLen == 0) {
+          data = Bytes.EMPTY;
+        } else if (largeOutput != null) {
+          data = Bytes.wrap(largeOutput);
+        } else {
+          byte[] inlineOut = new byte[outLen];
+          io.get(16, inlineOut, 0, outLen);
+          data = Bytes.wrap(inlineOut);
         }
-        finishNonSuccess(status, left, refund, gas, outLen, largeOutput, 16);
+        f.setGasRemaining(left);
+        f.setOutputData(data);
+        if (refund != 0) f.incrementGasRefund(refund);
+        f.setState(State.CODE_SUCCESS);
         return;
       }
-      runSlow(inputBytes, inSize, codeBytes, codeLen, depth, txLen);
+      finishNonSuccess(status, left, refund, gas, outLen, largeOutput, 16);
       return;
     }
-    int txLen = depth == 0 ? writeTx(scratch.tx) : -1;
+    int txLen = depth == 0 ? writeTx(scratch) : -1;
     runSlow(inputBytes, inSize, codeBytes, codeLen, depth, txLen);
   }
 
   private static void throwUnsupportedEntry() {
     throw new IllegalStateException("Unsupported frame entry or operation tracer");
+  }
+
+  private static void throwCacheDisabled() {
+    throw new IllegalStateException("Keccak cache disabled");
   }
 
   private void runSlow(Bytes inputBytes, int inSize, Bytes codeBytes, int codeLen, int depth, int txLen) {
@@ -333,7 +667,7 @@ final class FullHost {
       counts.maxDepth = Math.max(counts.maxDepth, depth);
     }
     if (wbPending > 0) applyWriteback(wbPending);
-    if (cacheState < 0) throw new IllegalStateException("Keccak cache disabled");
+    if (cacheState < 0) throwCacheDisabled();
     if (depth == 0) counts.cacheState = cacheState;
     if (status == 0 && left >= 0 && left <= gas && outLen >= 0) {
       Bytes data;
@@ -445,7 +779,7 @@ final class FullHost {
       case 3 -> {
         var ac = world.get(readAddress(io, 0));
         if (ac == null) putZero32(io, 0);
-        else putWord32(io, 0, ac.getBalance().toBytes());
+        else putWei32(io, 0, ac.getBalance());
         yield 0L;
       }
       case 4 -> {

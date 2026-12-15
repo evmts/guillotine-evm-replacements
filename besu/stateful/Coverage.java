@@ -15,6 +15,9 @@ final class Coverage {
   Set<MessageFrame> delegatedFrames;
   boolean active;
   long[] tiers, writeback;
+  Totals.ThreadTotals totals;
+  FullHost.Scratch scratch;
+  FullHost rootHost;
   static final boolean writebackEnabled=replace && !"0".equals(System.getenv("GUILLOTINE_WRITEBACK"));
   static final boolean jit=replace && !"0".equals(System.getenv("GUILLOTINE_JIT"));
   static String stats(long[] values) {
@@ -76,16 +79,23 @@ final class Coverage {
           StandardOpenOption.CREATE,StandardOpenOption.APPEND);
     } catch(IOException e){throw new UncheckedIOException(e);}
   }
+  static void throwIncomplete() {
+    throw new IllegalStateException("Incomplete EVMC coverage");
+  }
   void exit(MessageFrame frame,EvmSpecVersion fork) {
     if (frame.getDepth()!=0 || frame.getState()==MessageFrame.State.CODE_SUSPENDED) return;
     if (Totals.timed) {
       active=false;
       if (delegatedFrames!=null) delegatedFrames.clear();
-    } else {
-      current.remove();
+      if (replace && evmcFrames!=frames) throwIncomplete();
+      Totals.add(this);
+      return;
     }
-    if (replace && evmcFrames!=frames) throw new IllegalStateException("Incomplete EVMC coverage");
-    if (Totals.timed) { Totals.add(this); return; }
+    exitAudit(frame,fork);
+  }
+  private void exitAudit(MessageFrame frame,EvmSpecVersion fork) {
+    current.remove();
+    if (replace && evmcFrames!=frames) throwIncomplete();
     boolean halt=frame.getState()==MessageFrame.State.EXCEPTIONAL_HALT;
     String status=halt?frame.getExceptionalHaltReason().orElseThrow().toString():frame.getState().name();
     if (frame.getExceptionalHaltReason().orElse(null)==ExceptionalHaltReason.INSUFFICIENT_GAS) status="out_of_gas";

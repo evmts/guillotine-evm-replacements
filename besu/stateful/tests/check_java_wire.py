@@ -57,6 +57,10 @@ def main():
     assert "#define BESU_IO_MIN_CAP 32768" in host_c
     assert "int WB_CAP = 8192;" in full_java
     assert "#define BESU_WB_MIN_CAP 8192" in host_c
+    assert "int HDR0_CAP = 96;" in full_java
+    assert "#define BESU_HDR0_CAP 96" in host_c
+    assert "int CODE0_CAP = 24576;" in full_java
+    assert "#define BESU_CODE0_CAP 24576" in host_c
     assert "int INLINE_CODE_CAP = 24576;" in full_java
     assert "#define BESU_INLINE_CODE 24576" in host_c
     assert "int INLINE_OUT_CAP = 16384;" in full_java
@@ -64,14 +68,20 @@ def main():
     assert "int CHILD_INLINE_OUT_CAP = 512;" in full_java
     assert "#define BESU_CHILD_INLINE_OUT 512" in host_c
     assert "arena.slice(IO_CAP, WB_CAP)" in full_java
-    assert "arena.slice(IO_CAP + WB_CAP, txCapacity)" in full_java
+    assert "arena.slice(IO_CAP + WB_CAP, HDR0_CAP)" in full_java
+    assert "arena.slice(IO_CAP + WB_CAP + HDR0_CAP, CODE0_CAP)" in full_java
+    assert "arena.slice(ARENA_FIXED, txCapacity)" in full_java
 
-    # 3. Direct-buffer byte offset parity (io + wb)
+    # 3. Direct-buffer byte offset parity (io + wb + hdr0 + code0)
     for stmt in (
-        "rb.put(0, bytes(recipient), 0, 20);",
+        "hdr0.put(0, bytes(rec), 0, 20);",
+        "hdr0.put(20, bytes(snd), 0, 20);",
+        "hdr0.put(40, bytes(ctr), 0, 20);",
+        "putWei32(hdr0, 60, val);",
+        "code0.put(0, exact(code.getBytes()), 0, codeLen);",
         "io.put(20, bytes(f.getSenderAddress()), 0, 20);",
         "io.put(40, bytes(f.getContractAddress()), 0, 20);",
-        "putWord32(io, 60, f.getApparentValue().toUInt256());",
+        "putWei32(io, 60, f.getApparentValue());",
         "io.put(92, exact(inputBytes), 0, inSize);",
         "io.put(92 + inlineInOff, exact(codeBytes), 0, codeLen);",
         "long res = executeFast(gas, meta);",
@@ -82,14 +92,15 @@ def main():
         "long cacheState = io.getLong(32);",
         "int outLen = (int) io.getLong(40);",
         "int wbPending = (int) io.getLong(48);",
-        "io.get(16, inlineOut, 0, outLen);",
+        "io.get(off, inlineOut, 0, outLen);",
+        "readInlineOut(s.io, 16, outLen)",
         "io.get(56, inlineOut, 0, outLen);",
         "io.putInt(0, status);",
         "io.putLong(4, child.getRemainingGas());",
         "io.put(12, bytes(childRecipient), 0, 20);",
         "io.putInt(32, output.length);",
         "io.put(36, output, 0, output.length);",
-        "if (wbPending > 0) applyWriteback(wbPending);",
+        "applyWriteback(wbPending);",
         "int wbCount = arg1 >>> 8;",
         "Code cached = evm.peekCachedCode(ac.getCodeHash());",
         "io.put(8, exact(cb), 0, 23);",
@@ -131,7 +142,7 @@ def main():
             assert 'case "CANCUN" -> 12;' in evm
             assert 'case "PRAGUE" -> 13;' in evm
             assert 'case "OSAKA" -> 14;' in evm
-            assert "evm.delegatedFrame(frame) ? null : precompiles.get(frame.getContractAddress())" in mcp
+            assert "frame.getDepth() > 0 && evm.delegatedFrame(frame)" in mcp
             assert "if (evm.fullMessage == null) evm.fullMessage = this;" in mcp
             assert "if (evm.fullCreation == null) evm.fullCreation = this;" in ccp
         print("  OK Besu 26.11.3 inject.py verified against upstream Java sources")
