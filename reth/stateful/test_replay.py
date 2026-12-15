@@ -78,8 +78,12 @@ class ParityTests(unittest.TestCase):
         pairs = [dict(stock=a, guillotine=b), dict(stock=b, guillotine=a)]
         self.assertEqual(replay.summarize(pairs)["combined"], dict(median_ratio=1.25, wins=1))
 
+    def test_missing_code_copy_probe(self):
+        with self.assertRaisesRegex(ValueError, "missing nested checks"):
+            replay.verify_nested(self.stock[:6], self.candidate[:6])
+
     def test_missing_child_digest(self):
-        a, b = self.stock[:5], self.candidate[:5]
+        a, b = self.stock[:7], self.candidate[:7]
         for e in b:
             e.update(calls=1, tstore=1, logs=1)
         replay.verify_nested(a, b)

@@ -95,6 +95,9 @@ struct Ctx<'a, 'b> {
     destroyed: bool,
     wb_static: bool,
     authority: Option<Address>,
+    // One owned load per frame. Consume it before any call or creation
+    // can change code or revert account warmth in a nested checkpoint.
+    sized: Option<(Address, Bytecode)>,
 }
 impl Ctx<'_, '_> {
     fn fail(&mut self, e: impl std::fmt::Display) {
@@ -181,19 +184,18 @@ extern "C" fn hash(c: &mut Ctx<'_, '_>, a: &A) -> B {
         .map_or(B::ZERO, |i| i.code_hash)
 }
 extern "C" fn size(c: &mut Ctx<'_, '_>, a: &A) -> usize {
-    checked!(c, c.host.load_account(a, true, false), 0)
-        .code
-        .original_byte_slice()
-        .len()
+    let code = checked!(c, c.host.load_account(a, true, false), 0).code;
+    let len = code.original_byte_slice().len();
+    c.sized = Some((*a, code));
+    len
 }
 extern "C" fn copy(c: &mut Ctx<'_, '_>, a: &A, offset: usize, out: *mut u8, len: usize) -> usize {
-    let info = checked!(c, c.host.load_account(a, true, false), 0);
-    let data = info
-        .code
-        .original_byte_slice()
-        .get(offset..)
-        .unwrap_or_default();
-    if offset == 0 && len == 23 && info.code.is_eip7702() {
+    let code = match c.sized.take() {
+        Some((addr, code)) if addr == *a => code,
+        _ => checked!(c, c.host.load_account(a, true, false), 0).code,
+    };
+    let data = code.original_byte_slice().get(offset..).unwrap_or_default();
+    if offset == 0 && len == 23 && code.is_eip7702() {
         c.authority = Some(*a);
     }
     let n = data.len().min(len);
@@ -262,6 +264,7 @@ extern "C" fn block(c: &mut Ctx<'_, '_>, num: i64) -> B {
     checked!(c, c.host.block_hash(&U256::from(num as u64)), B::ZERO)
 }
 extern "C" fn destroy(c: &mut Ctx<'_, '_>, a: &A, b: &A) -> bool {
+    c.sized = None;
     let result = checked!(c, c.host.selfdestruct(a, b, false), false);
     c.destroyed = true;
     !result.previously_destroyed
@@ -341,6 +344,7 @@ extern "C" fn call(c: &mut Ctx<'_, '_>, m: &Message12) -> Result12 {
         return Result12::error();
     }
     let input = Bytes::copy_from_slice(unsafe { borrowed(m.input, m.len) });
+    let sized = c.sized.take();
     let mut child = Message::<BaseEvmTypes>::default();
     child.depth = m.depth as u16;
     child.gas_limit = m.gas as u64;
@@ -386,12 +390,17 @@ extern "C" fn call(c: &mut Ctx<'_, '_>, m: &Message12) -> Result12 {
             m.code_address
         };
         child.code_address = m.code_address;
-        child.code = checked!(
-            c,
-            c.host.load_account(&child.code_address, true, false),
-            Result12::error()
-        )
-        .code;
+        child.code = match sized {
+            Some((addr, code)) if addr == child.code_address => code,
+            _ => {
+                checked!(
+                    c,
+                    c.host.load_account(&child.code_address, true, false),
+                    Result12::error()
+                )
+                .code
+            }
+        };
     }
     child.input = input.into();
     let r = checked!(c, c.host.execute_message(&mut child), Result12::error());
@@ -635,6 +644,7 @@ fn execute<'a, 'b>(
         destroyed: false,
         wb_static: m.is_static(),
         authority: None,
+        sized: None,
     };
     let r = unsafe { reth_execute(&HOST, ptr::from_mut(&mut context).cast(), revision, &msg) };
     // Copy return data before the VM releases its allocation, including on host errors.

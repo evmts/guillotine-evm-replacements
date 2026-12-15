@@ -13,6 +13,12 @@ publishes storage changes through the stateful writeback interface. The
 This is a benchmark binary for isolated test data. Inspection and ordinary
 node operation outside the benchmark are unsupported.
 
+A frame retains the bytecode loaded by its latest code-size query. A
+subsequent copy or call can consume that value once if the source address
+matches. The original query still performs account access and warming.
+Every child call, creation or self-destruct clears the saved value before
+the host can change code or roll back a checkpoint.
+
 ## Build from the repository root
 
 Use a 64-bit Unix host with Bash, Git, Python 3.9+, a C/C++ toolchain,
@@ -60,10 +66,11 @@ using sorted keys. The driver checks the exact fixture hashes before starting.
 Each process starts on a new data directory with discovery disabled. The
 first pair audits all 45 frames, including four system calls per block.
 It compares gas, refunds, output, status and child digests. EVMC collapses a
-successful zero-byte RETURN and STOP into the same status. Five additional
+successful zero-byte RETURN and STOP into the same status. Seven additional
 untimed calls on those audit nodes check nested storage updates, transient
-state, child rollback, logs and static calls. Each audit process must record
-55 frames. Each timed process must record 45.
+state, child rollback, logs, static calls and code copies with matching
+and different source addresses. Each audit process must record 59 frames.
+Each timed process must record 45.
 
 The timed runs disable event logging and alternate the first engine over
 12 pairs. Both arms use a 128 MiB worker stack minimum and a 4096 MiB

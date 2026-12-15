@@ -142,12 +142,20 @@ def nested_checks(call, coverage):
     delegate = "5f5f5f5f" + target + "5af45f525f546020525f5c60405260605ff3"
     write = "602a5f55602b5f5d"
     prior = "602a5f55"
+    # Size the child, then copy one byte of either the child or the parent.
+    # Keep it above the three words returned by the existing delegate probe.
+    def copy_then_call(source):
+        prefix = target + "3b50" + "60015f6060" + source + "3c"
+        return prefix + delegate.removesuffix("60605ff3") + "60805ff3"
+
     cases = [
         (delegate, write + "00", [1, 42, 43]),
         (delegate, write + "5f5ffd", [0, 0, 0]),
         (prior + delegate, "5f546001015f5500", [1, 43, 0]),
         (prior + delegate, "602b5f555f5fa05f5ffd", [0, 42, 0]),
         ("5f5f5f5f" + target + "5afa5f5260205ff3", write + "00", [0]),
+        (copy_then_call(target), write + "00", [1, 42, 43, 0x60 << 248]),
+        (copy_then_call("30"), write + "00", [1, 42, 43, 0x73 << 248]),
     ]
     events = []
     for body, callee, words in cases:
@@ -165,7 +173,7 @@ def nested_checks(call, coverage):
 
 
 def verify_nested(stock, candidate):
-    check(len(stock) == len(candidate) == 5, "missing nested checks")
+    check(len(stock) == len(candidate) == 7, "missing nested checks")
     check(all(x["calls"] == 1 for x in candidate), "call callback missing")
     check(candidate[0]["tstore"] and candidate[3]["logs"], "transient or log callback missing")
     for a, b in zip(stock, candidate):
@@ -237,7 +245,7 @@ def run(args, rows, mode, tag, audit=False):
                 raise
         check(proc.returncode == 0, stem)
     if mode == "guillotine":
-        stats = verify_stats(stem.with_suffix(".log").read_text(), 55 if audit else 45)
+        stats = verify_stats(stem.with_suffix(".log").read_text(), 59 if audit else 45)
         stem.with_suffix(".stats.json").write_text(json.dumps(stats, indent=2) + "\n")
     stem.with_suffix(".json").write_text(json.dumps(samples, indent=2) + "\n")
     if audit:
