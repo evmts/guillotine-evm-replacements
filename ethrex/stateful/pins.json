@@ -1,0 +1,19 @@
+{
+  "guillotine": {
+    "repository": "https://github.com/evmts/guillotine.git",
+    "branch": "main",
+    "commit": "d2462d8c634f966bce325cf2b49dcff12a3a80f7",
+    "evmc_builder": "../../evmc/stateful/prepare.sh"
+  },
+  "ethrex": {
+    "repository": "https://github.com/lambdaclass/ethrex.git",
+    "version": "v34.0.0",
+    "commit": null,
+    "provenance_note": "Derived from verified historical archive ethrex.patch/stateful.rs (blob prefixes 5e9b2aa on cmd/ethrex/build.rs and 0647f7a on crates/vm/levm/src/vm.rs); exact upstream v34.0.0 git commit SHA is not stored locally and must be confirmed from the release tag on the build host."
+  },
+  "c_bridge": "../../c-stateful",
+  "expb_windows": {
+    "prior_only_training": [26607930, 26608029],
+    "scored_benchmark": [26608030, 26609029]
+  }
+}
