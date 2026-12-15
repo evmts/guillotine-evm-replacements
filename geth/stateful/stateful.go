@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"math/big"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -10,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	s "github.com/ethereum/go-ethereum/core/vm/stateful"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
 
@@ -19,10 +21,56 @@ var (
 	errEvmcHalt      = errors.New("EVMC exceptional halt")
 )
 
+const directPoolSlots = 64
+
+type directPoolSlot struct {
+	inUse  atomic.Bool
+	_      [63]byte
+	frames [64]directFrame
+}
+
+var (
+	directPool       [directPoolSlots]directPoolSlot
+	directPoolCursor atomic.Uint64
+)
+
+type directFrame struct {
+	prevCaller   common.Address
+	prevAddr     common.Address
+	prevVal      uint256.Int
+	jLen, revLen int
+	prevReadOnly bool
+}
+
 type stateHost struct {
-	e  *EVM
-	c  *Contract
-	db *state.StateDB
+	e            *EVM
+	db           *state.StateDB
+	caller       common.Address
+	addr         common.Address
+	val          uint256.Int
+	tmpVal       uint256.Int
+	directFrames []directFrame
+	directSlot   int32
+}
+
+func (h *stateHost) acquireDirectPool() {
+	start := directPoolCursor.Add(1)
+	for i := uint64(0); i < 8; i++ {
+		idx := (start + i*17) & (directPoolSlots - 1)
+		if directPool[idx].inUse.CompareAndSwap(false, true) {
+			h.directSlot = int32(idx)
+			h.directFrames = directPool[idx].frames[:0]
+			return
+		}
+	}
+	h.directFrames = make([]directFrame, 0, 8)
+}
+
+func (h *stateHost) releaseDirectPool() {
+	slot := h.directSlot
+	h.directSlot = -1
+	h.directFrames = nil
+	directPool[slot].inUse.Store(false)
 }
 
 func (h *stateHost) Query(op int, a, b s.Address, k, v s.Word, n uint64, data []byte, topics []s.Word) (out s.Word, num uint64) {
@@ -113,7 +161,7 @@ func (h *stateHost) Query(op int, a, b s.Address, k, v s.Word, n uint64, data []
 }
 
 func (h *stateHost) Call(m s.Message) (r s.Result) {
-	e, c := h.e, h.c
+	e := h.e
 	budget := NewGasBudget(m.Gas, 0)
 	value := zeroUint256
 	if m.Value != (s.Word{}) {
@@ -140,20 +188,20 @@ func (h *stateHost) Call(m s.Message) (r s.Result) {
 	switch m.Kind {
 	case 0:
 		if m.Static {
-			r.Output, budget, err = e.StaticCall(c.Address(), m.To, m.Input, budget)
+			r.Output, budget, err = e.StaticCall(h.addr, m.To, m.Input, budget)
 		} else {
-			r.Output, budget, err = e.Call(c.Address(), m.To, m.Input, budget, value)
+			r.Output, budget, err = e.Call(h.addr, m.To, m.Input, budget, value)
 		}
 	case 1:
-		r.Output, budget, err = e.DelegateCall(c.Caller(), c.Address(), m.CodeAddress, m.Input, budget, c.Value())
+		r.Output, budget, err = e.DelegateCall(h.caller, h.addr, m.CodeAddress, m.Input, budget, &h.val)
 	case 2:
-		r.Output, budget, err = e.CallCode(c.Address(), m.CodeAddress, m.Input, budget, value)
+		r.Output, budget, err = e.CallCode(h.addr, m.CodeAddress, m.Input, budget, value)
 	case 3:
-		r.Output, created, budget, err = e.Create(c.Address(), m.Input, budget, value)
+		r.Output, created, budget, err = e.Create(h.addr, m.Input, budget, value)
 	case 4:
 		var salt uint256.Int
 		salt.SetBytes(m.Salt[:])
-		r.Output, created, budget, err = e.Create2(c.Address(), m.Input, budget, value, &salt)
+		r.Output, created, budget, err = e.Create2(h.addr, m.Input, budget, value, &salt)
 	default:
 		panic("unsupported child message")
 	}
@@ -220,13 +268,31 @@ func (e *EVM) Run(c *Contract, input []byte, readOnly bool) (out []byte, err err
 		e.returnData = nil
 		e.depth++
 		h := &e.host
-		prevC := h.c
+		prevCaller := h.caller
+		prevAddr := h.addr
+		prevVal := h.val
 		prevDB := h.db
 		h.e = e
-		h.c = c
 		h.db = db
+		h.caller = c.Caller()
+		h.addr = c.Address()
+		if cv := c.Value(); cv != nil {
+			h.val = *cv
+		} else {
+			h.val.Clear()
+		}
+		ownPool := depth == 0
+		if ownPool {
+			h.directFrames = nil
+			h.directSlot = -1
+		}
 		defer func() {
-			h.c = prevC
+			if ownPool && h.directSlot >= 0 {
+				h.releaseDirectPool()
+			}
+			h.caller = prevCaller
+			h.addr = prevAddr
+			h.val = prevVal
 			h.db = prevDB
 			e.depth--
 			e.readOnly = prev
@@ -329,6 +395,216 @@ func frameError(status int) error {
 
 func (h *stateHost) AllowsBorrowedInput() bool {
 	return h.e.Config.Tracer == nil
+}
+
+func (h *stateHost) AllowsDirectCall() bool {
+	return h.e.Config.Tracer == nil
+}
+
+func (h *stateHost) DirectDepth() int {
+	return len(h.directFrames)
+}
+
+func (h *stateHost) PrepareDirectCall(req s.DirectCallReq) s.DirectCallPrep {
+	e := h.e
+	if e.Config.Tracer != nil || req.Kind > 2 || len(h.directFrames) >= 64 || e.depth > int(params.CallCreateDepth) {
+		return s.DirectCallPrep{}
+	}
+	db := h.db
+	caller := h.addr
+	target := req.To
+	if req.Kind != 0 {
+		target = req.CodeAddress
+	}
+	if !req.Delegated {
+		if _, isPre := e.precompiles[target]; isPre {
+			return s.DirectCallPrep{}
+		}
+	}
+	var (
+		code                 []byte
+		jLen, revLen         int
+		childCaller          common.Address
+		childAddr            common.Address
+		childVal             uint256.Int
+		childStatic          = e.readOnly
+	)
+	switch req.Kind {
+	case 0:
+		if req.Static {
+			if req.Delegated {
+				code = db.GetCode(req.CodeAddress)
+			} else {
+				code = e.resolveCode(target)
+			}
+			if len(code) == 0 {
+				return s.DirectCallPrep{}
+			}
+			jLen, revLen = db.GuillotineJournalMark()
+			db.AddBalance(target, zeroUint256, tracing.BalanceChangeTouchAccount)
+			childCaller = caller
+			childAddr = target
+			childStatic = true
+		} else {
+			valPtr := zeroUint256
+			if req.Value != (s.Word{}) {
+				h.tmpVal.SetBytes(req.Value[:])
+				if !h.tmpVal.IsZero() {
+					valPtr = &h.tmpVal
+				}
+			}
+			syscall := isSystemCall(caller)
+			if !syscall && valPtr != zeroUint256 && !e.Context.CanTransfer(db, caller, valPtr) {
+				return s.DirectCallPrep{}
+			}
+			jLen, revLen = db.GuillotineJournalMark()
+			var exist bool
+			if req.Delegated {
+				exist = db.Exist(target)
+			} else {
+				exist, code = db.GuillotineExistAndCode(target)
+			}
+			if !exist {
+				if e.chainRules.IsEIP158 && valPtr == zeroUint256 {
+					return s.DirectCallPrep{Mode: 2}
+				}
+				db.CreateAccount(target)
+			}
+			if !syscall {
+				e.Context.Transfer(db, caller, target, valPtr, &e.chainRules)
+			}
+			if req.Delegated {
+				code = db.GetCode(req.CodeAddress)
+			} else if e.chainRules.IsPrague && len(code) == 23 {
+				if delegTarget, ok := types.ParseDelegation(code); ok {
+					code = db.GetCode(delegTarget)
+				}
+			}
+			if len(code) == 0 {
+				return s.DirectCallPrep{Mode: 2}
+			}
+			childCaller = caller
+			childAddr = target
+			if valPtr != zeroUint256 {
+				childVal = *valPtr
+			}
+		}
+	case 1:
+		if req.Delegated {
+			code = db.GetCode(req.CodeAddress)
+		} else {
+			code = e.resolveCode(target)
+		}
+		if len(code) == 0 {
+			return s.DirectCallPrep{}
+		}
+		jLen, revLen = db.GuillotineJournalMark()
+		childCaller = h.caller
+		childAddr = caller
+		childVal = h.val
+	case 2:
+		valPtr := zeroUint256
+		if req.Value != (s.Word{}) {
+			h.tmpVal.SetBytes(req.Value[:])
+			if !h.tmpVal.IsZero() {
+				valPtr = &h.tmpVal
+			}
+		}
+		if !e.Context.CanTransfer(db, caller, valPtr) {
+			return s.DirectCallPrep{}
+		}
+		if req.Delegated {
+			code = db.GetCode(req.CodeAddress)
+		} else {
+			code = e.resolveCode(target)
+		}
+		if len(code) == 0 {
+			return s.DirectCallPrep{}
+		}
+		jLen, revLen = db.GuillotineJournalMark()
+		childCaller = caller
+		childAddr = caller
+		if valPtr != zeroUint256 {
+			childVal = *valPtr
+		}
+	default:
+		return s.DirectCallPrep{}
+	}
+	if cap(h.directFrames) == 0 {
+		h.acquireDirectPool()
+	}
+	h.directFrames = append(h.directFrames, directFrame{
+		prevCaller:   h.caller,
+		prevAddr:     h.addr,
+		prevVal:      h.val,
+		jLen:         jLen,
+		revLen:       revLen,
+		prevReadOnly: e.readOnly,
+	})
+	e.depth++
+	e.readOnly = childStatic
+	h.caller = childCaller
+	h.addr = childAddr
+	h.val = childVal
+	codeAddr := childAddr
+	if req.Delegated {
+		codeAddr = req.CodeAddress
+	}
+	return s.DirectCallPrep{
+		Mode:        1,
+		Static:      childStatic,
+		Sender:      childCaller,
+		Recipient:   childAddr,
+		CodeAddress: codeAddr,
+		Value:       childVal.Bytes32(),
+		Code:        code,
+	}
+}
+
+func (h *stateHost) CommitDirect(n int) {
+	if n <= 0 {
+		return
+	}
+	cur := len(h.directFrames)
+	idx := cur - n
+	f := &h.directFrames[idx]
+	h.caller = f.prevCaller
+	h.addr = f.prevAddr
+	h.val = f.prevVal
+	h.e.readOnly = f.prevReadOnly
+	h.e.depth -= n
+	h.e.frameTrace.RecordNested(uint64(n))
+	h.directFrames = h.directFrames[:idx]
+}
+
+func (h *stateHost) RevertDirect(innerCommits int) {
+	total := innerCommits + 1
+	cur := len(h.directFrames)
+	idx := cur - total
+	f := &h.directFrames[idx]
+	h.db.GuillotineRevertMark(f.jLen, f.revLen)
+	h.caller = f.prevCaller
+	h.addr = f.prevAddr
+	h.val = f.prevVal
+	h.e.readOnly = f.prevReadOnly
+	h.e.depth -= total
+	h.e.frameTrace.RecordNested(uint64(total))
+	h.directFrames = h.directFrames[:idx]
+}
+
+func (h *stateHost) UnwindDirect(baseDepth int) {
+	cur := len(h.directFrames)
+	if cur <= baseDepth {
+		return
+	}
+	f := &h.directFrames[baseDepth]
+	h.db.GuillotineRevertMark(f.jLen, f.revLen)
+	h.caller = f.prevCaller
+	h.addr = f.prevAddr
+	h.val = f.prevVal
+	h.e.readOnly = f.prevReadOnly
+	h.e.depth -= cur - baseDepth
+	h.directFrames = h.directFrames[:baseDepth]
 }
 
 func (h *stateHost) WarmWithCodeHint(a s.Address) (bool, int, [23]byte, uint8) {

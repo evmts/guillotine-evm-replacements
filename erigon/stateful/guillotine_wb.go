@@ -159,6 +159,11 @@ func (ibs *IntraBlockState) GuillotineRevertMark(journalLen, revLen int) {
 	ibs.journal.revert(ibs, journalLen)
 }
 
+// GuillotineIsVersioned reports whether OCC versioned state is active.
+func (ibs *IntraBlockState) GuillotineIsVersioned() bool {
+	return ibs.versionMap != nil
+}
+
 // GuillotineWarmWithCodeHint warms addr in the access list and returns a
 // side-effect-free RAM-only code size (plus 23-byte EIP-7702 prefix when
 // len==23) if already resident on serial execution without touching disk,

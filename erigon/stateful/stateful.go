@@ -2,12 +2,15 @@ package vm
 
 import (
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -21,12 +24,66 @@ var (
 	errWritebackFailure = errors.New("writeback failure")
 )
 
+const directPoolSlots = 64
+
+type directPoolSlot struct {
+	inUse  atomic.Bool
+	_      [63]byte
+	frames [64]directFrame
+}
+
+var (
+	directPool       [directPoolSlots]directPoolSlot
+	directPoolCursor atomic.Uint64
+)
+
+type directFrame struct {
+	prevCaller   accounts.Address
+	prevAddr     accounts.Address
+	prevVal      uint256.Int
+	jLen, revLen int
+	codeLen      int
+	gas          uint64
+	depth        int
+	prevReadOnly bool
+}
+
 type stateHost struct {
-	e        *EVM
-	c        Contract
-	warmAddr s.Address
-	warmKey  accounts.Address
-	hasWarm  bool
+	e            *EVM
+	caller       accounts.Address
+	addr         accounts.Address
+	val          uint256.Int
+	warmAddr     s.Address
+	warmKey      accounts.Address
+	hasWarm      bool
+	directFrames []directFrame
+	directSlot   int32
+	directPeak   int32
+}
+
+func (h *stateHost) acquireDirectPool() {
+	start := directPoolCursor.Add(1)
+	for i := uint64(0); i < 8; i++ {
+		idx := (start + i*17) & (directPoolSlots - 1)
+		if directPool[idx].inUse.CompareAndSwap(false, true) {
+			h.directSlot = int32(idx)
+			h.directFrames = directPool[idx].frames[:0]
+			return
+		}
+	}
+	h.directFrames = make([]directFrame, 0, 8)
+}
+
+func (h *stateHost) releaseDirectPool() {
+	slot := h.directSlot
+	peak := h.directPeak
+	h.directSlot = -1
+	h.directPeak = 0
+	h.directFrames = nil
+	if peak > 0 {
+		clear(directPool[slot].frames[:peak])
+	}
+	directPool[slot].inUse.Store(false)
 }
 
 func mustState[T any](v T, err error) T { checkState(err); return v }
@@ -130,7 +187,7 @@ func (h *stateHost) Query(op int, addr, beneficiary s.Address, key, v s.Word, n 
 }
 
 func (h *stateHost) Call(m s.Message) (r s.Result) {
-	e, c := h.e, h.c
+	e := h.e
 	budget := mdgas.MdGas{Execution: m.Gas}
 	var value uint256.Int
 	if m.Value != (s.Word{}) {
@@ -169,14 +226,14 @@ func (h *stateHost) Call(m s.Message) (r s.Result) {
 	switch m.Kind {
 	case 0:
 		if m.Static {
-			r.Output, budget, _, err = e.StaticCall(c.Address(), dest, m.Input, budget)
+			r.Output, budget, _, err = e.StaticCall(h.addr, dest, m.Input, budget)
 		} else {
-			r.Output, budget, _, err = e.Call(c.Address(), dest, m.Input, budget, value, false)
+			r.Output, budget, _, err = e.Call(h.addr, dest, m.Input, budget, value, false)
 		}
 	case 1:
-		r.Output, budget, _, err = e.DelegateCall(c.Address(), c.Caller(), dest, m.Input, c.Value(), budget)
+		r.Output, budget, _, err = e.DelegateCall(h.addr, h.caller, dest, m.Input, h.val, budget)
 	case 2:
-		r.Output, budget, _, err = e.CallCode(c.Address(), dest, m.Input, budget, value)
+		r.Output, budget, _, err = e.CallCode(h.addr, dest, m.Input, budget, value)
 	case 3, 4:
 		var salt *uint256.Int
 		if m.Kind == 4 {
@@ -184,7 +241,7 @@ func (h *stateHost) Call(m s.Message) (r s.Result) {
 			saltVal.SetBytes(m.Salt[:])
 			salt = &saltVal
 		}
-		r.Output, created, budget, _, err = e.Create(c.Address(), m.Input, budget, value, salt, false)
+		r.Output, created, budget, _, err = e.Create(h.addr, m.Input, budget, value, salt, false)
 	default:
 		panic("unsupported child message")
 	}
@@ -248,11 +305,26 @@ func (e *EVM) Run(c Contract, gas mdgas.MdGas, input []byte, readOnly bool) (out
 		e.returnData = nil
 		e.depth++
 		h := &e.host
-		prevC := h.c
+		prevCaller := h.caller
+		prevAddr := h.addr
+		prevVal := h.val
 		h.e = e
-		h.c = c
+		h.caller = c.Caller()
+		h.addr = c.Address()
+		h.val = c.Value()
+		ownPool := depth == 0
+		if ownPool {
+			h.directFrames = nil
+			h.directSlot = -1
+			h.directPeak = 0
+		}
 		defer func() {
-			h.c = prevC
+			if ownPool && h.directSlot >= 0 {
+				h.releaseDirectPool()
+			}
+			h.caller = prevCaller
+			h.addr = prevAddr
+			h.val = prevVal
 			e.depth--
 			e.readOnly = prev
 			if x := recover(); x != nil {
@@ -354,6 +426,233 @@ func (h *stateHost) AllowsBorrowedInput() bool {
 	return h.e.config.Tracer == nil
 }
 
+func (h *stateHost) AllowsDirectCall() bool {
+	e := h.e
+	return e.config.Tracer == nil && !e.config.RestoreState && !e.config.NoRecursion && !dbg.TraceTransactionIO
+}
+
+func (h *stateHost) DirectDepth() int {
+	return len(h.directFrames)
+}
+
+func (h *stateHost) PrepareDirectCall(req s.DirectCallReq) s.DirectCallPrep {
+	e := h.e
+	if e.config.Tracer != nil || e.config.RestoreState || e.config.NoRecursion || dbg.TraceTransactionIO || e.abort.Load() ||
+		req.Kind > 2 || len(h.directFrames) >= 64 || e.depth > int(params.CallCreateDepth) {
+		return s.DirectCallPrep{}
+	}
+	targetRaw := req.To
+	if req.Kind != 0 {
+		targetRaw = req.CodeAddress
+	}
+	var dest accounts.Address
+	if h.hasWarm && targetRaw == h.warmAddr {
+		dest = h.warmKey
+	} else {
+		dest = accounts.InternAddress(targetRaw)
+	}
+	if !req.Delegated {
+		if _, isPre := e.precompiles[dest]; isPre {
+			return s.DirectCallPrep{}
+		}
+	}
+	db := e.IntraBlockState()
+	var (
+		code accounts.Code
+		err  error
+	)
+	if req.Delegated {
+		var codeKey accounts.Address
+		if req.CodeAddress == targetRaw {
+			codeKey = dest
+		} else if h.hasWarm && req.CodeAddress == h.warmAddr {
+			codeKey = h.warmKey
+		} else {
+			codeKey = accounts.InternAddress(req.CodeAddress)
+		}
+		code, err = db.EvmcRawCode(codeKey)
+	} else {
+		code, err = db.ResolveCode(dest)
+	}
+	if err != nil {
+		panic(fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err))
+	}
+	if code.Len() == 0 {
+		return s.DirectCallPrep{}
+	}
+	caller := h.addr
+	var (
+		val         uint256.Int
+		childCaller accounts.Address
+		childAddr   accounts.Address
+		childVal    uint256.Int
+		childStatic = e.readOnly
+	)
+	if req.Kind == 0 && !req.Static || req.Kind == 2 {
+		if req.Value != (s.Word{}) {
+			val.SetBytes(req.Value[:])
+		}
+		if !val.IsZero() {
+			canTransfer, err := e.Context.CanTransfer(db, caller, val)
+			if err != nil {
+				panic(err)
+			}
+			if !canTransfer {
+				return s.DirectCallPrep{}
+			}
+		}
+	}
+	db.MarkAddressAccess(dest, false)
+	jLen, revLen := db.GuillotineJournalMark()
+	switch req.Kind {
+	case 0:
+		if req.Static {
+			if err := db.TouchAccount(dest); err != nil {
+				db.GuillotineRevertMark(jLen, revLen)
+				panic(fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err))
+			}
+			childCaller = caller
+			childAddr = dest
+			childStatic = true
+		} else {
+			exist := !req.Delegated && !db.GuillotineIsVersioned()
+			if !exist {
+				exist, err = db.Exist(dest)
+				if err != nil {
+					db.GuillotineRevertMark(jLen, revLen)
+					panic(fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err))
+				}
+			}
+			if !exist {
+				if e.chainRules.IsEIP161Enabled() && val.IsZero() {
+					return s.DirectCallPrep{Mode: 2}
+				}
+				if err := db.CreateAccount(dest, false); err != nil {
+					db.GuillotineRevertMark(jLen, revLen)
+					panic(fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err))
+				}
+			}
+			syscall := isSystemCall(caller)
+			if syscall && val.IsZero() {
+				if e.chainRules.IsAura {
+					if err := db.TouchAccount(caller); err != nil {
+						db.GuillotineRevertMark(jLen, revLen)
+						panic(fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err))
+					}
+				}
+			} else {
+				if err := e.Context.Transfer(db, caller, dest, val, false, e.chainRules); err != nil {
+					db.GuillotineRevertMark(jLen, revLen)
+					panic(fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err))
+				}
+			}
+			childCaller = caller
+			childAddr = dest
+			childVal = val
+		}
+	case 1:
+		childCaller = h.caller
+		childAddr = caller
+		childVal = h.val
+	case 2:
+		childCaller = caller
+		childAddr = caller
+		childVal = val
+	default:
+		return s.DirectCallPrep{}
+	}
+	frameDepth := e.depth
+	e.frameTrace.Dispatch(frameDepth)
+	if cap(h.directFrames) == 0 {
+		h.acquireDirectPool()
+	}
+	h.directFrames = append(h.directFrames, directFrame{
+		prevCaller:   h.caller,
+		prevAddr:     h.addr,
+		prevVal:      h.val,
+		jLen:         jLen,
+		revLen:       revLen,
+		codeLen:      code.Len(),
+		gas:          req.Gas,
+		depth:        frameDepth,
+		prevReadOnly: e.readOnly,
+	})
+	if int32(len(h.directFrames)) > h.directPeak {
+		h.directPeak = int32(len(h.directFrames))
+	}
+	e.depth++
+	e.readOnly = childStatic
+	h.caller = childCaller
+	h.addr = childAddr
+	h.val = childVal
+	recipRaw := childAddr.Value()
+	codeAddr := recipRaw
+	if req.Delegated {
+		codeAddr = req.CodeAddress
+	}
+	return s.DirectCallPrep{
+		Mode:        1,
+		Static:      childStatic,
+		Sender:      childCaller.Value(),
+		Recipient:   recipRaw,
+		CodeAddress: codeAddr,
+		Value:       word256(childVal),
+		Code:        code.Bytes,
+	}
+}
+
+func (h *stateHost) CommitDirect(n int) {
+	if n <= 0 {
+		return
+	}
+	cur := len(h.directFrames)
+	idx := cur - n
+	f := &h.directFrames[idx]
+	h.caller = f.prevCaller
+	h.addr = f.prevAddr
+	h.val = f.prevVal
+	h.e.readOnly = f.prevReadOnly
+	h.e.depth -= n
+	h.e.frameTrace.RecordNested(uint64(n))
+	h.directFrames = h.directFrames[:idx]
+}
+
+func (h *stateHost) RevertDirect(innerCommits int) {
+	total := innerCommits + 1
+	cur := len(h.directFrames)
+	idx := cur - total
+	f := &h.directFrames[idx]
+	h.e.IntraBlockState().GuillotineRevertMark(f.jLen, f.revLen)
+	h.caller = f.prevCaller
+	h.addr = f.prevAddr
+	h.val = f.prevVal
+	h.e.readOnly = f.prevReadOnly
+	h.e.depth -= total
+	h.e.frameTrace.RecordNested(uint64(total))
+	h.directFrames = h.directFrames[:idx]
+}
+
+func (h *stateHost) UnwindDirect(baseDepth int, stack *s.HostStack) {
+	cur := len(h.directFrames)
+	if cur <= baseDepth {
+		return
+	}
+	if stack != nil && stack.Cancelled {
+		for i := cur - 1; i >= baseDepth; i-- {
+			f := &h.directFrames[i]
+			stack.RecordAbortedFrame(f.codeLen, f.gas, f.depth)
+		}
+	}
+	f := &h.directFrames[baseDepth]
+	h.e.IntraBlockState().GuillotineRevertMark(f.jLen, f.revLen)
+	h.caller = f.prevCaller
+	h.addr = f.prevAddr
+	h.val = f.prevVal
+	h.e.readOnly = f.prevReadOnly
+	h.e.depth -= cur - baseDepth
+	h.directFrames = h.directFrames[:baseDepth]
+}
+
 func (h *stateHost) WarmWithCodeHint(addr s.Address) (bool, int, [23]byte, uint8) {
 	var a accounts.Address
 	if h.hasWarm && addr == h.warmAddr {
@@ -368,7 +667,7 @@ func (h *stateHost) WarmWithCodeHint(addr s.Address) (bool, int, [23]byte, uint8
 }
 
 func (h *stateHost) ReadSlot(addr s.Address, key s.Word) (orig, cur s.Word, warm, ok bool) {
-	a := h.c.Address()
+	a := h.addr
 	if addr != a.Value() {
 		a = accounts.InternAddress(addr)
 	}
@@ -383,7 +682,7 @@ func (h *stateHost) Publish(addr s.Address, changes []s.Change) bool {
 	if unsafe.Sizeof(state.GuillotineChange{}) != unsafe.Sizeof(s.Change{}) {
 		panic("writeback change layout mismatch")
 	}
-	a := h.c.Address()
+	a := h.addr
 	if addr != a.Value() {
 		a = accounts.InternAddress(addr)
 	}

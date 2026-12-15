@@ -91,6 +91,7 @@ type activeEntry struct {
 	w  writer
 	wh warmCodeHinter
 	ib inputBorrower
+	dc directCaller
 }
 
 // One handle spans the synchronous invocation tree. The caller is blocked
@@ -99,7 +100,7 @@ type HostStack struct {
 	id           uintptr
 	slotGen      uint64
 	active       []activeEntry
-	inlineActive [16]activeEntry
+	inlineActive [4]activeEntry
 	arg          C.ExecArg
 	hashes       []Word
 	fault        any
@@ -116,7 +117,8 @@ func (stack *HostStack) push(h Host) uintptr {
 	w, _ := h.(writer)
 	wh, _ := h.(warmCodeHinter)
 	ib, _ := h.(inputBorrower)
-	stack.active = append(stack.active, activeEntry{h: h, w: w, wh: wh, ib: ib})
+	dc, _ := h.(directCaller)
+	stack.active = append(stack.active, activeEntry{h: h, w: w, wh: wh, ib: ib, dc: dc})
 	return stack.id
 }
 
@@ -267,6 +269,33 @@ type warmCodeHinter interface {
 	WarmWithCodeHint(Address) (warm bool, codeSize int, code23 [23]byte, hintState uint8)
 }
 
+type DirectCallReq struct {
+	To, CodeAddress Address
+	Value           Word
+	Gas             uint64
+	Kind            int
+	Static          bool
+	Delegated       bool
+}
+
+type DirectCallPrep struct {
+	Mode              uint8 // 0=fallback to Host.Call, 1=ready to execute in C, 2=completed empty call
+	Static            bool
+	Sender, Recipient Address
+	CodeAddress       Address
+	Value             Word
+	Code              []byte
+}
+
+type directCaller interface {
+	AllowsDirectCall() bool
+	DirectDepth() int
+	PrepareDirectCall(DirectCallReq) DirectCallPrep
+	CommitDirect(n int)
+	RevertDirect(innerCommits int)
+	UnwindDirect(baseDepth int)
+}
+
 //go:noinline
 func (st *HostStack) flushWBSlice(addr Address, data *C.uint8_t, n int) (ok bool) {
 	if n <= 0 || n > C.HOST_WB_INLINE || data == nil || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
@@ -318,6 +347,13 @@ func goState(id C.uintptr_t, q *C.Query) {
 	if stack.fault != nil {
 		return
 	}
+	active := &stack.active[len(stack.active)-1]
+	if q.pre_commits != 0 {
+		if active.dc == nil {
+			panic("unexpected direct commit")
+		}
+		active.dc.CommitDirect(int(q.pre_commits))
+	}
 	if q.wb_count != 0 {
 		if !stack.flushWBSlice(address(q.wb_addr), q.wb_data, int(q.wb_count)) {
 			q.wb_failed = 1
@@ -327,12 +363,59 @@ func goState(id C.uintptr_t, q *C.Query) {
 			return
 		}
 	}
-	active := &stack.active[len(stack.active)-1]
+	if q.pending_commits != 0 {
+		if active.dc == nil {
+			panic("unexpected direct commit")
+		}
+		active.dc.CommitDirect(int(q.pending_commits))
+	}
 	h := active.h
 	if isCall {
 		m := q.msg
 		if m.gas < 0 {
 			panic("negative child gas")
+		}
+		if q.try_direct != 0 && active.dc != nil {
+			prep := active.dc.PrepareDirectCall(DirectCallReq{
+				To:          address(m.recipient),
+				CodeAddress: address(m.code_address),
+				Value:       word(m.value),
+				Gas:         uint64(m.gas),
+				Kind:        int(m.kind),
+				Static:      m.flags&1 != 0,
+				Delegated:   m.flags&2 != 0,
+			})
+			if prep.Mode == 2 {
+				q.result.status_code = 0
+				q.result.gas_left = m.gas
+				return
+			}
+			if prep.Mode == 1 {
+				n := len(prep.Code)
+				var dst *C.uint8_t
+				if n <= int(q.code_cap) && q.code_dst != nil {
+					dst = q.code_dst
+				} else {
+					p := C.malloc(C.size_t(n))
+					if p == nil {
+						panic("EVMC direct code allocation failed")
+					}
+					dst = (*C.uint8_t)(p)
+					q.code_dst = dst
+					q.code_heap = 1
+				}
+				copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), n), prep.Code)
+				q.direct_code_len = C.size_t(n)
+				q.direct_sender = a(prep.Sender)
+				q.direct_recipient = a(prep.Recipient)
+				q.direct_code_addr = a(prep.CodeAddress)
+				q.direct_value = w(prep.Value)
+				if prep.Static {
+					q.direct_static = 1
+				}
+				q.direct_ready = 1
+				return
+			}
 		}
 		canBorrowCall := m.kind == C.EVMC_CALL || m.kind == C.EVMC_DELEGATECALL || m.kind == C.EVMC_CALLCODE
 		if canBorrowCall && len(stack.active) <= 0xffff {
@@ -519,6 +602,11 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 	}
 	id := stack.push(h)
 	defer stack.pop()
+	dc := stack.active[len(stack.active)-1].dc
+	baseDirect := 0
+	if dc != nil {
+		baseDirect = dc.DirectDepth()
+	}
 	if m.Gas > 1<<63-1 || m.Depth < 0 || m.Depth > 1024 {
 		panic("unrepresentable message")
 	}
@@ -552,6 +640,14 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 		flags:        C.uint32_t(Bool(m.Static)),
 	}
 	stack.arg.copied = 0
+	stack.arg.wb_count = 0
+	stack.arg.pre_commits = 0
+	stack.arg.pending_commits = 0
+	if dc != nil && dc.AllowsDirectCall() {
+		stack.arg.allow_direct = 1
+	} else {
+		stack.arg.allow_direct = 0
+	}
 	if stack.borrowOwner != 0 {
 		stack.arg.no_inline = 1
 	} else {
@@ -565,6 +661,14 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 	if r.status_code == C.EVMC_NEED_DEEP_STACK {
 		return Result{}, true
 	}
+	if stack.fault == nil && r.status_code == 0 && stack.arg.pre_commits != 0 {
+		pre := int(stack.arg.pre_commits)
+		stack.arg.pre_commits = 0
+		if dc == nil {
+			panic("unexpected direct commit")
+		}
+		dc.CommitDirect(pre)
+	}
 	if stack.fault == nil && r.status_code == 0 && stack.arg.wb_count != 0 {
 		off := int(stack.arg.wb_off)
 		cnt := int(stack.arg.wb_count)
@@ -577,8 +681,19 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 			}
 		}
 	}
+	if stack.fault == nil && r.status_code >= 0 && stack.arg.pending_commits != 0 {
+		pc := int(stack.arg.pending_commits)
+		stack.arg.pending_commits = 0
+		if dc == nil {
+			panic("unexpected direct commit")
+		}
+		dc.CommitDirect(pc)
+	}
 	copied := stack.arg.copied != 0
 	if stack.fault != nil {
+		if dc != nil && dc.DirectDepth() > baseDirect {
+			dc.UnwindDirect(baseDirect)
+		}
 		if r.release != nil {
 			releaseOnly(r)
 		}
@@ -590,6 +705,9 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 		r.gas_left < 0 || uint64(r.gas_left) > m.Gas ||
 		(r.status_code != 0 && r.gas_refund != 0) ||
 		(r.status_code != 0 && r.status_code != 2 && (r.gas_left != 0 || r.output_size != 0)) {
+		if dc != nil && dc.DirectDepth() > baseDirect {
+			dc.UnwindDirect(baseDirect)
+		}
 		if r.release != nil {
 			releaseOnly(r)
 		}
@@ -644,7 +762,7 @@ func (st *HostStack) guardStorage(status *C.int, failed C.int) {
 }
 
 //export goWBLoad
-func goWBLoad(id C.uintptr_t, addr, key, original, current *C.uint8_t) (status C.int) {
+func goWBLoad(id C.uintptr_t, addr, key, original, current, wbAddr, wbData *C.uint8_t, wbCount, preCommits, pendingCommits C.int) (status C.int) {
 	if addr == nil || key == nil || original == nil || current == nil {
 		return -1
 	}
@@ -653,7 +771,29 @@ func goWBLoad(id C.uintptr_t, addr, key, original, current *C.uint8_t) (status C
 	if st.fault != nil {
 		return -1
 	}
-	o, c, warm, ok := st.active[len(st.active)-1].w.ReadSlot(*(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
+	active := &st.active[len(st.active)-1]
+	if preCommits != 0 {
+		if active.dc == nil {
+			panic("unexpected direct commit")
+		}
+		active.dc.CommitDirect(int(preCommits))
+	}
+	if wbCount != 0 {
+		if wbAddr == nil || wbData == nil || wbCount < 0 || wbCount > C.HOST_WB_INLINE || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
+			return -1
+		}
+		records := unsafe.Slice((*Change)(unsafe.Pointer(wbData)), int(wbCount))
+		if !active.w.Publish(*(*Address)(unsafe.Pointer(wbAddr)), records) {
+			return -1
+		}
+	}
+	if pendingCommits != 0 {
+		if active.dc == nil {
+			panic("unexpected direct commit")
+		}
+		active.dc.CommitDirect(int(pendingCommits))
+	}
+	o, c, warm, ok := active.w.ReadSlot(*(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
 	if !ok {
 		return -1
 	}
@@ -663,17 +803,61 @@ func goWBLoad(id C.uintptr_t, addr, key, original, current *C.uint8_t) (status C
 }
 
 //export goWBApply
-func goWBApply(id C.uintptr_t, addr, data *C.uint8_t, count C.size_t) (status C.int) {
-	if addr == nil || data == nil || count == 0 || count > 64 || unsafe.Sizeof(Change{}) != 96 {
+func goWBApply(id C.uintptr_t, addr, data *C.uint8_t, count C.size_t, preCommits, pendingCommits C.int) (status C.int) {
+	if count == 0 && preCommits == 0 && pendingCommits == 0 {
 		return 0
 	}
-	records := unsafe.Slice((*Change)(unsafe.Pointer(data)), int(count))
 	st := lookupHandle(uintptr(id))
 	defer st.guardStorage(&status, 0)
 	if st.fault != nil {
 		return 0
 	}
-	return C.int(Bool(st.active[len(st.active)-1].w.Publish(*(*Address)(unsafe.Pointer(addr)), records)))
+	active := &st.active[len(st.active)-1]
+	if preCommits != 0 {
+		if active.dc == nil {
+			panic("unexpected direct commit")
+		}
+		active.dc.CommitDirect(int(preCommits))
+	}
+	if count != 0 {
+		if addr == nil || data == nil || count > 64 || unsafe.Sizeof(Change{}) != 96 {
+			return 0
+		}
+		records := unsafe.Slice((*Change)(unsafe.Pointer(data)), int(count))
+		if !active.w.Publish(*(*Address)(unsafe.Pointer(addr)), records) {
+			return 0
+		}
+	}
+	if pendingCommits != 0 {
+		if active.dc == nil {
+			panic("unexpected direct commit")
+		}
+		active.dc.CommitDirect(int(pendingCommits))
+	}
+	return 1
+}
+
+//export goDirectRevert
+func goDirectRevert(id C.uintptr_t, innerCommits C.int) (ok C.int) {
+	st := lookupHandle(uintptr(id))
+	defer st.guardStorage(&ok, 0)
+	if st.fault != nil {
+		return 0
+	}
+	dc := st.active[len(st.active)-1].dc
+	if dc == nil {
+		panic("unexpected direct revert")
+	}
+	dc.RevertDirect(int(innerCommits))
+	return 1
+}
+
+//export goDirectInvalid
+func goDirectInvalid(id C.uintptr_t, status C.int, gasLeft C.int64_t) {
+	st := lookupHandle(uintptr(id))
+	if st.fault == nil {
+		st.fault = fmt.Sprintf("invalid EVMC result %d gas %d", int(status), int64(gasLeft))
+	}
 }
 
 // Two banks of three groups (primary, speculative, system), each with
@@ -696,6 +880,10 @@ var totals = func() *[12]uint64 {
 }()
 
 type Trace struct{ nested uint64 }
+
+func (t *Trace) RecordNested(n uint64) {
+	t.nested += n
+}
 
 func (t *Trace) Record(depth int, gas uint64, pre, system bool, to Address, r Result) {
 	if depth > 0 {

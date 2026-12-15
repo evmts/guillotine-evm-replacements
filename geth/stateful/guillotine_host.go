@@ -133,6 +133,20 @@ func (s *StateDB) GuillotineRevertMark(journalLen, revLen int) {
 	s.journal.validRevisions = s.journal.validRevisions[:revLen]
 }
 
+// GuillotineExistAndCode checks account existence and returns its raw code in
+// a single state-object lookup, preserving witness code recording.
+func (s *StateDB) GuillotineExistAndCode(addr common.Address) (bool, []byte) {
+	obj := s.getStateObject(addr)
+	if obj == nil {
+		return false, nil
+	}
+	code := obj.Code()
+	if s.witness != nil {
+		s.witness.AddCode(code)
+	}
+	return true, code
+}
+
 // GuillotineWarmWithCodeHint warms addr in the access list in a single lookup
 // and returns a side-effect-free RAM-only code size (plus 23-byte EIP-7702
 // prefix when len==23) if already resident without touching disk, witness, or

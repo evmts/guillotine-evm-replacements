@@ -465,6 +465,132 @@ func TestDifferentialStateParity(t *testing.T) {
 		}
 		t.Logf("parity tracer-onenter-calldata left=%d calls=%d", tleft.Execution, len(entered))
 	}
+
+	// 8. Direct C-stack nested calls: grandchild commit -> middle revert, post-child SLOAD draining
+	// pending WB+commits, child INVALID halt gas burn, and >256KiB C code-buffer heap overflow.
+	{
+		cfg := newErigonOsakaCfg(t)
+		gcAddr := common.HexToAddress("0xf401")
+		midRevAddr := common.HexToAddress("0xf402")
+		okChildAddr := common.HexToAddress("0xf403")
+		haltAddr := common.HexToAddress("0xf404")
+		rootAddr := common.HexToAddress("0xf410")
+
+		gcCode, _ := hex.DecodeString("60555f5560555f5260205ff3")
+		midRevCode, _ := hex.DecodeString(fmt.Sprintf("60335f555f5f5f5f5f73%x5af1505f5ffd", gcAddr[:]))
+		okChildCode, _ := hex.DecodeString("60775f5560775f5260205ff3")
+		haltCode, _ := hex.DecodeString("60995f55fe")
+		rootHex := fmt.Sprintf(
+			"60115f55"+
+				"5f5f5f5f5f73%x5af15f52"+
+				"5f5f5f5f5f73%x5af150"+
+				"5f54602052"+
+				"5f5f5f5f5f73%x61c350f1604052"+
+				"60605ff3",
+			midRevAddr[:], okChildAddr[:], haltAddr[:],
+		)
+		rootCode, _ := hex.DecodeString(rootHex)
+		for _, item := range []struct {
+			addr common.Address
+			code []byte
+		}{
+			{gcAddr, gcCode},
+			{midRevAddr, midRevCode},
+			{okChildAddr, okChildCode},
+			{haltAddr, haltCode},
+			{rootAddr, rootCode},
+		} {
+			ia := accounts.InternAddress(item.addr)
+			if err := cfg.State.CreateAccount(ia, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.State.SetCode(ia, item.code, tracing.CodeChangeUnspecified); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, left, err := Call(accounts.InternAddress(rootAddr), nil, cfg)
+		if err != nil || len(out) != 96 || out[31] != 0 || out[63] != 0x11 || out[95] != 0 {
+			t.Fatalf("direct nested revert/sload/halt failed: err=%v out=%x", err, out)
+		}
+		zeroKey := accounts.InternKey(common.Hash{})
+		slotByte := func(a common.Address) byte {
+			v, e := cfg.State.GetState(accounts.InternAddress(a), zeroKey)
+			if e != nil {
+				t.Fatal(e)
+			}
+			return byte(v.Uint64())
+		}
+		if got := slotByte(gcAddr); got != 0 {
+			t.Fatalf("reverted grandchild leaked storage: %x", got)
+		}
+		if got := slotByte(midRevAddr); got != 0 {
+			t.Fatalf("reverted mid child leaked storage: %x", got)
+		}
+		if got := slotByte(okChildAddr); got != 0x77 {
+			t.Fatalf("committed child lost storage: %x", got)
+		}
+		if got := slotByte(haltAddr); got != 0 {
+			t.Fatalf("halted child leaked storage: %x", got)
+		}
+		t.Logf("parity direct-nested-edge left=%d root=%x ok=%x gc=%x halt=%x", left.Execution, out[63], slotByte(okChildAddr), slotByte(gcAddr), slotByte(haltAddr))
+
+		pad24 := func(prefix []byte) []byte {
+			b := make([]byte, 24576)
+			copy(b, prefix)
+			return b
+		}
+		leaf, _ := hex.DecodeString("5f54600101805f555f5260205ff3")
+		cur := common.HexToAddress("0xf500")
+		ic := accounts.InternAddress(cur)
+		_ = cfg.State.CreateAccount(ic, true)
+		_ = cfg.State.SetCode(ic, pad24(leaf), tracing.CodeChangeUnspecified)
+		for d := 1; d <= 12; d++ {
+			cb, _ := hex.DecodeString(fmt.Sprintf("5f546001015f5560205f5f5f5f73%x5af15060205ff3", cur[:]))
+			next := common.HexToAddress(fmt.Sprintf("0xf5%02x", d))
+			in := accounts.InternAddress(next)
+			_ = cfg.State.CreateAccount(in, true)
+			_ = cfg.State.SetCode(in, pad24(cb), tracing.CodeChangeUnspecified)
+			cur = next
+		}
+		o2, l2, e2 := Call(accounts.InternAddress(cur), nil, cfg)
+		if e2 != nil || len(o2) != 32 || o2[31] != 1 {
+			t.Fatalf("direct 12x24KiB overflow failed: err=%v out=%x", e2, o2)
+		}
+		t.Logf("parity direct-24k-d12 left=%d val=%d", l2.Execution, o2[31])
+
+		// Cached-slot SSTORE immediately after direct STATICCALL (root and nested) must
+		// commit the static frame before publishing the caller's deferred writeback.
+		staticLeafAddr := common.HexToAddress("0xf601")
+		midStaticAddr := common.HexToAddress("0xf602")
+		rootNestedStaticAddr := common.HexToAddress("0xf603")
+		rootDirectStaticAddr := common.HexToAddress("0xf604")
+		staticLeafCode, _ := hex.DecodeString("60335f5260205ff3")
+		midStaticCode, _ := hex.DecodeString(fmt.Sprintf("5f5460205f5f5f73%x5afa506001015f5560205ff3", staticLeafAddr[:]))
+		rootNestedStaticCode, _ := hex.DecodeString(fmt.Sprintf("5f5460205f5f5f73%x5afa5060205f5f5f5f73%x5af1506005015f5560205ff3", staticLeafAddr[:], midStaticAddr[:]))
+		rootDirectStaticCode, _ := hex.DecodeString(fmt.Sprintf("5f5460205f5f5f73%x5afa506007015f5560205ff3", staticLeafAddr[:]))
+		for _, item := range []struct {
+			addr common.Address
+			code []byte
+		}{
+			{staticLeafAddr, staticLeafCode},
+			{midStaticAddr, midStaticCode},
+			{rootNestedStaticAddr, rootNestedStaticCode},
+			{rootDirectStaticAddr, rootDirectStaticCode},
+		} {
+			ia := accounts.InternAddress(item.addr)
+			_ = cfg.State.CreateAccount(ia, true)
+			_ = cfg.State.SetCode(ia, item.code, tracing.CodeChangeUnspecified)
+		}
+		o3, l3, e3 := Call(accounts.InternAddress(rootDirectStaticAddr), nil, cfg)
+		if e3 != nil || len(o3) != 32 || o3[31] != 0x33 || slotByte(rootDirectStaticAddr) != 7 {
+			t.Fatalf("root cached SSTORE after direct STATICCALL failed: err=%v out=%x slot=%x", e3, o3, slotByte(rootDirectStaticAddr))
+		}
+		o4, l4, e4 := Call(accounts.InternAddress(rootNestedStaticAddr), nil, cfg)
+		if e4 != nil || len(o4) != 32 || o4[31] != 0x33 || slotByte(midStaticAddr) != 1 || slotByte(rootNestedStaticAddr) != 5 {
+			t.Fatalf("nested cached SSTORE after direct STATICCALL failed: err=%v out=%x mid=%x root=%x", e4, o4, slotByte(midStaticAddr), slotByte(rootNestedStaticAddr))
+		}
+		t.Logf("parity direct-static-sstore left=%d,%d root=%d mid=%d nested=%d", l3.Execution, l4.Execution, slotByte(rootDirectStaticAddr), slotByte(midStaticAddr), slotByte(rootNestedStaticAddr))
+	}
 }
 
 func BenchmarkStatefulWorkloads(b *testing.B) {
