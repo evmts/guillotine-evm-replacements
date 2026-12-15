@@ -1,14 +1,28 @@
+diff --git a/core/blockchain.go b/core/blockchain.go
+index 7d54675..faf2133 100644
+--- a/core/blockchain.go
++++ b/core/blockchain.go
+@@ -2310,6 +2310,7 @@ func (bc *BlockChain) setupExecutionState(parentRoot common.Hash, block *types.B
+ 				// Disable tracing for prefetcher executions.
+ 				vmCfg := vmConfig
+ 				vmCfg.Tracer = nil
++				vmCfg.BenchmarkPrefetch = true
+ 				bc.prefetcher.Prefetch(block, throwaway, bc.jumpDestCache, bc.precompileCache.PrefetchView(), vmCfg, interrupt, execIndex)
+ 
+ 				blockPrefetchExecuteTimer.Update(time.Since(start))
+diff --git a/core/vm/evm.go b/core/vm/evm.go
+index e91e0dd..beda04f 100644
 --- a/core/vm/evm.go
 +++ b/core/vm/evm.go
-@@ -22,6 +22,7 @@
- 
- 	"github.com/ethereum/go-ethereum/common"
+@@ -25,6 +25,7 @@ import (
  	"github.com/ethereum/go-ethereum/core/state"
  	"github.com/ethereum/go-ethereum/core/tracing"
  	"github.com/ethereum/go-ethereum/core/types"
 +	fulltrace "github.com/ethereum/go-ethereum/core/vm/stateful"
  	"github.com/ethereum/go-ethereum/crypto"
-@@ -42,6 +43,9 @@
+ 	"github.com/ethereum/go-ethereum/log"
+ 	"github.com/ethereum/go-ethereum/params"
+@@ -42,6 +43,9 @@ type (
  )
  
  func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, bool) {
@@ -18,7 +32,7 @@
  	p, ok := evm.precompiles[addr]
  	return p, ok
  }
-@@ -90,6 +94,12 @@
+@@ -90,6 +94,12 @@ type TxContext struct {
  //
  // The EVM should never be reused and is not thread safe.
  type EVM struct {
@@ -31,7 +45,41 @@
  	// Context provides auxiliary blockchain related information
  	Context BlockContext
  	TxContext
-@@ -710,6 +718,9 @@
+@@ -151,8 +161,10 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, chainConfig *params.ChainCon
+ 		Config:      config,
+ 		chainConfig: chainConfig,
+ 		chainRules:  chainConfig.Rules(blockCtx.BlockNumber, blockCtx.Random != nil, blockCtx.Time),
+-		jumpDests:   newMapJumpDests(),
+-		arena:       newArena(),
++	}
++	if !fulltrace.Replacement {
++		evm.jumpDests = newMapJumpDests()
++		evm.arena = newArena()
+ 	}
+ 	evm.precompiles = *activePrecompiledContracts(evm.chainRules)
+ 
+@@ -220,6 +232,9 @@ func (evm *EVM) SetPrecompiles(precompiles PrecompiledContracts) {
+ // per-transaction map, so that eviction from the shared cache never causes the
+ // same code to be re-analysed within a transaction.
+ func (evm *EVM) SetJumpDestCache(jumpDests JumpDestCache) {
++	if fulltrace.Replacement {
++		return
++	}
+ 	if jumpDests == nil {
+ 		evm.jumpDests = newMapJumpDests()
+ 		return
+@@ -257,7 +272,9 @@ func (evm *EVM) Cancel() {
+ // Release returns some memory allocated by the EVM, should be called after the EVM was used
+ // for the last time. Not necessary, but an improvement.
+ func (evm *EVM) Release() {
+-	returnStack(evm.arena)
++	if evm.arena != nil {
++		returnStack(evm.arena)
++	}
+ }
+ 
+ // Cancelled returns true if Cancel has been called
+@@ -710,6 +727,9 @@ func (evm *EVM) Create2(caller common.Address, code []byte, gas GasBudget, endow
  // resolveCode returns the code associated with the provided account. After
  // Prague, it can also resolve code pointed to by a delegation designator.
  func (evm *EVM) resolveCode(addr common.Address) []byte {
@@ -41,7 +89,7 @@
  	code := evm.StateDB.GetCode(addr)
  	if !evm.chainRules.IsPrague {
  		return code
-@@ -726,6 +737,12 @@
+@@ -726,6 +746,12 @@ func (evm *EVM) resolveCode(addr common.Address) []byte {
  // delegation designator. Although this is not accessible in the EVM it is used
  // internally to associate jumpdest analysis to code.
  func (evm *EVM) resolveCodeHash(addr common.Address) common.Hash {
@@ -54,9 +102,11 @@
  	if evm.chainRules.IsPrague {
  		code := evm.StateDB.GetCode(addr)
  		if target, ok := types.ParseDelegation(code); ok {
+diff --git a/core/vm/interpreter.go b/core/vm/interpreter.go
+index 6558fd6..086074f 100644
 --- a/core/vm/interpreter.go
 +++ b/core/vm/interpreter.go
-@@ -27,6 +27,7 @@
+@@ -27,6 +27,7 @@ import (
  
  // Config are the configuration options for the Interpreter
  type Config struct {
@@ -64,7 +114,7 @@
  	Tracer *tracing.Hooks
  
  	NoBaseFee                bool  // Forces the EIP-1559 baseFee to 0 (needed for 0 price calls)
-@@ -93,7 +94,7 @@
+@@ -93,7 +94,7 @@ func (ctx *ScopeContext) ContractCode() []byte {
  // It's important to note that any errors returned by the interpreter should be
  // considered a revert-and-consume-all-gas operation except for
  // ErrExecutionReverted which means revert-and-keep-gas-left.
@@ -73,13 +123,13 @@
  	// Increment the call depth which is restricted to 1024
  	evm.depth++
  	defer func() { evm.depth-- }()
---- a/core/blockchain.go
-+++ b/core/blockchain.go
-@@ -2310,6 +2310,7 @@
- 				// Disable tracing for prefetcher executions.
- 				vmCfg := vmConfig
- 				vmCfg.Tracer = nil
-+				vmCfg.BenchmarkPrefetch = true
- 				bc.prefetcher.Prefetch(block, throwaway, bc.jumpDestCache, bc.precompileCache.PrefetchView(), vmCfg, interrupt, execIndex)
+@@ -116,6 +117,9 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
+ 	contract.Input = input
  
- 				blockPrefetchExecuteTimer.Update(time.Since(start))
+ 	mem := NewMemory()         // bound memory
++	if evm.arena == nil {
++		evm.arena = newArena()
++	}
+ 	stack := evm.arena.stack() // local stack
+ 	scope := &ScopeContext{
+ 		Memory:   mem,
