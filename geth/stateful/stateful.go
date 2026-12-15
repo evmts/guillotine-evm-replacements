@@ -625,3 +625,48 @@ func (h *stateHost) Publish(a s.Address, changes []s.Change) bool {
 	batch := unsafe.Slice((*state.GuillotineChange)(unsafe.Pointer(unsafe.SliceData(changes))), len(changes))
 	return h.db.GuillotinePublish(a, batch)
 }
+
+func (h *stateHost) PublishLogs(recs []s.LogRecord, data []byte) {
+	d := h.e.StateDB
+	blockNum := h.e.Context.BlockNumber.Uint64()
+	totalTopics := 0
+	for i := range recs {
+		totalTopics += int(recs[i].TopicCount)
+	}
+	var topicBuf []common.Hash
+	if totalTopics > 0 {
+		topicBuf = make([]common.Hash, totalTopics)
+	}
+	var dataBuf []byte
+	if len(data) > 0 {
+		dataBuf = make([]byte, len(data))
+		copy(dataBuf, data)
+	}
+	logs := make([]types.Log, len(recs))
+	tOff := 0
+	for i := range recs {
+		r := &recs[i]
+		tc := int(r.TopicCount)
+		var topics []common.Hash
+		if tc > 0 {
+			topics = topicBuf[tOff : tOff+tc : tOff+tc]
+			for j := 0; j < tc; j++ {
+				topics[j] = r.Topics[j]
+			}
+			tOff += tc
+		}
+		var logData []byte
+		if r.DataLen > 0 {
+			off := int(r.DataOff)
+			end := off + int(r.DataLen)
+			logData = dataBuf[off:end:end]
+		}
+		logs[i] = types.Log{
+			Address:     r.Addr,
+			Topics:      topics,
+			Data:        logData,
+			BlockNumber: blockNum,
+		}
+		d.AddLog(&logs[i])
+	}
+}

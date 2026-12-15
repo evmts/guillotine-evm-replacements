@@ -93,6 +93,7 @@ type activeEntry struct {
 	wh warmCodeHinter
 	ib inputBorrower
 	dc directCaller
+	lb logBatcher
 }
 
 // One handle spans the synchronous invocation tree. The caller is blocked
@@ -124,7 +125,8 @@ func (stack *HostStack) push(h Host) uintptr {
 	wh, _ := h.(warmCodeHinter)
 	ib, _ := h.(inputBorrower)
 	dc, _ := h.(directCaller)
-	stack.active = append(stack.active, activeEntry{h: h, w: w, wh: wh, ib: ib, dc: dc})
+	lb, _ := h.(logBatcher)
+	stack.active = append(stack.active, activeEntry{h: h, w: w, wh: wh, ib: ib, dc: dc, lb: lb})
 	return stack.id
 }
 
@@ -309,6 +311,44 @@ func (st *HostStack) RecordAbortedFrame(codeLen int, gas uint64, depth int) {
 	atomic.AddUint64(&cancelledInternal, 1)
 }
 
+type LogRecord struct {
+	Addr       Address
+	DataOff    uint32
+	DataLen    uint32
+	TopicCount uint8
+	_          [3]byte
+	Topics     [4]Word
+}
+
+type logBatcher interface {
+	PublishLogs(recs []LogRecord, data []byte)
+}
+
+//go:noinline
+func (st *HostStack) flushLogsSlice(recs *C.LogRec, n int, data *C.uint8_t, dataLen int) (ok bool) {
+	if n <= 0 || n > C.HOST_LOG_INLINE || recs == nil || dataLen < 0 || dataLen > C.HOST_LOG_DATA_CAP ||
+		(dataLen > 0 && data == nil) || unsafe.Sizeof(LogRecord{}) != C.sizeof_LogRec {
+		return false
+	}
+	lb := st.active[len(st.active)-1].lb
+	if lb == nil {
+		return false
+	}
+	defer func() {
+		if x := recover(); x != nil {
+			st.poison(x, "query_11")
+			ok = false
+		}
+	}()
+	recSlice := unsafe.Slice((*LogRecord)(unsafe.Pointer(recs)), n)
+	var dataSlice []byte
+	if dataLen > 0 {
+		dataSlice = unsafe.Slice((*byte)(unsafe.Pointer(data)), dataLen)
+	}
+	lb.PublishLogs(recSlice, dataSlice)
+	return true
+}
+
 //go:noinline
 func (st *HostStack) flushWBSlice(addr Address, data *C.uint8_t, n int) (ok bool) {
 	if n <= 0 || n > C.HOST_WB_INLINE || data == nil || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
@@ -436,6 +476,15 @@ func goState(id C.uintptr_t, q *C.Query) {
 			panic("unexpected direct commit")
 		}
 		active.dc.CommitDirect(int(q.pending_commits))
+	}
+	if q.log_count != 0 {
+		if !stack.flushLogsSlice(q.log_recs, int(q.log_count), q.log_data, int(q.log_data_len)) {
+			q.wb_failed = 1
+			if isCall {
+				q.result.status_code = -1
+			}
+			return
+		}
 	}
 	h := active.h
 	if isCall {
@@ -715,12 +764,20 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 	}
 	stack.arg.copied = 0
 	stack.arg.wb_count = 0
+	stack.arg.log_count = 0
+	stack.arg.log_data_len = 0
 	stack.arg.pre_commits = 0
 	stack.arg.pending_commits = 0
 	if dc != nil && dc.AllowsDirectCall() {
 		stack.arg.allow_direct = 1
+		if stack.active[len(stack.active)-1].lb != nil {
+			stack.arg.allow_logs = 1
+		} else {
+			stack.arg.allow_logs = 0
+		}
 	} else {
 		stack.arg.allow_direct = 0
+		stack.arg.allow_logs = 0
 	}
 	if stack.borrowOwner != 0 {
 		stack.arg.no_inline = 1
@@ -763,6 +820,24 @@ func executeNative(h Host, t Tx, m Message, code []byte) (Result, bool) {
 			panic("unexpected direct commit")
 		}
 		dc.CommitDirect(pc)
+	}
+	if stack.fault == nil && r.status_code == 0 && stack.arg.log_count != 0 {
+		loff := int(stack.arg.log_off)
+		lcnt := int(stack.arg.log_count)
+		ldlen := int(stack.arg.log_data_len)
+		stack.arg.log_count = 0
+		hdrBytes := lcnt * int(C.sizeof_LogRec)
+		var dptr *C.uint8_t
+		if ldlen > 0 && loff+hdrBytes+ldlen <= C.HOST_INLINE_OUT {
+			dptr = &stack.arg.out[loff+hdrBytes]
+		}
+		if loff < 0 || lcnt <= 0 || lcnt > C.HOST_LOG_INLINE || ldlen < 0 || loff+hdrBytes+ldlen > C.HOST_INLINE_OUT ||
+			!stack.flushLogsSlice((*C.LogRec)(unsafe.Pointer(&stack.arg.out[loff])), lcnt, dptr, ldlen) {
+			r.status_code = -1
+			if stack.fault == nil && len(stack.active) > 1 {
+				stack.poison(fmt.Sprintf("invalid EVMC result -1 gas %d", r.gas_left), "query_11")
+			}
+		}
 	}
 	copied := stack.arg.copied != 0
 	if stack.fault != nil {
@@ -926,6 +1001,26 @@ func goWBApply(id C.uintptr_t, addr, data *C.uint8_t, count C.size_t, preCommits
 			panic("unexpected direct commit")
 		}
 		active.dc.CommitDirect(int(pendingCommits))
+	}
+	return 1
+}
+
+//export goLogBatch
+func goLogBatch(id C.uintptr_t, recs *C.LogRec, count C.int, data *C.uint8_t, dataLen C.size_t) (ok C.int) {
+	stack := lookupHandle(uintptr(id))
+	defer func() {
+		if x := recover(); x != nil {
+			stack.poison(x, "query_11")
+		}
+		if stack.fault != nil {
+			ok = 0
+		}
+	}()
+	if stack.fault != nil {
+		return 0
+	}
+	if !stack.flushLogsSlice(recs, int(count), data, int(dataLen)) {
+		return 0
 	}
 	return 1
 }

@@ -3,6 +3,8 @@
 #define HOST_INLINE_OUT 512
 #define HOST_WB_INLINE 8
 #define HOST_WB_REC 96
+#define HOST_LOG_INLINE 16
+#define HOST_LOG_DATA_CAP 2048
 #define EVMC_NEED_DEEP_STACK (-99)
 #define HOST_MAX_INLINE_DEPTH 64
 typedef evmc_address A;
@@ -28,6 +30,14 @@ typedef struct {
  W value, salt;
 } MsgVal;
 typedef struct {
+ A addr;
+ uint32_t data_off;
+ uint32_t data_len;
+ uint8_t topic_count;
+ uint8_t _pad[3];
+ W topics[4];
+} LogRec;
+typedef struct {
  TxVal tx;
  MsgVal msg;
  uint8_t out[HOST_INLINE_OUT];
@@ -35,8 +45,12 @@ typedef struct {
  int copied;
  int no_inline;
  uint16_t wb_off;
+ uint16_t log_off;
+ uint16_t log_data_len;
  uint8_t wb_count;
+ uint8_t log_count;
  uint8_t allow_direct;
+ uint8_t allow_logs;
  int pre_commits;
  int pending_commits;
 } ExecArg;
@@ -53,6 +67,10 @@ typedef struct {
  uint8_t wb_failed;
  int pre_commits;
  int pending_commits;
+ LogRec *log_recs;
+ uint8_t *log_data;
+ size_t log_data_len;
+ int log_count;
  uint8_t try_direct;
  uint8_t direct_ready;
  uint8_t direct_static;

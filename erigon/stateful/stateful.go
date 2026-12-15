@@ -691,6 +691,30 @@ func (h *stateHost) Publish(addr s.Address, changes []s.Change) bool {
 	return d.GuillotinePublish(a, batch)
 }
 
+func (h *stateHost) PublishLogs(recs []s.LogRecord, data []byte) {
+	e := h.e
+	if e.config.NoReceipts {
+		return
+	}
+	d := e.IntraBlockState()
+	blockNum := hexutil.Uint64(e.Context.BlockNumber)
+	for i := range recs {
+		r := &recs[i]
+		tc := int(r.TopicCount)
+		dlen := int(r.DataLen)
+		log := d.AllocLog(r.Addr, tc, dlen)
+		log.BlockNumber = blockNum
+		for j := 0; j < tc; j++ {
+			log.Topics[j] = r.Topics[j]
+		}
+		if dlen > 0 {
+			off := int(r.DataOff)
+			copy(log.Data, data[off:off+dlen])
+		}
+		d.NotifyLog(log)
+	}
+}
+
 func (e *EVM) BeginFrameCount()         { e.workerHosts.Cancelled = false; e.frameTrace.BeginAttempt() }
 func (e *EVM) EndFrameCount() [3]uint64 { return e.frameTrace.EndAttempt() }
 func PublishFrameCount(a [3]uint64)     { s.PublishAttempt(a) }

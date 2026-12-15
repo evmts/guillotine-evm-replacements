@@ -590,6 +590,81 @@ func TestDifferentialStateParity(t *testing.T) {
 			t.Fatalf("nested cached SSTORE after direct STATICCALL failed: err=%v out=%x mid=%x root=%x", e4, o4, slotByte(midStaticAddr), slotByte(rootNestedStaticAddr))
 		}
 		t.Logf("parity direct-static-sstore left=%d,%d root=%d mid=%d nested=%d", l3.Execution, l4.Execution, slotByte(rootDirectStaticAddr), slotByte(midStaticAddr), slotByte(rootNestedStaticAddr))
+
+		// Coalesced LOG batching: parent log + reverting child logs + committing child logs
+		// + 18-log inline overflow + >2 KiB large log fallback + inline exit LOG0.
+		logRevAddr := common.HexToAddress("0xf701")
+		logOkAddr := common.HexToAddress("0xf702")
+		logRootAddr := common.HexToAddress("0xf703")
+		logRevCode, _ := hex.DecodeString("60aa60205fa160bb60205fa15f5ffd")
+		logOkCode, _ := hex.DecodeString("60cc5f52601160205fa16033602260205fa200")
+		var logRootBuf strings.Builder
+		fmt.Fprintf(&logRootBuf, "61dead5f52600160205fa15f5f5f5f5f73%x5af1505f5f5f5f5f73%x5af150", logRevAddr[:], logOkAddr[:])
+		for i := 0; i < 18; i++ {
+			fmt.Fprintf(&logRootBuf, "60%02x60205fa1", 0x40+i)
+		}
+		logRootBuf.WriteString("60996109c45fa161beef5f5260205fa000")
+		logRootCode, _ := hex.DecodeString(logRootBuf.String())
+		for _, item := range []struct {
+			addr common.Address
+			code []byte
+		}{
+			{logRevAddr, logRevCode},
+			{logOkAddr, logOkCode},
+			{logRootAddr, logRootCode},
+		} {
+			ia := accounts.InternAddress(item.addr)
+			_ = cfg.State.CreateAccount(ia, true)
+			_ = cfg.State.SetCode(ia, item.code, tracing.CodeChangeUnspecified)
+		}
+		logsBefore := len(cfg.State.Logs())
+		_, l5, e5 := Call(accounts.InternAddress(logRootAddr), nil, cfg)
+		if e5 != nil {
+			t.Fatalf("coalesced log batch failed: %v", e5)
+		}
+		emitted := cfg.State.Logs()[logsBefore:]
+		if len(emitted) != 23 {
+			t.Fatalf("expected 23 logs, got %d", len(emitted))
+		}
+		var logSig uint64
+		for idx, lg := range emitted {
+			logSig = logSig*131 + uint64(idx+1) + uint64(lg.Address[19]) + uint64(len(lg.Topics))*17 + uint64(len(lg.Data))*31
+			for _, tp := range lg.Topics {
+				logSig = logSig*37 + uint64(tp[31])
+			}
+			if len(lg.Data) >= 32 {
+				logSig = logSig*41 + uint64(lg.Data[30])<<8 + uint64(lg.Data[31])
+			}
+		}
+		t.Logf("parity direct-log-batch left=%d n=%d sig=%x", l5.Execution, len(emitted), logSig)
+
+		// C-side warm-address cache rollback on revert + warm hit on repeat calls.
+		warmTgtAddr := common.HexToAddress("0xf801")
+		warmRevAddr := common.HexToAddress("0xf802")
+		warmRootAddr := common.HexToAddress("0xf803")
+		warmTgtCode, _ := hex.DecodeString("60425f5260205ff3")
+		warmRevCode, _ := hex.DecodeString(fmt.Sprintf("60205f5f5f5f73%x5af1505f5ffd", warmTgtAddr[:]))
+		warmRootCode, _ := hex.DecodeString(fmt.Sprintf(
+			"5f5f5f5f5f73%x5af15060205f5f5f5f73%x5af15060205f5f5f5f73%x5af15060205f5f5f5f73%x5af15060205ff3",
+			warmRevAddr[:], warmTgtAddr[:], warmTgtAddr[:], warmTgtAddr[:],
+		))
+		for _, item := range []struct {
+			addr common.Address
+			code []byte
+		}{
+			{warmTgtAddr, warmTgtCode},
+			{warmRevAddr, warmRevCode},
+			{warmRootAddr, warmRootCode},
+		} {
+			ia := accounts.InternAddress(item.addr)
+			_ = cfg.State.CreateAccount(ia, true)
+			_ = cfg.State.SetCode(ia, item.code, tracing.CodeChangeUnspecified)
+		}
+		o6, l6, e6 := Call(accounts.InternAddress(warmRootAddr), nil, cfg)
+		if e6 != nil || len(o6) != 32 || o6[31] != 0x42 {
+			t.Fatalf("warm revert/repeat failed: err=%v out=%x", e6, o6)
+		}
+		t.Logf("parity direct-warm-revert left=%d val=%x", l6.Execution, o6[31])
 	}
 }
 
