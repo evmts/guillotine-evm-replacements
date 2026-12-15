@@ -95,12 +95,15 @@ def main():
         assert "prewarm" not in txt.lower(), f"Prewarm reference found in {p}"
 
     # 5. Optional upstream Besu 26.11.3 injection check when upstream files are provided
-    if upstream_dir and (upstream_dir / "EVM.java").is_file():
+    if upstream_dir:
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             for name in ("EVM.java", "MessageCallProcessor.java", "ContractCreationProcessor.java"):
-                shutil.copy2(upstream_dir / name, td / name)
-            subprocess.run([sys.executable, str(here / "inject.py"), str(td)], check=True)
+                source = upstream_dir / name
+                if name != "EVM.java" and not source.is_file():
+                    source = upstream_dir / "processor" / name
+                shutil.copy2(source, td / name)
+            subprocess.run([sys.executable, "-E", str(here / "inject.py"), str(td)], check=True)
             evm = (td / "EVM.java").read_text()
             mcp = (td / "MessageCallProcessor.java").read_text()
             ccp = (td / "ContractCreationProcessor.java").read_text()

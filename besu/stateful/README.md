@@ -57,11 +57,22 @@ EXTRA_CFLAGS="-fsanitize=undefined -fno-sanitize-recover=all" \
     besu/stateful/verify.sh /path/to/libguillotine_evmc.{so,dylib}
 ```
 
-### Full Linux Build (OpenJDK 25 + Besu 26.11.3)
+### JVM comparison and full build (OpenJDK 25 + Besu 26.11.3)
+
+Use a Git clone containing the pinned commit. Set `BESU_DIST` to the
+unmodified Besu 26.11.3 binary distribution containing `lib/`, and
+`EVMC_LIB` to the stateful shared library. The comparison compiles the
+modified classes in a temporary directory. It runs stock EvmTool and the
+JNI replacement in separate JVMs and compares the complete final JSON
+results, including gas, output and state root. Each case also checks
+all four replacement calls for EVMC coverage. These are synthetic
+correctness checks and do not establish node performance.
 
 ```bash
 out=$(mktemp -d)
-JAVA_HOME=/path/to/jdk-25 besu/stateful/prepare.sh /path/to/besu-26.11.3 "$out/besu"
+export JAVA_HOME=/path/to/jdk-25
+besu/stateful/prepare.sh /path/to/besu-26.11.3 "$out/besu"
+python3 besu/stateful/tests/evmtool.py "$BESU_DIST" "$out/besu" "$EVMC_LIB"
 (cd "$out/besu" && ./gradlew --max-workers=2 :evm:jar installDist -x test)
 ```
 

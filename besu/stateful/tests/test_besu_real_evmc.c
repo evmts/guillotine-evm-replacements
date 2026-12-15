@@ -1,6 +1,10 @@
 // Real-DSO parity, rollback, coalesced write-back, RAM-only WARM hint, nested call,
 // Tier 2 lifecycle, multi-threaded LIFO pool, exception poisoning, and JNI hygiene
 // suite for besu/stateful/host.c against real libguillotine_evmc.{so,dylib}.
+// Keep test calls embedded in assertions active under optimized C builds.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <dlfcn.h>
 #include <inttypes.h>
