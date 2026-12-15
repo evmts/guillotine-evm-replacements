@@ -24,6 +24,8 @@ unset GUILLOTINE_NO_KECCAK_CACHE
 
 cd "$tree"
 
+GOMAXPROCS="$jobs" go test -p "$jobs" -mod=readonly -race -count=1 -run '^TestGuillotineUndoRelease$' ./execution/state
+
 echo "=== 1. Erigon stateful bridge + OCC + lifecycle -race (GOMAXPROCS=$jobs) ==="
 dd if=/dev/zero of="$tmp/bridge.cov" bs=96 count=1 2>/dev/null
 GOMAXPROCS="$jobs" BENCH_MODE=guillotine COVERAGE="$tmp/bridge.cov" \

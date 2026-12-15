@@ -28,7 +28,7 @@ var (
 )
 
 const (
-	stateHostPoolSlots = 64
+	stateHostPoolSlots = s.HostStackPoolSlots
 	addrCacheSize      = 32
 	addrCacheMask      = addrCacheSize - 1
 	keyCacheSize       = 32
@@ -167,9 +167,8 @@ func (h *stateHost) releaseFramesAndRefs() {
 		h.directPeak = 0
 	}
 	h.directLen = 0
-	if h.txUndo.HasEntries() {
-		h.txUndo.Clear()
-	}
+	// A reverted root can have empty slices backed by overflow arrays.
+	h.txUndo.Clear()
 	h.txUndoActive = false
 	h.e = nil
 	h.caller = accounts.NilAddress
@@ -583,9 +582,6 @@ func (e *EVM) runWithAcct(c Contract, gas mdgas.MdGas, input []byte, readOnly bo
 				checkState(db.GuillotineApplyRootRefund(r.Refund))
 			} else if hadUndo {
 				db.GuillotineCommitTxUndo(true)
-			}
-			if hadUndo {
-				h.txUndo.Clear()
 			}
 			h.txUndoActive = false
 			txUndoOwned = false

@@ -106,17 +106,23 @@ func (u *GuillotineTxUndo) HasEntries() bool {
 	return len(u.access) > 0 || len(u.state) > 0
 }
 
-// Clear zeroes only the touched entries and rebinds slices to inline buffers,
-// releasing any outlier heap backing slice for GC.
+// Clear drops references held by the inline arrays even when append spilled
+// onto the heap and a subsequent revert truncated the heap slices to zero.
 func (u *GuillotineTxUndo) Clear() {
-	if len(u.access) > 0 {
+	if cap(u.access) > len(u.accessBuf) {
+		clear(u.accessBuf[:])
+		u.access = u.accessBuf[:0]
+	} else if len(u.access) != 0 {
 		clear(u.access)
+		u.access = u.access[:0]
 	}
-	if len(u.state) > 0 {
+	if cap(u.state) > len(u.stateBuf) {
+		clear(u.stateBuf[:])
+		u.state = u.stateBuf[:0]
+	} else if len(u.state) != 0 {
 		clear(u.state)
+		u.state = u.state[:0]
 	}
-	u.access = u.accessBuf[:0]
-	u.state = u.stateBuf[:0]
 }
 
 func (ibs *IntraBlockState) GuillotineObservesStorage() bool {

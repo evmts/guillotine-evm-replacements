@@ -46,6 +46,7 @@ fi
     cp "$here/host.go" execution/vm/stateful/host.go
     cp "$here/receipt_linux.go" execution/vm/stateful/receipt_linux.go
     if [[ "$with_tests" == "1" ]]; then
+        cp "$here/tests/undo_test.go" execution/state/guillotine_undo_test.go
         cp "$here/tests/bridge_test.go" execution/vm/stateful/bridge_test.go
         cp "$here/tests/occ_test.go" execution/vm/stateful/occ_test.go
         cp "$here/tests/lifecycle_test.go" execution/vm/stateful/lifecycle_test.go

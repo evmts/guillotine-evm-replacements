@@ -199,7 +199,10 @@ type HostStack struct {
 	turn      cancellation
 }
 
-const hostStackPoolSlots = 64
+// HostStackPoolSlots sizes both the stack pool and its paired state hosts.
+const HostStackPoolSlots = 64
+
+const hostStackPoolSlots = HostStackPoolSlots
 
 type hostStackPoolSlot struct {
 	inUse     uint32
