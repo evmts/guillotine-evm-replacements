@@ -64,7 +64,9 @@ noinline fn sameLongBytes(a: []const u8, b: []const u8) bool {
             diff[j] = x ^ y;
         }
         const d = (diff[0] | diff[1]) | (diff[2] | diff[3]) | (diff[4] | diff[5]) | (diff[6] | diff[7]);
-        if (@reduce(.Or, d) != 0) return false;
+        // A nonzero XOR in any unsigned byte makes the maximum nonzero.
+        // AArch64 can reduce this with UMAXV and still exit after each block.
+        if (@reduce(.Max, d) != 0) return false;
     }
     return std.mem.eql(u8, a[i..], b[i..]);
 }
@@ -155,4 +157,17 @@ test "long code equality compares every byte and the unaligned tail" {
             right[i] ^= 0x80;
         }
     }
+}
+
+test "long equality rejects each bit in each vector lane across block boundaries" {
+    const a: [257]u8 = @splat(0xa5);
+    var b = a;
+    for (0..a.len) |pos| {
+        for (0..8) |bit| {
+            b[pos] = a[pos] ^ (@as(u8, 1) << @intCast(bit));
+            try std.testing.expect(!sameBytes(&a, &b));
+        }
+        b[pos] = a[pos];
+    }
+    try std.testing.expect(sameBytes(&a, &b));
 }
