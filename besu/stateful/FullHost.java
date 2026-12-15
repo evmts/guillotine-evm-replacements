@@ -86,10 +86,6 @@ final class FullHost {
   }
 
   private static void putWord32(ByteBuffer buf, int off, Bytes v) {
-    if (v.isZero()) {
-      putZero32(buf, off);
-      return;
-    }
     byte[] raw = exact(v);
     int len = raw.length;
     if (len > 32) throw new IllegalStateException("Word exceeds 32 bytes: " + len);
@@ -98,13 +94,21 @@ final class FullHost {
     if (len > 0) buf.put(off + pad, raw, 0, len);
   }
 
+  private static void putWord32(ByteBuffer buf, int off, UInt256 v) {
+    if (v.isZero()) {
+      putZero32(buf, off);
+      return;
+    }
+    putWord32(buf, off, (Bytes) v);
+  }
+
   private boolean equalsRecipient(ByteBuffer buf, int off) {
     return buf.getLong(off) == recLo
         && buf.getLong(off + 8) == recHi
         && buf.getInt(off + 16) == recTail;
   }
 
-  private boolean equalsWord32(ByteBuffer buf, int off, Bytes actual) {
+  private boolean equalsWord32(ByteBuffer buf, int off, UInt256 actual) {
     if (actual.isZero()) {
       return (buf.getLong(off) | buf.getLong(off + 8) | buf.getLong(off + 16) | buf.getLong(off + 24)) == 0L;
     }
