@@ -1,0 +1,1521 @@
+--- a/src/evm.zig
++++ b/src/evm.zig
+@@ -1172,6 +1172,118 @@
+             return ws;
+         }
+
++        /// Reset per-message execution state so a pooled EVMC workspace can run the
++        /// next message without reinitializing or copying the `Evm` struct.
++        pub fn resetForEvmcMessage(self: *Self) void {
++            self.tracer.assert(self.depth == 0, "resetForEvmcMessage: call depth not unwound");
++            self.tracer.assert(self.frame_stacks.in_use == 0, "resetForEvmcMessage: frame stacks still in use");
++            self.depth = 0;
++            if (self.call_stack_overflow) |overflow| {
++                @branchHint(.cold);
++                self.allocator.free(overflow);
++                self.call_stack_overflow = null;
++            }
++            self.return_data = null;
++            if (self.return_buffer.len > 4096) {
++                @branchHint(.cold);
++                self.allocator.free(self.return_buffer);
++                self.return_buffer = &.{};
++            }
++            self.suppress_dump = false;
++            self.simulation_return = null;
++            self.current_snapshot_id = 0;
++            self.tx_sender_nonce_incremented = false;
++            self.gas_refund_counter = 0;
++            self.state_gas_reservoir = 0;
++            self.state_gas_from_gas_left = 0;
++            self.host_failure = null;
++            self.native_stack_limit = 0;
++            self.evmc_bridge = null;
++            self.evmc_native = false;
++            if (comptime config.borrow_dispatch_cache) self.borrowed_dispatch = null;
++            if (comptime config.enable_jit) {
++                self.skip_next_jit_lookup = false;
++                self.jit_child_gas = 0;
++                self.jit_child_ticks = 0;
++                self.jit_uncompiled_ancestors = 0;
++            }
++            self.context.blob_versioned_hashes = &.{};
++            self.context.is_blob_transaction = false;
++            if (comptime @hasField(@TypeOf(self.access_list), "inline_state") and @TypeOf(self.access_list.inline_state) != void) {
++                if (self.access_list.inline_state.len != 0 or
++                    self.access_list.inline_state.spilled or
++                    self.access_list.inline_state.slot_len != 0 or
++                    self.access_list.inline_state.slot_spilled)
++                {
++                    @branchHint(.cold);
++                    self.access_list.clear();
++                }
++            } else if (self.access_list.addresses.count() != 0 or self.access_list.storage_slots.count() != 0) {
++                @branchHint(.cold);
++                self.access_list.clear();
++            }
++            if (self.journal.entries.items.len != 0 or self.journal.original_storage_dirty or
++                self.journal.original_storage.count() != 0)
++            {
++                @branchHint(.cold);
++                self.journal.clear();
++            } else {
++                self.journal.next_snapshot_id = 0;
++            }
++            self.clearLogs();
++            if (self.created_contracts.count() != 0) {
++                @branchHint(.cold);
++                self.created_contracts.clear();
++            }
++            if (self.self_destruct.count() != 0) {
++                @branchHint(.cold);
++                self.self_destruct.clear();
++            }
++            if (self.consensus_touched.items.len != 0) {
++                @branchHint(.cold);
++                self.consensus_touched.clearRetainingCapacity();
++            }
++            if (comptime state_dump_enabled) {
++                if (self.touched_addresses.count() != 0 or self.touched_storage.count() != 0 or self.transaction_touched.items.len != 0) {
++                    self.touched_addresses.clearRetainingCapacity();
++                    self.clearTouchedStorage();
++                    self.touched_storage.clearRetainingCapacity();
++                    self.transaction_touched.clearRetainingCapacity();
++                    self.last_touched_address = null;
++                    self.last_touched_storage = null;
++                }
++            }
++            if (self.dispatch_cache.entries.count() != 0 or self.dispatch_cache.slots.len != 0) {
++                @branchHint(.cold);
++                self.dispatch_cache.deinit();
++                self.dispatch_cache.initInPlace(self.allocator);
++            }
++            if (comptime FrameMemory.enabled) self.frame_memory.trim();
++            if (self.frame_stacks.chunks.items.len != 0) {
++                @branchHint(.cold);
++                self.frame_stacks.trim();
++            }
++            if (self.call_arena.used != 0) {
++                @branchHint(.unlikely);
++                if (self.call_arena.current_capacity > 256 * 1024) {
++                    _ = self.call_arena.reset(.free_all);
++                } else {
++                    self.call_arena.resetRetainCapacity();
++                }
++            }
++            if (comptime tracing_enabled) {
++                self.tracer.clearSteps();
++                self.tracer.instruction_safety.count = 0;
++                self.tracer.instruction_count = 0;
++                self.tracer.schedule_index = 0;
++                self.tracer.simple_instruction_count = 0;
++                self.tracer.fused_instruction_count = 0;
++            }
++            if (comptime kzg_required) {
++                self.kzg_deinit_gen = kzg_setup.deinitGeneration();
++            }
++        }
++
+         pub fn deinit(self: *Self) void {
+             if (self.warm_slots) |ws| {
+                 if (self.warm_slots_from_tls) {
+@@ -5443,7 +5555,11 @@
+             // address is warm already: CALL-family opcodes access their target before
+             // they call, CREATE pre-warms the new address, and DELEGATECALL and
+             // CALLCODE run in the address of the frame that is executing.
+-            if (self.depth == 1) try config.eips.warm_contract_for_execution(&self.access_list, address);
++            // Under a live EVMC host, the host owns EIP-2929 account warmth directly.
++            const evmc_hosted = comptime @hasDecl(Db, "evmc_access_account");
++            if (self.depth == 1 and !(evmc_hosted and self.database.hasHost())) {
++                try config.eips.warm_contract_for_execution(&self.access_list, address);
++            }
+
+             const audit_tok: usize = if (comptime config.enable_jit_audit)
+                 (if (self.jit_audit) |rec| rec.beginFrame(
+--- a/src/evmc_c_api.zig
++++ b/src/evmc_c_api.zig
+@@ -169,9 +169,9 @@
+ }
+
+ var totals: Stats = .{};
+-fn add(inst: *GuillotineEvmcInstance, comptime name: []const u8, count: u64) void {
++inline fn addWithSlot(inst: *GuillotineEvmcInstance, slot_opt: ?*CounterSlot, comptime name: []const u8, count: u64) void {
+     if (count == 0) return;
+-    if (ownedCounters(inst)) |slot| return updateSingle(&@field(slot.tier, name), count, false);
++    if (slot_opt) |slot| return updateSingle(&@field(slot.tier, name), count, false);
+     _ = @atomicRmw(u64, &@field(inst.stats, name), .Add, count, .monotonic);
+     _ = @atomicRmw(u64, &@field(totals, name), .Add, count, .monotonic);
+ }
+@@ -218,13 +218,26 @@
+     }
+     return 1;
+ }
+-fn finishWb(inst: *GuillotineEvmcInstance, db: *EvmcHostDb) void {
++inline fn finishWb(inst: *GuillotineEvmcInstance, slot_opt: ?*CounterSlot, db: *EvmcHostDb) void {
+     if (db.wb.config == null) return;
++    if (db.wb.len == 0 and db.wb.dirty == 0 and
++        db.wb.stats.misses == 0 and db.wb.stats.hits == 0 and db.wb.stats.barriers == 0)
++    {
++        if (slot_opt) |slot| {
++            updateSingle(&slot.storage.frames, 1, false);
++            if (db.failure != null) updateSingle(&slot.storage.failures, 1, false);
++            return;
++        }
++    }
++    finishWbSlow(inst, slot_opt, db);
++}
++
++noinline fn finishWbSlow(inst: *GuillotineEvmcInstance, slot_opt: ?*CounterSlot, db: *EvmcHostDb) void {
+     const counts = &db.wb.stats;
+     counts.frames = 1;
+     counts.discarded = db.wb.dirty;
+     counts.failures = @intFromBool(db.failure != null);
+-    if (ownedCounters(inst)) |slot| return mergeSingle(slot, counts);
++    if (slot_opt) |slot| return mergeSingle(slot, counts);
+     inst.wb_stats.merge(counts);
+     wb_totals.merge(counts);
+ }
+@@ -236,16 +249,44 @@
+     return out;
+ }
+
+-fn Scratch(comptime Vm: type) type {
++fn Workspace(comptime Vm: type) type {
+     return struct {
++        const Self = @This();
+         db: EvmcHostDb,
+         vm: Vm,
+         roots: [2]struct { words: [Vm.Frame.Stack.buffer_len]Vm.Frame.WordType align(64) },
++
++        pub fn create(allocator: std.mem.Allocator) !*Self {
++            const self = try allocator.create(Self);
++            errdefer allocator.destroy(self);
++            self.db.initInPlace(allocator, null, null);
++            errdefer self.db.deinit();
++            const default_block = evm.BlockInfo.init();
++            const default_tx = evm.TransactionContext{
++                .gas_limit = 0,
++                .coinbase = default_block.coinbase,
++                .chain_id = default_block.chain_id,
++            };
++            try self.vm.initInPlace(allocator, &self.db, default_block, default_tx, 0, primitives.ZERO_ADDRESS);
++            self.vm.frame_stacks.roots = .{ &self.roots[0].words, &self.roots[1].words };
++            return self;
++        }
++
++        pub fn reset(self: *Self) void {
++            self.vm.resetForEvmcMessage();
++            self.db.resetAfterMessage();
++        }
++
++        pub fn destroy(self: *Self, allocator: std.mem.Allocator) void {
++            self.vm.deinit();
++            self.db.deinit();
++            allocator.destroy(self);
++        }
+     };
+ }
+
+-fn ScratchPool(comptime Vm: type) type {
+-    return @import("evmc_workspace.zig").Pool(Scratch(Vm), 8);
++fn WorkspacePool(comptime Vm: type) type {
++    return @import("evmc_workspace.zig").WorkspacePool(Workspace(Vm), 8);
+ }
+
+ const GuillotineEvmcInstance = struct {
+@@ -283,7 +324,7 @@
+             cached.destroy(cached.data);
+             self.cache = null;
+         }
+-        const Saved = struct { dispatch: Vm.DispatchCache, bridge: Vm.JitBridge, digests: CodeDigests, pool: ScratchPool(Vm) };
++        const Saved = struct { dispatch: Vm.DispatchCache, bridge: Vm.JitBridge, digests: CodeDigests, pool: WorkspacePool(Vm) };
+         const saved = try c_alloc.create(Saved);
+         saved.digests.reset();
+         saved.pool = .{};
+@@ -328,46 +369,57 @@
+     };
+ }
+
+-fn buildBlockAndTx(db: *EvmcHostDb, host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext, msg: *const EvmcMessage) struct {
+-    block: evm.BlockInfo,
+-    tx: evm.TransactionContext,
+-    gas_price: u256,
+-    origin: primitives.Address,
+-} {
+-    var block = evm.BlockInfo.init();
+-    var origin = primitives.Address{ .bytes = msg.sender.bytes };
+-    var gas_price: u256 = 0;
+-    var blob_hashes: []const [32]u8 = &.{};
++fn populateBlockAndTx(
++    vm: anytype,
++    db: *EvmcHostDb,
++    host: ?*const EvmcHostInterface,
++    ctx: ?*EvmcHostContext,
++    msg: *const EvmcMessage,
++) void {
++    const gas_limit: u64 = if (msg.gas > 0) @intCast(msg.gas) else 0;
+     if (host) |h| {
+         const tc = h.get_tx_context(ctx);
+-        gas_price = bytes32ToU256(tc.tx_gas_price);
+-        origin = .{ .bytes = tc.tx_origin.bytes };
+-        block.coinbase = .{ .bytes = tc.block_coinbase.bytes };
+-        block.number = if (tc.block_number > 0) @intCast(tc.block_number) else 0;
+-        block.timestamp = if (tc.block_timestamp > 0) @intCast(tc.block_timestamp) else 0;
+-        block.gas_limit = if (tc.block_gas_limit >= 0) @intCast(tc.block_gas_limit) else 0;
+-        block.difficulty = bytes32ToU256(tc.block_prev_randao);
+-        block.prev_randao = tc.block_prev_randao.bytes;
+-        db.chain_id_word = bytes32ToU256(tc.chain_id);
+-        block.chain_id = @truncate(db.chain_id_word.?);
+-        block.base_fee = @truncate(bytes32ToU256(tc.block_base_fee));
+-        block.blob_base_fee = @truncate(bytes32ToU256(tc.blob_base_fee));
++        vm.gas_price = bytes32ToU256(tc.tx_gas_price);
++        vm.origin = .{ .bytes = tc.tx_origin.bytes };
++        vm.block_info.coinbase = .{ .bytes = tc.block_coinbase.bytes };
++        vm.block_info.number = if (tc.block_number > 0) @intCast(tc.block_number) else 0;
++        vm.block_info.timestamp = if (tc.block_timestamp > 0) @intCast(tc.block_timestamp) else 0;
++        vm.block_info.gas_limit = if (tc.block_gas_limit >= 0) @intCast(tc.block_gas_limit) else 0;
++        vm.block_info.difficulty = bytes32ToU256(tc.block_prev_randao);
++        vm.block_info.prev_randao = tc.block_prev_randao.bytes;
++        const chain_id_word = bytes32ToU256(tc.chain_id);
++        db.chain_id_word = chain_id_word;
++        const chain_id_u64: u64 = @truncate(chain_id_word);
++        vm.block_info.chain_id = chain_id_u64;
++        vm.block_info.base_fee = @truncate(bytes32ToU256(tc.block_base_fee));
++        vm.block_info.blob_base_fee = @truncate(bytes32ToU256(tc.blob_base_fee));
++        var blob_hashes: []const [32]u8 = &.{};
+         if (tc.blob_hashes) |bh_ptr| {
+             if (tc.blob_hashes_count > 0) {
+                 const raw_ptr: [*]const [32]u8 = @ptrCast(bh_ptr);
+                 blob_hashes = raw_ptr[0..tc.blob_hashes_count];
+             }
+         }
++        vm.context.gas_limit = gas_limit;
++        vm.context.coinbase = vm.block_info.coinbase;
++        vm.context.chain_id = chain_id_u64;
++        vm.context.blob_base_fee = vm.block_info.blob_base_fee;
++        vm.context.blob_versioned_hashes = blob_hashes;
++        vm.context.is_blob_transaction = blob_hashes.len > 0;
++    } else {
++        vm.block_info = evm.BlockInfo.init();
++        vm.origin = .{ .bytes = msg.sender.bytes };
++        vm.gas_price = 0;
++        db.chain_id_word = null;
++        vm.context = .{
++            .gas_limit = gas_limit,
++            .coinbase = vm.block_info.coinbase,
++            .chain_id = vm.block_info.chain_id,
++            .blob_base_fee = vm.block_info.blob_base_fee,
++            .blob_versioned_hashes = &.{},
++            .is_blob_transaction = false,
++        };
+     }
+-    const tx = evm.TransactionContext{
+-        .gas_limit = if (msg.gas > 0) @intCast(msg.gas) else 0,
+-        .coinbase = block.coinbase,
+-        .chain_id = block.chain_id,
+-        .blob_base_fee = block.blob_base_fee,
+-        .blob_versioned_hashes = blob_hashes,
+-        .is_blob_transaction = blob_hashes.len > 0,
+-    };
+-    return .{ .block = block, .tx = tx, .gas_price = gas_price, .origin = origin };
+ }
+
+ fn statusFromCallResult(call_res: anytype) EvmcStatusCode {
+@@ -433,6 +485,7 @@
+         .DatabaseType = EvmcHostDb,
+         .memory_limit = 100 * 1024 * 1024,
+         .borrow_dispatch_cache = true,
++        .track_state_dump = false,
+         .enable_beacon_roots = false,
+         .enable_historical_block_hashes = false,
+     });
+@@ -445,7 +498,7 @@
+     return MessageVm(.PRAGUE, true).KeccakCache.status();
+ }
+
+-fn executeForFork(
++noinline fn executeForFork(
+     comptime hardfork: evm.Hardfork,
+     comptime enable_fusion: bool,
+     inst: *GuillotineEvmcInstance,
+@@ -470,27 +523,30 @@
+         @compileError("Stateful EVMC requires Keccak caching on every fork");
+
+     // Acquire before the first host callback. Only the owning thread
+-    // can borrow scratch memory, including during synchronous reentry.
+-    // Another fork, fusion mode or contending thread gets private memory.
++    // can borrow pooled workspaces and caches, including during synchronous
++    // reentry. Another fork, fusion mode or contending thread gets private memory.
+     const locked = inst.lock.tryLock();
+     defer if (locked) inst.lock.unlock();
+-    const dispatch = if (locked) inst.acquire(EvmType, hardfork, enable_fusion) catch return emptyResult(.out_of_memory, 0) else null;
++    if (locked) {
++        _ = inst.acquire(EvmType, hardfork, enable_fusion) catch return emptyResult(.out_of_memory, 0);
++    }
+     const prior_owner = owner;
+     if (locked) owner = inst;
+     defer if (locked) {
+         owner = prior_owner;
+     };
+     const reusable = owner == inst and inst.cache != null and inst.cache.?.fork == hardfork and inst.cache.?.fusion == enable_fusion;
+-    const pool: ?*ScratchPool(EvmType) = if (reusable) @ptrCast(@alignCast(inst.cache.?.pool)) else null;
+-    const scratch = (if (pool) |p| p.take(c_alloc) else c_alloc.create(Scratch(EvmType))) catch return emptyResult(.out_of_memory, 0);
+-    // Return only raw memory after both deinitializers and all callbacks.
+-    defer if (pool) |p| p.put(c_alloc, scratch) else c_alloc.destroy(scratch);
+-    const db = &scratch.db;
+-    db.* = EvmcHostDb.init(c_alloc, host, ctx);
+-    defer db.deinit();
+-    db.wb.config = inst.writeback;
+-    defer finishWb(inst, db);
+-    db.host_journal = host != null and @atomicLoad(bool, &inst.host_journal, .monotonic);
++    const pool: ?*WorkspacePool(EvmType) = if (reusable) @ptrCast(@alignCast(inst.cache.?.pool)) else null;
++    const ws = (if (pool) |p| p.take(c_alloc) else Workspace(EvmType).create(c_alloc)) catch |err| {
++        return emptyResult(if (err == error.OutOfMemory) .out_of_memory else .internal_error, 0);
++    };
++    // Return workspace after stats/writeback finish; pooled items reset cleanly before reuse.
++    defer if (pool) |p| p.put(c_alloc, ws) else ws.destroy(c_alloc);
++    const db = &ws.db;
++    const vm = &ws.vm;
++    const owned_slot = ownedCounters(inst);
++    db.prepareForMessage(host, ctx, inst.writeback, host != null and @atomicLoad(bool, &inst.host_journal, .monotonic));
++    defer finishWb(inst, owned_slot, db);
+
+     const code_slice: []const u8 = if (code_ptr) |p| p[0..code_size] else &.{};
+     const input_slice: []const u8 = if (msg.input_data) |p| p[0..msg.input_size] else &.{};
+@@ -509,14 +565,8 @@
+         db.set_account(target_addr.bytes, acc) catch return emptyResult(.out_of_memory, 0);
+     }
+
+-    const env = buildBlockAndTx(db, host, ctx, msg);
+-    const vm = &scratch.vm;
+-    vm.initInPlace(c_alloc, db, env.block, env.tx, env.gas_price, env.origin) catch {
+-        return emptyResult(.internal_error, 0);
+-    };
+-    defer vm.deinit();
+-    vm.frame_stacks.roots = .{ &scratch.roots[0].words, &scratch.roots[1].words };
+-    if (dispatch) |cache| vm.borrowed_dispatch = cache;
++    populateBlockAndTx(vm, db, host, ctx, msg);
++    if (reusable) vm.borrowed_dispatch = @ptrCast(@alignCast(inst.cache.?.data));
+     const enabled = @atomicLoad(bool, &inst.enable_jit, .monotonic);
+     // JitContext.chainid is u64. Preserve the full word on larger chains.
+     // Only touch Saved under the worker's existing lock or synchronous
+@@ -536,12 +586,12 @@
+     const failures = if (bridge) |b| b.stats.compile_failures else 0;
+     defer {
+         if (bridge) |b| {
+-            if (b.cache) |*c| add(inst, "compiled", c.compiles -% compiles);
+-            add(inst, "compile_failures", b.stats.compile_failures -% failures);
++            if (b.cache) |*c| addWithSlot(inst, owned_slot, "compiled", c.compiles -% compiles);
++            addWithSlot(inst, owned_slot, "compile_failures", b.stats.compile_failures -% failures);
+         }
+-        if (vm.evmc_native) add(inst, "native_frames", 1) else add(inst, "interpreted_frames", 1);
+-        if (code_hash == null) add(inst, "unhashed_frames", 1);
+-        if (enabled and !reusable) add(inst, "contention_frames", 1);
++        if (vm.evmc_native) addWithSlot(inst, owned_slot, "native_frames", 1) else addWithSlot(inst, owned_slot, "interpreted_frames", 1);
++        if (code_hash == null) addWithSlot(inst, owned_slot, "unhashed_frames", 1);
++        if (enabled and !reusable) addWithSlot(inst, owned_slot, "contention_frames", 1);
+     }
+     var call_res = vm.executePreFundedCode(
+         .{ .bytes = code_slice, .hash = code_hash },
+--- a/src/evmc_host_db.zig
++++ b/src/evmc_host_db.zig
+@@ -9,13 +9,13 @@
+ const EvmcHostContext = types.EvmcHostContext;
+ const EvmcHostInterface = types.EvmcHostInterface;
+
+-pub fn bytes32ToU256(b: EvmcBytes32) u256 {
+-    return std.mem.readInt(u256, &b.bytes, .big);
++pub inline fn bytes32ToU256(b: EvmcBytes32) u256 {
++    return evm.memory.loadWordBigEndian(&b.bytes);
+ }
+
+-pub fn u256ToBytes32(v: u256) EvmcBytes32 {
++pub inline fn u256ToBytes32(v: u256) EvmcBytes32 {
+     var out: EvmcBytes32 = undefined;
+-    std.mem.writeInt(u256, &out.bytes, v, .big);
++    evm.memory.storeWordBigEndian(&out.bytes, v);
+     return out;
+ }
+
+@@ -26,7 +26,11 @@
+     pub const Error = evm.Database.Error;
+     pub const EvmcTypes = types;
+
+-    inner: evm.Database,
++    allocator: std.mem.Allocator,
++    /// Local in-memory database allocated lazily only when a frame needs local
++    /// account/code/storage state (hostless calls, non-host-journal rollback, or
++    /// code hydration). Avoids ~25 KiB of initialization/copying on every hosted frame.
++    inner: ?*evm.Database = null,
+     host: ?*const EvmcHostInterface,
+     ctx: ?*EvmcHostContext,
+     loaded_accounts: std.AutoHashMap([20]u8, void),
+@@ -48,6 +52,15 @@
+     // A child may touch ANY account, directly or through reentry. A rollback
+     // can also restore a different view. Never use a parent snapshot afterwards.
+     host_called: bool = false,
++    /// True once any local map/log or `inner` has been touched since last reset.
++    local_dirty: bool = false,
++    /// Inline zero-allocation snapshot stack used in `host != null && host_journal`
++    /// mode while `inner == null`. Materialized into `inner` + `snap_marks` lazily
++    /// if a local write or code hydration occurs while snapshots are open.
++    fast_snap_len: u8 = 0,
++    fast_snap_ids: [8]u64 = undefined,
++    fast_snap_refunds: [8]i64 = undefined,
++    next_snap_id: u64 = 1,
+     wb: @import("writeback.zig").Segment = .{},
+
+     chain_id_word: ?u256 = null,
+@@ -81,34 +94,192 @@
+     };
+
+     pub fn init(allocator: std.mem.Allocator, host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext) EvmcHostDb {
+-        return .{
+-            .inner = evm.Database.init(allocator),
+-            .host = host,
+-            .ctx = ctx,
+-            .loaded_accounts = std.AutoHashMap([20]u8, void).init(allocator),
+-            .loaded_storage = std.AutoHashMap(SlotKey, void).init(allocator),
+-            .loaded_transient = std.AutoHashMap(SlotKey, void).init(allocator),
+-            .dirty_storage = std.AutoHashMap(SlotKey, u256).init(allocator),
+-            .dirty_transient = std.AutoHashMap(SlotKey, u256).init(allocator),
+-        };
++        var db: EvmcHostDb = undefined;
++        db.initInPlace(allocator, host, ctx);
++        return db;
++    }
++
++    pub fn initInPlace(
++        self: *EvmcHostDb,
++        allocator: std.mem.Allocator,
++        host: ?*const EvmcHostInterface,
++        ctx: ?*EvmcHostContext,
++    ) void {
++        self.allocator = allocator;
++        self.inner = null;
++        self.host = host;
++        self.ctx = ctx;
++        self.loaded_accounts = std.AutoHashMap([20]u8, void).init(allocator);
++        self.loaded_storage = std.AutoHashMap(SlotKey, void).init(allocator);
++        self.loaded_transient = std.AutoHashMap(SlotKey, void).init(allocator);
++        self.dirty_storage = std.AutoHashMap(SlotKey, u256).init(allocator);
++        self.dirty_transient = std.AutoHashMap(SlotKey, u256).init(allocator);
++        self.loaded_account_log = .empty;
++        self.loaded_storage_log = .empty;
++        self.loaded_transient_log = .empty;
++        self.dirty_storage_log = .empty;
++        self.dirty_transient_log = .empty;
++        self.host_storage_undo = .empty;
++        self.host_transient_undo = .empty;
++        self.snap_marks = .empty;
++        self.host_refund = 0;
++        self.host_journal = false;
++        self.host_called = false;
++        self.local_dirty = false;
++        self.fast_snap_len = 0;
++        self.next_snap_id = 1;
++        // Initialize only the active header of `wb`, leaving `first_addr` and
++        // `inline_entries` uninitialized (matches `writeback.Segment` defaults).
++        self.wb.config = null;
++        self.wb.stats = .{};
++        self.wb.dirty = 0;
++        self.wb.dirty_inline = 0;
++        self.wb.spill = null;
++        self.wb.len = 0;
++        self.wb.last_plus_one = 0;
++        self.wb.multi_addr = false;
++        self.chain_id_word = null;
++        self.evmc_delegate = null;
++        self.failure = null;
++    }
++
++    /// Bind an already-clean `EvmcHostDb` in a pooled workspace to a new EVMC message.
++    pub inline fn prepareForMessage(
++        self: *EvmcHostDb,
++        host: ?*const EvmcHostInterface,
++        ctx: ?*EvmcHostContext,
++        writeback: ?@import("writeback.zig").Config,
++        host_journal: bool,
++    ) void {
++        self.host = host;
++        self.ctx = ctx;
++        self.host_journal = host_journal;
++        self.wb.config = writeback;
++    }
++
++    /// Reset per-message state so a pooled workspace retains its allocation without
++    /// leaking any host pointer, storage segment, refund, or local database state.
++    pub fn resetAfterMessage(self: *EvmcHostDb) void {
++        if (self.wb.spill != null) {
++            @branchHint(.unlikely);
++            self.wb.deinit(self.allocator);
++            self.wb.spill = null;
++        }
++        if (self.wb.len != 0 or self.wb.dirty != 0 or
++            self.wb.stats.misses != 0 or self.wb.stats.hits != 0 or self.wb.stats.barriers != 0)
++        {
++            self.wb.config = null;
++            self.wb.stats = .{};
++            self.wb.dirty = 0;
++            self.wb.dirty_inline = 0;
++            self.wb.len = 0;
++            self.wb.last_plus_one = 0;
++            self.wb.multi_addr = false;
++        } else {
++            self.wb.config = null;
++        }
++        self.host = null;
++        self.ctx = null;
++        self.host_refund = 0;
++        self.host_journal = false;
++        self.host_called = false;
++        self.fast_snap_len = 0;
++        self.next_snap_id = 1;
++        self.chain_id_word = null;
++        self.evmc_delegate = null;
++        self.failure = null;
++        if (self.local_dirty or self.inner != null or
++            self.snap_marks.items.len != 0 or
++            self.host_storage_undo.items.len != 0 or
++            self.host_transient_undo.items.len != 0)
++        {
++            @branchHint(.cold);
++            self.resetLocalSlow();
++        }
++    }
++
++    noinline fn resetLocalSlow(self: *EvmcHostDb) void {
++        if (self.inner) |inner| {
++            inner.deinit();
++            self.allocator.destroy(inner);
++            self.inner = null;
++        }
++        self.snap_marks.clearRetainingCapacity();
++        self.host_storage_undo.clearRetainingCapacity();
++        self.host_transient_undo.clearRetainingCapacity();
++        self.loaded_account_log.clearRetainingCapacity();
++        self.loaded_storage_log.clearRetainingCapacity();
++        self.loaded_transient_log.clearRetainingCapacity();
++        self.dirty_storage_log.clearRetainingCapacity();
++        self.dirty_transient_log.clearRetainingCapacity();
++        if (self.loaded_accounts.count() != 0) self.loaded_accounts.clearRetainingCapacity();
++        if (self.loaded_storage.count() != 0) self.loaded_storage.clearRetainingCapacity();
++        if (self.loaded_transient.count() != 0) self.loaded_transient.clearRetainingCapacity();
++        if (self.dirty_storage.count() != 0) self.dirty_storage.clearRetainingCapacity();
++        if (self.dirty_transient.count() != 0) self.dirty_transient.clearRetainingCapacity();
++        self.local_dirty = false;
++    }
++
++    noinline fn ensureInnerSlow(self: *EvmcHostDb) Error!*evm.Database {
++        const db = self.allocator.create(evm.Database) catch return error.OutOfMemory;
++        db.* = evm.Database.init(self.allocator);
++        errdefer {
++            db.deinit();
++            self.allocator.destroy(db);
++        }
++        const pending = self.fast_snap_len;
++        if (pending > 0) {
++            self.snap_marks.ensureUnusedCapacity(self.allocator, pending) catch return error.OutOfMemory;
++            const prev_marks_len = self.snap_marks.items.len;
++            errdefer self.snap_marks.shrinkRetainingCapacity(prev_marks_len);
++            for (0..pending) |i| {
++                db.next_snapshot_id = self.fast_snap_ids[i];
++                const id = try db.create_snapshot();
++                self.snap_marks.appendAssumeCapacity(.{
++                    .id = id,
++                    .acc_len = self.loaded_account_log.items.len,
++                    .stor_len = self.loaded_storage_log.items.len,
++                    .tr_len = self.loaded_transient_log.items.len,
++                    .dirty_stor_len = self.dirty_storage_log.items.len,
++                    .dirty_tr_len = self.dirty_transient_log.items.len,
++                    .host_stor_undo_len = self.host_storage_undo.items.len,
++                    .host_tr_undo_len = self.host_transient_undo.items.len,
++                    .host_refund = self.fast_snap_refunds[i],
++                });
++            }
++            self.fast_snap_len = 0;
++        }
++        db.next_snapshot_id = self.next_snap_id;
++        self.inner = db;
++        self.local_dirty = true;
++        return db;
++    }
++
++    inline fn ensureInner(self: *EvmcHostDb) Error!*evm.Database {
++        if (self.inner) |db| return db;
++        return self.ensureInnerSlow();
+     }
+
+     pub fn deinit(self: *EvmcHostDb) void {
+-        self.wb.deinit(self.inner.allocator);
+-        self.snap_marks.deinit(self.inner.allocator);
+-        self.host_storage_undo.deinit(self.inner.allocator);
+-        self.host_transient_undo.deinit(self.inner.allocator);
+-        self.loaded_account_log.deinit(self.inner.allocator);
+-        self.loaded_storage_log.deinit(self.inner.allocator);
+-        self.loaded_transient_log.deinit(self.inner.allocator);
+-        self.dirty_storage_log.deinit(self.inner.allocator);
+-        self.dirty_transient_log.deinit(self.inner.allocator);
++        self.wb.deinit(self.allocator);
++        self.snap_marks.deinit(self.allocator);
++        self.host_storage_undo.deinit(self.allocator);
++        self.host_transient_undo.deinit(self.allocator);
++        self.loaded_account_log.deinit(self.allocator);
++        self.loaded_storage_log.deinit(self.allocator);
++        self.loaded_transient_log.deinit(self.allocator);
++        self.dirty_storage_log.deinit(self.allocator);
++        self.dirty_transient_log.deinit(self.allocator);
+         self.loaded_accounts.deinit();
+         self.loaded_storage.deinit();
+         self.loaded_transient.deinit();
+         self.dirty_storage.deinit();
+         self.dirty_transient.deinit();
+-        self.inner.deinit();
++        if (self.inner) |inner| {
++            inner.deinit();
++            self.allocator.destroy(inner);
++            self.inner = null;
++        }
+     }
+
+     fn recordFailure(self: *EvmcHostDb, err: Error) void {
+@@ -121,30 +292,38 @@
+     }
+
+     fn markAccountLoaded(self: *EvmcHostDb, address: [20]u8) Error!void {
++        if (self.fast_snap_len > 0) _ = try self.ensureInner();
++        self.local_dirty = true;
+         const gop = try self.loaded_accounts.getOrPut(address);
+         if (!gop.found_existing and self.snap_marks.items.len > 0) {
+             errdefer _ = self.loaded_accounts.remove(address);
+-            try self.loaded_account_log.append(self.inner.allocator, address);
++            try self.loaded_account_log.append(self.allocator, address);
+         }
+     }
+
+     fn markStorageLoaded(self: *EvmcHostDb, sk: SlotKey) Error!void {
++        if (self.fast_snap_len > 0) _ = try self.ensureInner();
++        self.local_dirty = true;
+         const gop = try self.loaded_storage.getOrPut(sk);
+         if (!gop.found_existing and self.snap_marks.items.len > 0) {
+             errdefer _ = self.loaded_storage.remove(sk);
+-            try self.loaded_storage_log.append(self.inner.allocator, sk);
++            try self.loaded_storage_log.append(self.allocator, sk);
+         }
+     }
+
+     fn markTransientLoaded(self: *EvmcHostDb, sk: SlotKey) Error!void {
++        if (self.fast_snap_len > 0) _ = try self.ensureInner();
++        self.local_dirty = true;
+         const gop = try self.loaded_transient.getOrPut(sk);
+         if (!gop.found_existing and self.snap_marks.items.len > 0) {
+             errdefer _ = self.loaded_transient.remove(sk);
+-            try self.loaded_transient_log.append(self.inner.allocator, sk);
++            try self.loaded_transient_log.append(self.allocator, sk);
+         }
+     }
+
+     fn putDirtyStorage(self: *EvmcHostDb, sk: SlotKey, value: u256) Error!void {
++        if (self.fast_snap_len > 0) _ = try self.ensureInner();
++        self.local_dirty = true;
+         const gop = try self.dirty_storage.getOrPut(sk);
+         const prev: ?u256 = if (gop.found_existing) gop.value_ptr.* else null;
+         if (self.snap_marks.items.len > 0) {
+@@ -153,12 +332,14 @@
+             } else {
+                 _ = self.dirty_storage.remove(sk);
+             };
+-            try self.dirty_storage_log.append(self.inner.allocator, .{ .key = sk, .prev = prev });
++            try self.dirty_storage_log.append(self.allocator, .{ .key = sk, .prev = prev });
+         }
+         gop.value_ptr.* = value;
+     }
+
+     fn putDirtyTransient(self: *EvmcHostDb, sk: SlotKey, value: u256) Error!void {
++        if (self.fast_snap_len > 0) _ = try self.ensureInner();
++        self.local_dirty = true;
+         const gop = try self.dirty_transient.getOrPut(sk);
+         const prev: ?u256 = if (gop.found_existing) gop.value_ptr.* else null;
+         if (self.snap_marks.items.len > 0) {
+@@ -167,7 +348,7 @@
+             } else {
+                 _ = self.dirty_transient.remove(sk);
+             };
+-            try self.dirty_transient_log.append(self.inner.allocator, .{ .key = sk, .prev = prev });
++            try self.dirty_transient_log.append(self.allocator, .{ .key = sk, .prev = prev });
+         }
+         gop.value_ptr.* = value;
+     }
+@@ -237,7 +418,7 @@
+     fn ensureAccountLoaded(self: *EvmcHostDb, address: [20]u8) Error!void {
+         if (self.loaded_accounts.contains(address)) return;
+         try self.markAccountLoaded(address);
+-        if (try self.liveAccount(address)) |account| try self.inner.set_account(address,account);
++        if (try self.liveAccount(address)) |account| try (try self.ensureInner()).set_account(address, account);
+     }
+
+     fn liveAccount(self: *EvmcHostDb, address: [20]u8) Error!?evm.Account {
+@@ -248,10 +429,10 @@
+         const code_len = host.get_code_size(self.ctx, &c_addr);
+         var code_hash: [32]u8 = @splat(0);
+         if (code_len > 0) {
+-            const buf = self.inner.allocator.alloc(u8, code_len) catch return error.OutOfMemory;
+-            defer self.inner.allocator.free(buf);
++            const buf = self.allocator.alloc(u8, code_len) catch return error.OutOfMemory;
++            defer self.allocator.free(buf);
+             const copied = @min(host.copy_code(self.ctx, &c_addr, 0, buf.ptr, code_len), code_len);
+-            code_hash = try self.inner.set_code(buf[0..copied]);
++            code_hash = try (try self.ensureInner()).set_code(buf[0..copied]);
+         }
+         return .{
+             .balance = bal,
+@@ -271,17 +452,17 @@
+         if (self.host != null and (self.host_journal or self.host_called))
+             return self.liveAccount(address);
+         try self.ensureAccountLoaded(address);
+-        return self.inner.get_account(address);
++        return if (self.inner) |db| db.get_account(address) else null;
+     }
+
+     pub fn set_account(self: *EvmcHostDb, address: [20]u8, account: evm.Account) Error!void {
+         try self.markAccountLoaded(address);
+-        return self.inner.set_account(address, account);
++        return (try self.ensureInner()).set_account(address, account);
+     }
+
+     pub fn delete_account(self: *EvmcHostDb, address: [20]u8) Error!void {
+         try self.markAccountLoaded(address);
+-        return self.inner.delete_account(address);
++        return (try self.ensureInner()).delete_account(address);
+     }
+
+     pub fn account_exists(self: *EvmcHostDb, address: [20]u8) bool {
+@@ -289,7 +470,7 @@
+             const c_addr = EvmcAddress{ .bytes = address };
+             return host.account_exists(self.ctx, &c_addr);
+         }
+-        return self.inner.account_exists(address);
++        return if (self.inner) |db| db.account_exists(address) else false;
+     }
+
+     pub fn get_balance(self: *EvmcHostDb, address: [20]u8) Error!u256 {
+@@ -297,12 +478,12 @@
+             const c_addr = EvmcAddress{ .bytes = address };
+             return bytes32ToU256(host.get_balance(self.ctx, &c_addr));
+         }
+-        return self.inner.get_balance(address);
++        return if (self.inner) |db| db.get_balance(address) else 0;
+     }
+
+     pub fn set_balance(self: *EvmcHostDb, address: [20]u8, balance: u256) Error!void {
+         try self.ensureAccountLoaded(address);
+-        return self.inner.set_balance(address, balance);
++        return (try self.ensureInner()).set_balance(address, balance);
+     }
+
+     pub fn read_storage(self: *EvmcHostDb, address: [20]u8, key: u256) u256 {
+@@ -318,14 +499,16 @@
+             const e = self.wb.find(address, key) catch |err| return self.noteFailure(err);
+             return e.current;
+         }
+-        const sk = SlotKey{ .address = address, .key = key };
+-        if (self.dirty_storage.get(sk)) |val| return val;
++        if (self.dirty_storage.count() != 0) {
++            const sk = SlotKey{ .address = address, .key = key };
++            if (self.dirty_storage.get(sk)) |val| return val;
++        }
+         if (self.host) |host| {
+             const c_addr = EvmcAddress{ .bytes = address };
+             const c_key = u256ToBytes32(key);
+             return bytes32ToU256(host.get_storage(self.ctx, &c_addr, &c_key));
+         }
+-        return self.inner.get_storage(address, key);
++        return if (self.inner) |db| db.get_storage(address, key) else 0;
+     }
+
+     pub fn hasHost(self: *const EvmcHostDb) bool {
+@@ -416,14 +599,18 @@
+
+     /// Delegate Berlin+ storage warm/cold tracking to the EVMC host.
+     /// Returns `true` when cold, `false` when warm, or `null` when no host is attached.
+-    pub fn evmc_access_storage(self: *EvmcHostDb, address: [20]u8, key: u256) ?bool {
++    pub inline fn evmc_access_storage(self: *EvmcHostDb, address: [20]u8, key: u256) ?bool {
+         if (self.wb.config != null) {
+             if (self.failure != null) return false;
+-            return self.wb.access(self.inner.allocator, self.ctx, address, key) catch |err| {
++            return self.wb.access(self.allocator, self.ctx, address, key) catch |err| {
+                 self.recordFailure(err);
+                 return false;
+             };
+         }
++        return self.evmcAccessStorageHost(address, key);
++    }
++
++    noinline fn evmcAccessStorageHost(self: *EvmcHostDb, address: [20]u8, key: u256) ?bool {
+         const host = self.host orelse return null;
+         const c_addr = EvmcAddress{ .bytes = address };
+         const c_key = u256ToBytes32(key);
+@@ -434,11 +621,15 @@
+     /// authoritative `evmc_storage_status` from its own `(original, current, new)`
+     /// slot state (required for nested EVMC messages and reused hosts).
+     /// Records the previous value so nested reverts or top-level failures restore it.
+-    pub fn evmc_set_storage(self: *EvmcHostDb, address: [20]u8, key: u256, value: u256) Error!?c_int {
++    pub inline fn evmc_set_storage(self: *EvmcHostDb, address: [20]u8, key: u256, value: u256) Error!?c_int {
+         if (self.wb.config != null) {
+             if (self.failure) |err| return err;
+             return self.wb.store(address, key, value) catch |err| return self.noteFailure(err);
+         }
++        return self.evmcSetStorageHost(address, key, value);
++    }
++
++    noinline fn evmcSetStorageHost(self: *EvmcHostDb, address: [20]u8, key: u256, value: u256) Error!?c_int {
+         const host = self.host orelse return null;
+         const c_addr = EvmcAddress{ .bytes = address };
+         const c_key = u256ToBytes32(key);
+@@ -446,13 +637,15 @@
+             const word = u256ToBytes32(value);
+             return @backingInt(host.set_storage(self.ctx, &c_addr, &c_key, &word));
+         }
++        const db = self.ensureInner() catch |err| return self.noteFailure(err);
+         const host_prev = bytes32ToU256(host.get_storage(self.ctx, &c_addr, &c_key));
+         const sk = SlotKey{ .address = address, .key = key };
+-        self.host_storage_undo.append(self.inner.allocator, .{ .key = sk, .prev = host_prev }) catch |err| {
++        self.local_dirty = true;
++        self.host_storage_undo.append(self.allocator, .{ .key = sk, .prev = host_prev }) catch |err| {
+             return self.noteFailure(err);
+         };
+         errdefer _ = self.host_storage_undo.pop();
+-        self.inner.set_storage(address, key, value) catch |err| return self.noteFailure(err);
++        db.set_storage(address, key, value) catch |err| return self.noteFailure(err);
+         if (self.dirty_storage.contains(sk)) {
+             self.putDirtyStorage(sk, value) catch |err| return self.noteFailure(err);
+         }
+@@ -499,15 +692,15 @@
+         const sk = SlotKey{ .address = address, .key = key };
+         try self.markStorageLoaded(sk);
+         try self.putDirtyStorage(sk, value);
+-        return self.inner.set_storage(address, key, value);
++        return (try self.ensureInner()).set_storage(address, key, value);
+     }
+
+     pub fn has_storage(self: *EvmcHostDb, address: [20]u8) Error!bool {
+-        return self.inner.has_storage(address);
++        return if (self.inner) |db| db.has_storage(address) else false;
+     }
+
+     pub fn clear_account_storage(self: *EvmcHostDb, address: [20]u8) Error!void {
+-        return self.inner.clear_account_storage(address);
++        if (self.inner) |db| return db.clear_account_storage(address);
+     }
+
+     fn ensureTransientLoaded(self: *EvmcHostDb, address: [20]u8, key: u256) Error!void {
+@@ -518,7 +711,7 @@
+             const c_addr = EvmcAddress{ .bytes = address };
+             const c_key = u256ToBytes32(key);
+             const val = bytes32ToU256(host.get_transient_storage(self.ctx, &c_addr, &c_key));
+-            if (val != 0) try self.inner.set_transient_storage(address, key, val);
++            if (val != 0) try (try self.ensureInner()).set_transient_storage(address, key, val);
+         }
+     }
+
+@@ -528,7 +721,7 @@
+             const c_key = u256ToBytes32(key);
+             return bytes32ToU256(host.get_transient_storage(self.ctx, &c_addr, &c_key));
+         }
+-        return self.inner.get_transient_storage(address, key);
++        return if (self.inner) |db| db.get_transient_storage(address, key) else 0;
+     }
+
+     pub fn set_transient_storage(self: *EvmcHostDb, address: [20]u8, key: u256, value: u256) Error!void {
+@@ -540,9 +733,11 @@
+                 host.set_transient_storage(self.ctx, &c_addr, &c_key, &word);
+                 return;
+             }
++            if (self.fast_snap_len > 0) _ = self.ensureInner() catch |err| return self.noteFailure(err);
+             const prev = bytes32ToU256(host.get_transient_storage(self.ctx, &c_addr, &c_key));
+             const sk = SlotKey{ .address = address, .key = key };
+-            self.host_transient_undo.append(self.inner.allocator, .{ .key = sk, .prev = prev }) catch |err| {
++            self.local_dirty = true;
++            self.host_transient_undo.append(self.allocator, .{ .key = sk, .prev = prev }) catch |err| {
+                 return self.noteFailure(err);
+             };
+             const c_val = u256ToBytes32(value);
+@@ -551,24 +746,43 @@
+         }
+         const sk = SlotKey{ .address = address, .key = key };
+         try self.putDirtyTransient(sk, value);
+-        return self.inner.set_transient_storage(address, key, value);
++        return (try self.ensureInner()).set_transient_storage(address, key, value);
+     }
+
+     pub fn clear_transient_storage(self: *EvmcHostDb) void {
+-        self.loaded_transient.clearRetainingCapacity();
+-        self.dirty_transient.clearRetainingCapacity();
+-        self.inner.clear_transient_storage();
++        if (self.loaded_transient.count() != 0) self.loaded_transient.clearRetainingCapacity();
++        if (self.dirty_transient.count() != 0) self.dirty_transient.clearRetainingCapacity();
++        if (self.inner) |db| db.clear_transient_storage();
+     }
+
+     pub fn get_code(self: *EvmcHostDb, code_hash: [32]u8) Error![]const u8 {
+-        return self.inner.get_code(code_hash);
++        return if (self.inner) |db| db.get_code(code_hash) else error.CodeNotFound;
+     }
+     pub fn set_code(self: *EvmcHostDb, code: []const u8) Error![32]u8 {
+-        return self.inner.set_code(code);
++        return (try self.ensureInner()).set_code(code);
+     }
+     pub fn create_snapshot(self: *EvmcHostDb) Error!u64 {
+-        try self.snap_marks.ensureUnusedCapacity(self.inner.allocator, 1);
+-        const id = try self.inner.create_snapshot();
++        if (self.host != null and self.inner == null and
++            self.snap_marks.items.len == 0 and
++            self.host_storage_undo.items.len == 0 and
++            self.host_transient_undo.items.len == 0 and
++            self.fast_snap_len < self.fast_snap_ids.len)
++        {
++            const id = self.next_snap_id;
++            self.next_snap_id += 1;
++            self.fast_snap_ids[self.fast_snap_len] = id;
++            self.fast_snap_refunds[self.fast_snap_len] = self.host_refund;
++            self.fast_snap_len += 1;
++            return id;
++        }
++        return self.createSnapshotSlow();
++    }
++    noinline fn createSnapshotSlow(self: *EvmcHostDb) Error!u64 {
++        const db = try self.ensureInner();
++        self.local_dirty = true;
++        try self.snap_marks.ensureUnusedCapacity(self.allocator, 1);
++        const id = try db.create_snapshot();
++        self.next_snap_id = db.next_snapshot_id;
+         self.snap_marks.appendAssumeCapacity(.{
+             .id = id,
+             .acc_len = self.loaded_account_log.items.len,
+@@ -581,13 +795,26 @@
+             .host_refund = self.host_refund,
+         });
+         evm.invariant.assert(
+-            self.snap_marks.items.len == self.inner.snapshot_depth(),
++            self.snap_marks.items.len == db.snapshot_depth(),
+             "EvmcHostDb.create_snapshot: snapshot depth mismatch",
+         );
+         return id;
+     }
+     pub fn revert_to_snapshot(self: *EvmcHostDb, id: u64) Error!void {
+-        try self.inner.revert_to_snapshot(id);
++        if (self.fast_snap_len > 0) {
++            var idx: usize = self.fast_snap_len;
++            while (idx > 0) {
++                idx -= 1;
++                if (self.fast_snap_ids[idx] == id) {
++                    self.host_refund = self.fast_snap_refunds[idx];
++                    self.fast_snap_len = @intCast(idx);
++                    return;
++                }
++            }
++            return Error.SnapshotNotFound;
++        }
++        const db = self.inner orelse return Error.SnapshotNotFound;
++        try db.revert_to_snapshot(id);
+         var idx = self.snap_marks.items.len;
+         while (idx > 0) {
+             idx -= 1;
+@@ -599,7 +826,25 @@
+         }
+     }
+     pub fn commit_snapshot(self: *EvmcHostDb, id: u64) Error!void {
+-        try self.inner.commit_snapshot(id);
++        if (self.fast_snap_len > 0) {
++            var idx: usize = self.fast_snap_len;
++            while (idx > 0) {
++                idx -= 1;
++                if (self.fast_snap_ids[idx] == id) {
++                    const last: usize = self.fast_snap_len - 1;
++                    var j = idx;
++                    while (j < last) : (j += 1) {
++                        self.fast_snap_ids[j] = self.fast_snap_ids[j + 1];
++                        self.fast_snap_refunds[j] = self.fast_snap_refunds[j + 1];
++                    }
++                    self.fast_snap_len -= 1;
++                    return;
++                }
++            }
++            return Error.SnapshotNotFound;
++        }
++        const db = self.inner orelse return Error.SnapshotNotFound;
++        try db.commit_snapshot(id);
+         var idx = self.snap_marks.items.len;
+         while (idx > 0) {
+             idx -= 1;
+@@ -611,25 +856,39 @@
+         self.clearLogsIfCommitted();
+     }
+     pub fn snapshot_depth(self: *const EvmcHostDb) usize {
+-        return self.inner.snapshot_depth();
++        if (self.inner) |db| return db.snapshot_depth();
++        return self.fast_snap_len;
+     }
+     pub fn commit_to_depth(self: *EvmcHostDb, depth: usize) void {
+-        self.inner.commit_to_depth(depth);
++        if (self.fast_snap_len > 0) {
++            if (depth < self.fast_snap_len) self.fast_snap_len = @intCast(depth);
++            return;
++        }
++        const db = self.inner orelse return;
++        db.commit_to_depth(depth);
+         if (depth < self.snap_marks.items.len) self.snap_marks.shrinkRetainingCapacity(depth);
+         self.clearLogsIfCommitted();
+         evm.invariant.assert(
+-            self.snap_marks.items.len == self.inner.snapshot_depth(),
++            self.snap_marks.items.len == db.snapshot_depth(),
+             "EvmcHostDb.commit_to_depth: snapshot depth mismatch",
+         );
+     }
+     pub fn revert_to_depth(self: *EvmcHostDb, depth: usize) void {
+-        self.inner.revert_to_depth(depth);
++        if (self.fast_snap_len > 0) {
++            if (depth < self.fast_snap_len) {
++                self.host_refund = self.fast_snap_refunds[depth];
++                self.fast_snap_len = @intCast(depth);
++            }
++            return;
++        }
++        const db = self.inner orelse return;
++        db.revert_to_depth(depth);
+         if (depth < self.snap_marks.items.len) {
+             self.rollbackToMark(self.snap_marks.items[depth]);
+             self.snap_marks.shrinkRetainingCapacity(depth);
+         }
+         evm.invariant.assert(
+-            self.snap_marks.items.len == self.inner.snapshot_depth(),
++            self.snap_marks.items.len == db.snapshot_depth(),
+             "EvmcHostDb.revert_to_depth: snapshot depth mismatch",
+         );
+     }
+@@ -637,11 +896,13 @@
+     /// Flush net committed storage and transient writes back to the EVMC host.
+     pub fn flushToHost(self: *EvmcHostDb) void {
+         const host = self.host orelse return;
++        if (self.dirty_storage.count() == 0 and self.dirty_transient.count() == 0) return;
++        const db = self.inner orelse return;
+         var st_it = self.dirty_storage.iterator();
+         while (st_it.next()) |entry| {
+             const c_addr = EvmcAddress{ .bytes = entry.key_ptr.address };
+             const c_key = u256ToBytes32(entry.key_ptr.key);
+-            const cur = self.inner.get_storage(entry.key_ptr.address, entry.key_ptr.key) catch continue;
++            const cur = db.get_storage(entry.key_ptr.address, entry.key_ptr.key) catch continue;
+             const c_val = u256ToBytes32(cur);
+             _ = host.set_storage(self.ctx, &c_addr, &c_key, &c_val);
+         }
+@@ -649,7 +910,7 @@
+         while (tr_it.next()) |entry| {
+             const c_addr = EvmcAddress{ .bytes = entry.key_ptr.address };
+             const c_key = u256ToBytes32(entry.key_ptr.key);
+-            const cur = self.inner.get_transient_storage(entry.key_ptr.address, entry.key_ptr.key) catch continue;
++            const cur = db.get_transient_storage(entry.key_ptr.address, entry.key_ptr.key) catch continue;
+             const c_val = u256ToBytes32(cur);
+             host.set_transient_storage(self.ctx, &c_addr, &c_key, &c_val);
+         }
+--- a/src/evmc_workspace.zig
++++ b/src/evmc_workspace.zig
+@@ -29,6 +29,82 @@
+     };
+ }
+
++/// Bounded free list of initialized, reusable EVMC execution workspaces for one
++/// worker. Each pooled `T` owns its long-lived sub-allocations across messages
++/// and exposes `create(allocator)`, `reset()`, and `destroy(allocator)`.
++/// Callers hold the worker lock or re-enter synchronously on its owning thread.
++/// A checked-out workspace is never on this list.
++pub fn WorkspacePool(comptime T: type, comptime limit: usize) type {
++    return struct {
++        const Self = @This();
++        idle: [limit]*T = undefined,
++        len: usize = 0,
++
++        pub fn take(self: *Self, allocator: std.mem.Allocator) !*T {
++            if (self.len == 0) return T.create(allocator);
++            self.len -= 1;
++            return self.idle[self.len];
++        }
++
++        pub fn put(self: *Self, allocator: std.mem.Allocator, item: *T) void {
++            if (self.len == limit) return item.destroy(allocator);
++            item.reset();
++            self.idle[self.len] = item;
++            self.len += 1;
++        }
++
++        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
++            for (self.idle[0..self.len]) |item| item.destroy(allocator);
++            self.len = 0;
++        }
++    };
++}
++
++test "WorkspacePool reuses initialized workspaces, resets on return, destroys overflow" {
++    const allocator = std.testing.allocator;
++    const Workspace = struct {
++        buf: []u8,
++        dirty: u64 = 0,
++        resets: usize = 0,
++
++        fn create(alloc: std.mem.Allocator) !*@This() {
++            const self = try alloc.create(@This());
++            errdefer alloc.destroy(self);
++            self.* = .{ .buf = try alloc.alloc(u8, 16) };
++            return self;
++        }
++        fn reset(self: *@This()) void {
++            self.dirty = 0;
++            self.resets += 1;
++        }
++        fn destroy(self: *@This(), alloc: std.mem.Allocator) void {
++            alloc.free(self.buf);
++            alloc.destroy(self);
++        }
++    };
++    var pool = WorkspacePool(Workspace, 2){};
++    defer pool.deinit(allocator);
++    const outer = try pool.take(allocator);
++    outer.dirty = 42;
++    const child = try pool.take(allocator);
++    try std.testing.expect(child != outer);
++    child.dirty = 99;
++    pool.put(allocator, child);
++    const sibling = try pool.take(allocator);
++    try std.testing.expect(sibling == child);
++    try std.testing.expectEqual(@as(u64, 0), sibling.dirty);
++    try std.testing.expectEqual(@as(usize, 1), sibling.resets);
++    const grandchild = try pool.take(allocator);
++    try std.testing.expect(grandchild != sibling and grandchild != outer);
++    try std.testing.expectEqual(@as(u64, 42), outer.dirty);
++    pool.put(allocator, grandchild);
++    pool.put(allocator, sibling);
++    pool.put(allocator, outer);
++    try std.testing.expectEqual(@as(usize, 2), pool.len);
++    pool.deinit(allocator);
++    try std.testing.expectError(error.OutOfMemory, pool.take(std.testing.failing_allocator));
++}
++
+ test "nested messages cannot alias, repeated siblings reuse, overflow is freed" {
+     const allocator = std.testing.allocator;
+     const Item = struct { words: [64]u64 align(64) };
+--- a/src/frame/fork_gas.zig
++++ b/src/frame/fork_gas.zig
+@@ -191,6 +191,18 @@
+     return sstoreCost(hardfork, triple.original, triple.current, triple.new, is_cold);
+ }
+
++/// Comptime table lookup equivalent to `sstoreCostForEvmcStatus(hardfork, status_code, false)`.
++pub inline fn sstoreCostForEvmcStatusFast(comptime hardfork: Hardfork, status_code: c_int) ?SstoreCost {
++    const table = comptime blk: {
++        var t: [9]SstoreCost = undefined;
++        for (0..9) |i| t[i] = sstoreCostForEvmcStatus(hardfork, @intCast(i), false).?;
++        break :blk t;
++    };
++    const idx = std.math.cast(usize, status_code) orelse return null;
++    if (idx >= table.len) return null;
++    return table[idx];
++}
++
+ /// Static gas of `opcode` on `hardfork`, given its Berlin+ table value `berlin_cost`.
+ ///
+ /// Before Berlin the state-access opcodes had a single flat price (no warm/cold
+--- a/src/instructions/handlers_storage.zig
++++ b/src/instructions/handlers_storage.zig
+@@ -644,7 +644,7 @@
+                         self.afterComplete(.SSTORE);
+                         return Error.AllocationError;
+                     }).?;
+-                    const cost = fork_gas.sstoreCostForEvmcStatus(hardfork, status, false) orelse {
++                    const cost = fork_gas.sstoreCostForEvmcStatusFast(hardfork, status) orelse {
+                         self.afterComplete(.SSTORE);
+                         return Error.AllocationError;
+                     };
+--- a/src/jit/evm_bridge.zig
++++ b/src/jit/evm_bridge.zig
+@@ -161,8 +161,10 @@
+         };
+
+         pub fn deinit(self: *Self) void {
+-            if (self.cache) |*cache| cache.deinit();
+-            self.cache = null;
++            if (self.cache) |*cache| {
++                cache.deinit();
++                self.cache = null;
++            }
+         }
+
+         fn jitFork() root.Fork {
+@@ -1159,9 +1161,27 @@
+             table.host.returndatasize = &returndatasizeDirect;
+             table.host.returndatacopy = &returndatacopyDirect;
+             // EVMC owns original values, warmth, logs, call semantics and
+-            // refunds. Use canonical stateful opcode handlers, keeping native
+-            // arithmetic, control flow, memory and Keccak on the Tier 2 path.
+-            if (@hasDecl(EvmType.Db, "evmc_call")) break :blk table;
++            // refunds. Route state/query opcodes directly to canonical EVMC
++            // host methods (avoiding the runOp + preserve_none double bounce)
++            // while keeping CALL/CREATE/EXTCODECOPY on the interpreter handlers.
++            if (@hasDecl(EvmType.Db, "evmc_call")) {
++                table.host.sload = &sloadEvmcDirect;
++                table.host.sstore = &sstoreEvmcDirect;
++                table.host.tload = &tloadDirect;
++                table.host.tstore = &tstoreDirect;
++                table.host.log0 = &LogDirect(0).call;
++                table.host.log1 = &LogDirect(1).call;
++                table.host.log2 = &LogDirect(2).call;
++                table.host.log3 = &LogDirect(3).call;
++                table.host.log4 = &LogDirect(4).call;
++                table.host.extcodesize = &extcodesizeEvmcDirect;
++                table.host.extcodehash = &extcodehashEvmcDirect;
++                table.host.blockhash = &blockhashDirect;
++                table.host.blobhash = &blobhashDirect;
++                table.host.balance = &balanceEvmcDirect;
++                table.host.selfbalance = &selfbalanceEvmcDirect;
++                break :blk table;
++            }
+             table.host.sload = &sloadDirect;
+             table.host.sstore = &sstoreDirect;
+             table.host.tload = &tloadDirect;
+@@ -1524,6 +1544,219 @@
+             return runOp(ctx, 0x47, true);
+         }
+
++        fn sloadEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
++            const ctx: *JitContext = @ptrCast(@alignCast(raw));
++            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
++            const frame = state.frame;
++            const db = frame.getDatabase();
++            if (!db.hasHost()) return runOp(ctx, 0x54, true);
++            const base_gas: u64 = static_gas[0x54];
++            if (!hasGas(ctx.gas_remaining, base_gas)) {
++                @branchHint(.cold);
++                state.exit = .out_of_gas;
++                return exitCode(.out_of_gas);
++            }
++            ctx.gas_remaining -= @intCast(base_gas);
++            const sp = ctx.stack_ptr;
++            const slot = sp[0];
++            const addr = frame.contract_address.bytes;
++            if (comptime fork_gas.hasAccessLists(hardfork)) {
++                if (db.evmc_access_storage(addr, slot) orelse false) {
++                    const surcharge: u64 = cold_sload_cost -| base_gas;
++                    if (!hasGas(ctx.gas_remaining, surcharge)) {
++                        @branchHint(.cold);
++                        state.exit = .out_of_gas;
++                        return exitCode(.out_of_gas);
++                    }
++                    ctx.gas_remaining -= @intCast(surcharge);
++                }
++            }
++            const value = db.get_storage(addr, slot) catch {
++                @branchHint(.cold);
++                state.exit = .allocation_error;
++                return haltCode(.allocation_error);
++            };
++            sp[0] = value;
++            return 0;
++        }
++
++        fn sstoreEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
++            const ctx: *JitContext = @ptrCast(@alignCast(raw));
++            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
++            const frame = state.frame;
++            const db = frame.getDatabase();
++            if (!db.hasHost()) return runOp(ctx, 0x55, true);
++            if (ctx.gas_remaining < 0) {
++                @branchHint(.cold);
++                state.exit = .out_of_gas;
++                return exitCode(.out_of_gas);
++            }
++            const evm = frame.getEvm();
++            if (evm.is_static_context()) {
++                @branchHint(.cold);
++                state.exit = .write_protection;
++                return haltCode(.write_protection);
++            }
++            if (comptime fork_gas.sstoreHasSentry(hardfork)) {
++                if (ctx.gas_remaining <= @as(i64, @intCast(fork_gas.sstore_sentry_gas))) {
++                    @branchHint(.cold);
++                    state.exit = .out_of_gas;
++                    return exitCode(.out_of_gas);
++                }
++            }
++            const sp = ctx.stack_ptr;
++            const slot = sp[0];
++            const value = sp[1];
++            const addr = frame.contract_address.bytes;
++            if (comptime fork_gas.hasAccessLists(hardfork)) {
++                if (db.evmc_access_storage(addr, slot) orelse false) {
++                    if (!hasGas(ctx.gas_remaining, cold_sload_cost)) {
++                        @branchHint(.cold);
++                        state.exit = .out_of_gas;
++                        return exitCode(.out_of_gas);
++                    }
++                    ctx.gas_remaining -= @intCast(cold_sload_cost);
++                }
++            }
++            const storage_status = (db.evmc_set_storage(addr, slot, value) catch {
++                @branchHint(.cold);
++                state.exit = .allocation_error;
++                return haltCode(.allocation_error);
++            }).?;
++            const cost = fork_gas.sstoreCostForEvmcStatusFast(hardfork, storage_status) orelse {
++                @branchHint(.cold);
++                state.exit = .allocation_error;
++                return haltCode(.allocation_error);
++            };
++            if (!hasGas(ctx.gas_remaining, cost.gas)) {
++                @branchHint(.cold);
++                state.exit = .out_of_gas;
++                return exitCode(.out_of_gas);
++            }
++            ctx.gas_remaining -= @intCast(cost.gas);
++            db.evmc_add_refund(cost.refund);
++            ctx.stack_ptr = sp + 2;
++            return 0;
++        }
++
++        inline fn wordToAddrBytes(word: u256) [20]u8 {
++            var addr: [20]u8 = undefined;
++            std.mem.writeInt(u160, &addr, @truncate(word), .big);
++            return addr;
++        }
++
++        fn balanceEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
++            const ctx: *JitContext = @ptrCast(@alignCast(raw));
++            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
++            const frame = state.frame;
++            const db = frame.getDatabase();
++            if (!db.hasHost()) return runOp(ctx, 0x31, true);
++            const base_gas: u64 = static_gas[0x31];
++            if (!hasGas(ctx.gas_remaining, base_gas)) {
++                @branchHint(.cold);
++                state.exit = .out_of_gas;
++                return exitCode(.out_of_gas);
++            }
++            ctx.gas_remaining -= @intCast(base_gas);
++            const sp = ctx.stack_ptr;
++            const addr = wordToAddrBytes(sp[0]);
++            if (comptime fork_gas.hasAccessLists(hardfork)) {
++                if (db.evmc_access_account(addr) orelse false) {
++                    const surcharge: u64 = EvmType.AccessList.COLD_ACCOUNT_ACCESS_COST -| base_gas;
++                    if (!hasGas(ctx.gas_remaining, surcharge)) {
++                        @branchHint(.cold);
++                        state.exit = .out_of_gas;
++                        return exitCode(.out_of_gas);
++                    }
++                    ctx.gas_remaining -= @intCast(surcharge);
++                }
++            }
++            sp[0] = db.evmc_live_balance(addr).?;
++            return 0;
++        }
++
++        fn selfbalanceEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
++            const ctx: *JitContext = @ptrCast(@alignCast(raw));
++            if (comptime !hardfork.isAtLeast(.ISTANBUL)) return runOp(ctx, 0x47, true);
++            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
++            const frame = state.frame;
++            const db = frame.getDatabase();
++            if (!db.hasHost()) return runOp(ctx, 0x47, true);
++            const base_gas: u64 = static_gas[0x47];
++            if (!hasGas(ctx.gas_remaining, base_gas)) {
++                @branchHint(.cold);
++                state.exit = .out_of_gas;
++                return exitCode(.out_of_gas);
++            }
++            ctx.gas_remaining -= @intCast(base_gas);
++            const new_sp = ctx.stack_ptr - 1;
++            new_sp[0] = db.evmc_live_balance(frame.contract_address.bytes).?;
++            ctx.stack_ptr = new_sp;
++            return 0;
++        }
++
++        fn extcodesizeEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
++            const ctx: *JitContext = @ptrCast(@alignCast(raw));
++            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
++            const frame = state.frame;
++            const db = frame.getDatabase();
++            if (!db.hasHost()) return runOp(ctx, 0x3B, true);
++            const base_gas: u64 = static_gas[0x3B];
++            if (!hasGas(ctx.gas_remaining, base_gas)) {
++                @branchHint(.cold);
++                state.exit = .out_of_gas;
++                return exitCode(.out_of_gas);
++            }
++            ctx.gas_remaining -= @intCast(base_gas);
++            const sp = ctx.stack_ptr;
++            const addr = wordToAddrBytes(sp[0]);
++            if (comptime fork_gas.hasAccessLists(hardfork)) {
++                if (db.evmc_access_account(addr) orelse false) {
++                    const surcharge: u64 = EvmType.AccessList.COLD_ACCOUNT_ACCESS_COST -| base_gas;
++                    if (!hasGas(ctx.gas_remaining, surcharge)) {
++                        @branchHint(.cold);
++                        state.exit = .out_of_gas;
++                        return exitCode(.out_of_gas);
++                    }
++                    ctx.gas_remaining -= @intCast(surcharge);
++                }
++            }
++            sp[0] = db.evmc_get_code_size(addr).?;
++            return 0;
++        }
++
++        fn extcodehashEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
++            const ctx: *JitContext = @ptrCast(@alignCast(raw));
++            if (comptime !hardfork.isAtLeast(.CONSTANTINOPLE)) return runOp(ctx, 0x3F, true);
++            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
++            const frame = state.frame;
++            const db = frame.getDatabase();
++            if (!db.hasHost()) return runOp(ctx, 0x3F, true);
++            const base_gas: u64 = static_gas[0x3F];
++            if (!hasGas(ctx.gas_remaining, base_gas)) {
++                @branchHint(.cold);
++                state.exit = .out_of_gas;
++                return exitCode(.out_of_gas);
++            }
++            ctx.gas_remaining -= @intCast(base_gas);
++            const sp = ctx.stack_ptr;
++            const addr = wordToAddrBytes(sp[0]);
++            if (comptime fork_gas.hasAccessLists(hardfork)) {
++                if (db.evmc_access_account(addr) orelse false) {
++                    const surcharge: u64 = EvmType.AccessList.COLD_ACCOUNT_ACCESS_COST -| base_gas;
++                    if (!hasGas(ctx.gas_remaining, surcharge)) {
++                        @branchHint(.cold);
++                        state.exit = .out_of_gas;
++                        return exitCode(.out_of_gas);
++                    }
++                    ctx.gas_remaining -= @intCast(surcharge);
++                }
++            }
++            const h = db.evmc_get_code_hash(addr).?;
++            sp[0] = memory_mod.loadWordBigEndian(&h);
++            return 0;
++        }
++
+         const FastCallMemJit = struct {
+             in_end: usize,
+             out_end: usize,
+@@ -2069,6 +2302,18 @@
+             hash: *const [32]u8,
+         ) ?*const root.Program {
+             if (code.len > root.compiler.max_code_size) return null;
++            if (comptime !EvmType.jit_audit_enabled) {
++                if (self.cache) |*cache| {
++                    const limit = cache.config.max_compile_code_bytes;
++                    if (code.len < cache.config.min_code_bytes or (limit != 0 and code.len > limit)) return null;
++                    return cache.lookup(hash, code) catch |err| {
++                        self.stats.compile_failures += 1;
++                        log.warn("JIT compilation failed ({s}); interpreting", .{@errorName(err)});
++                        return null;
++                    };
++                }
++                if (!self.evmc_eager and !policy.admitsCodeLen(code.len)) return null;
++            }
+             const cache = self.ensureCache(allocator) orelse return null;
+             return cache.lookup(hash, code) catch |err| {
+                 self.stats.compile_failures += 1;

@@ -74,6 +74,30 @@ releases retained memory on cache replacement or destruction. The storage
 test exercises deeper recursion than the retained capacity and alternates
 successful and reverting child frames across Prague and Osaka.
 
+### Optional initialized frame reuse
+
+Pass `frame` to apply `frame.patch` after `workspace`. This experiment keeps
+up to eight initialized workspaces per saved cache, resets message state
+after writeback, and allocates the local database on first use. The native
+bridge uses direct hosted storage, balance and code queries. This mode
+does not change the default build. Compare it with `workspace` on the same
+revision, toolchain, real precompiles and optimization flags.
+
+From this directory, with two distinct shared library paths, run
+
+```bash
+zig test "$out/frame/src/evmc_workspace.zig"
+(cd "$out/frame" && zig build test-evmc -Dllvm-jit=false)
+zig build-exe test/frames.zig -O ReleaseSafe -lc -femit-bin="$out/frames"
+"$out/frames" "$workspace_lib" "$frame_lib"
+python3 test/compare.py "$tools" "$workspace_lib" "$frame_lib" --pairs 8
+```
+
+The Zig diagnostic compares results and host state across forks, checks
+native execution counts and exercises recursion, host changes and concurrent
+calls. Its per-frame times exclude node state management. Keep the full
+client replay and root checks separate before adopting the variant.
+
 ## Ownership and limits
 
 Each existing saved dispatch allocation owns 64 sets of four slots with
