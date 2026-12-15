@@ -72,3 +72,23 @@ chain continuity across both ranges, signed transaction disjointness, and
 every scored header and receipt record. A partial run fails. A passing
 record comparison still requires separate evidence of client dispatch,
 absence of fallback, profile provenance, matched cold starts and timing.
+
+### Linux host diagnostics
+
+Wrap the replay driver with the same sampler on both arms. Use a new report
+path for each run and keep the official timing boundaries inside the driver.
+
+```sh
+python3 scripts/replay_pressure.py stock-01.json ./run-stock.sh
+python3 scripts/replay_pressure.py guillotine-01.json ./run-guillotine.sh
+```
+
+The report contains host-wide Linux counters sampled at the start, roughly
+once a second, and at exit. The last line of stdout summarizes that interval.
+Inspect individual CPU busy percentages alongside I/O wait and steal, the
+physical NVMe devices’ throughput and mean operation latency, available
+memory, swap activity, and Linux pressure stall percentages where available.
+Do not add partition or RAID counters to physical drive totals. Other jobs
+also contribute to these counters. Repeat on an idle host before attributing
+a slowdown to a client. A failed driver still produces a diagnostic report
+and exits nonzero. Never use sampler wall time as the payload score.
