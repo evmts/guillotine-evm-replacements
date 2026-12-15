@@ -36,12 +36,26 @@ def checked_parity(stock, adapter):
             raise ValueError(f"parity mismatch in {name}")
 
 
-def checked_stats(stderr, runs):
+def checked_journal(stock, adapter):
+    expected = [f"slots_{width}_{mode}" for width in (1, 4, 7, 8, 9, 16, 31, 32, 33, 63, 64, 65, 128)
+                for mode in range(6)]
+    expected += [f"accounts_{width}_{mode}" for width in (1, 4, 8, 16, 32, 33, 64, 96)
+                 for mode in range(3)]
+    if len(stock) != len(expected) or len(adapter) != len(expected):
+        raise ValueError("expected 102 journal cases")
+    for name, left, right in zip(expected, stock, adapter):
+        if not left.startswith(f"PARITY {name} res=") or " tr=[" not in left or left != right:
+            raise ValueError(f"journal mismatch in {name}")
+
+
+def checked_stats(stderr, runs, journal=False):
     lines = [line.split(" ", 1)[1] for line in stderr.splitlines() if line.startswith("GUILLOTINE_RUN ")]
     if len(lines) != 1:
         raise ValueError("expected one engine receipt")
     stats = json.loads(lines[0])
     expected = (35 * runs, 33 * runs, 0) if runs else (55, 49, 17)
+    if journal:
+        expected = (1734, 492, 480)
     counts = (stats["frames"], stats["published"], stats["discarded"])
     if (counts != expected or stats["native"] + stats["interpreted"] != stats["frames"]
             or any(stats[k] for k in ("compile_failures", "failures", "unhashed", "contention"))):
@@ -85,19 +99,20 @@ def main():
         env = dict(os.environ, GUILLOTINE_EVMC=str(library),
                    BENCH_MODE="stock" if mode == "stock" else "guillotine")
         env.pop("GUILLOTINE_NO_KECCAK_CACHE", None)
-        flags = ["bench", str(runs)] if runs else ["parity"]
+        flags = ["bench", str(runs)] if runs else [label]
         result = subprocess.run([binaries[mode], *flags], env=env, capture_output=True, text=True, timeout=600)
         path = args.out / f"{label}-{mode}"
         path.with_suffix(".txt").write_text(result.stdout)
         path.with_suffix(".log").write_text(result.stderr)
         result.check_returncode()
         if mode == "adapter":
-            checked_stats(result.stderr, runs)
+            checked_stats(result.stderr, runs, journal=label == "journal")
         elif "GUILLOTINE_RUN " in result.stderr:
             raise ValueError("unexpected engine receipt in pristine stock run")
         return result.stdout.splitlines()
 
     checked_parity(run("stock", "parity"), run("adapter", "parity"))
+    checked_journal(run("stock", "journal"), run("adapter", "journal"))
     speeds = {name: [] for name in sorted(CASES)}
     for i in range(args.rounds):
         order = list(binaries)[::(-1)**i]

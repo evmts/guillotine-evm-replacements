@@ -1629,14 +1629,116 @@ fn run_realistic_benches(runs: u64) {
     }
 }
 
+fn run_journal_suite() {
+    // Revisit the same slots twice, changing and restoring each original
+    // value. Try a successful child and a reverting child under each of
+    // parent success, parent revert and stateless execution.
+    for width in [1u16, 4, 7, 8, 9, 16, 31, 32, 33, 63, 64, 65, 128] {
+        for mode in 0..6 {
+            let mut m = FxHashMap::default();
+            m.insert(
+                addr(0x1000),
+                mk_acct(10_000_000_000_000_000_000, vec![], 0, &[]),
+            );
+            let mut code = Vec::new();
+            let mut st = vec![];
+            for j in 0..width {
+                st.push((u64::from(j), u64::from(j) + 10));
+                push1(&mut code, if j % 2 == 0 { 0 } else { 5 });
+                push2(&mut code, j);
+                code.push(0x55);
+            }
+            for j in (0..width).rev() {
+                push2(&mut code, j);
+                code.extend_from_slice(&[0x54, 0x50]);
+                push2(&mut code, j + 10);
+                push2(&mut code, j);
+                code.push(0x55);
+            }
+            let mut parent = Vec::new();
+            if mode >= 3 {
+                code.extend_from_slice(&[0x60, 0, 0x60, 0, 0xfd]);
+            } else {
+                code.push(0);
+            }
+            for _ in 0..2 {
+                emit_call(&mut parent, 0x43, 1, 0, 0, 0, 0);
+                parent.push(0x50);
+            }
+            if mode % 3 == 1 {
+                parent.extend_from_slice(&[0x60, 0, 0x60, 0, 0xfd]);
+            } else {
+                parent.push(0);
+            }
+            m.insert(addr(0x42), mk_acct(5000, parent, 1, &[]));
+            m.insert(addr(0x43), mk_acct(5000, code, 1, &st));
+            run_one(
+                &format!("slots_{width}_{mode}"),
+                m,
+                TxKind::Call(addr(0x42)),
+                0,
+                vec![],
+                15_000_000,
+                mode % 3 == 2,
+            );
+        }
+    }
+    // Cross the inline account and code-cache capacities. Touch children
+    // first in ascending order with value, then in reverse order without.
+    for width in [1u16, 4, 8, 16, 32, 33, 64, 96] {
+        for mode in 0..3 {
+            let mut m = FxHashMap::default();
+            m.insert(
+                addr(0x1000),
+                mk_acct(10_000_000_000_000_000_000, vec![], 0, &[]),
+            );
+            let mut parent = Vec::new();
+            for j in 0..width {
+                let mut child = vec![0x60, u8::try_from(j + 1).unwrap(), 0x60, 0, 0x55];
+                if j % 3 == 0 {
+                    child.extend_from_slice(&[0x60, 0, 0x60, 0, 0xfd]);
+                } else {
+                    child.push(0);
+                }
+                m.insert(
+                    addr(u64::from(j + 0x100)),
+                    mk_acct(100, child, 1, &[(0, 42)]),
+                );
+                emit_call(&mut parent, j + 0x100, 2, 0, 0, 0, 0);
+                parent.push(0x50);
+            }
+            for j in (0..width).rev() {
+                emit_call(&mut parent, j + 0x100, 0, 0, 0, 0, 0);
+                parent.push(0x50);
+            }
+            if mode == 1 {
+                parent.extend_from_slice(&[0x60, 0, 0x60, 0, 0xfd]);
+            } else {
+                parent.push(0);
+            }
+            m.insert(addr(0x42), mk_acct(5000, parent, 1, &[]));
+            run_one(
+                &format!("accounts_{width}_{mode}"),
+                m,
+                TxKind::Call(addr(0x42)),
+                0,
+                vec![],
+                15_000_000,
+                mode == 2,
+            );
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("parity") => run_parity_suite(),
+        Some("journal") => run_journal_suite(),
         Some("bench") => {
             let runs: u64 = args.get(2).unwrap().parse().unwrap();
             run_realistic_benches(runs);
         }
-        _ => panic!("usage: parity | bench <N>"),
+        _ => panic!("usage: parity | journal | bench <N>"),
     }
 }

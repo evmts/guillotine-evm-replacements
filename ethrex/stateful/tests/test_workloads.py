@@ -22,6 +22,24 @@ class WorkloadChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(stock, [stock[0], stock[1].replace("other", entry + ";other"), *stock[2:]])
 
+    def test_journal_matrix_and_counts(self):
+        lines = [f"PARITY slots_{n}_{i} res=OK tr=[]"
+                 for n in (1, 4, 7, 8, 9, 16, 31, 32, 33, 63, 64, 65, 128) for i in range(6)]
+        lines += [f"PARITY accounts_{n}_{i} res=OK tr=[]"
+                  for n in (1, 4, 8, 16, 32, 33, 64, 96) for i in range(3)]
+        check = runner["checked_journal"]
+        check(lines, lines)
+        for bad in (lines[:-1], lines[::-1], lines[:1] + lines[:-1]):
+            with self.assertRaises(ValueError):
+                check(bad, bad)
+        with self.assertRaises(ValueError):
+            check(lines, [lines[0].replace("OK", "bad"), *lines[1:]])
+        stats = dict(native=18, interpreted=1716, frames=1734, published=492, discarded=480,
+                     compile_failures=0, failures=0, unhashed=0, contention=0)
+        runner["checked_stats"]("GUILLOTINE_RUN " + json.dumps(stats), 0, journal=True)
+        with self.assertRaises(ValueError):
+            runner["checked_stats"]("GUILLOTINE_RUN " + json.dumps(stats), 0)
+
     def test_engine_receipt(self):
         stats = dict(native=2, interpreted=33, frames=35, published=33, discarded=0,
                      compile_failures=0, failures=0, unhashed=0, contention=0)

@@ -88,6 +88,12 @@ adapter may cache a read of absent address 0x99. The check permits that
 specific empty, unmodified cache entry and compares the full transition list.
 The raw logs retain both snapshots.
 
+Before timing, another 102 cases compare the complete journal results byte
+for byte. These exercise repeated writes and restores across 1–128 slots,
+and forward and reverse calls to 1–96 child accounts. They cover child and
+parent reverts, value transfer, and stateless execution. The adapter must
+account for all 1,734 frames, 492 published writes and 480 discarded writes.
+
 The runner alternates stock and replacement order for six pairs. Each process
 uses fresh in-memory state per workload, then runs 10,000 consecutive transactions
 including the first execution. Each pair must agree on gas, refund, log count,
