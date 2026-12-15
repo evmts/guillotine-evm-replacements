@@ -1,5 +1,6 @@
 package org.hyperledger.besu.evm;
 
+import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.*;
@@ -18,15 +19,20 @@ import static org.hyperledger.besu.evm.frame.ExceptionalHaltReason.*;
 final class FullHost {
   static { System.load(System.getenv("BESU_JNI")); }
   static native long[] processStats();
-  private native byte[] executePacked(byte[] code, byte[] largeInput, int inlineInputLen,
+  private native long executeFast(long gas, long packedMeta);
+  private native byte[] takeLargeOutput();
+  private native byte[] executePacked(byte[] largeCode, int inlineCodeLen,
+      byte[] largeInput, int inlineInputLen,
       ByteBuffer arena, int txLen, int rev, int depth,
       boolean readonly, long gas, long[] detailedFields);
 
-  private static final int IO_CAP = 8192;
+  private static final int IO_CAP = 32768;
   private static final int WB_CAP = 8192;
   private static final int TX_INIT_CAP = 4096;
   private static final int INLINE_EXEC_IN_CAP = 4096;
-  private static final int INLINE_OUT_CAP = 512;
+  private static final int INLINE_CODE_CAP = 24576;
+  private static final int INLINE_OUT_CAP = 16384;
+  private static final int CHILD_INLINE_OUT_CAP = 512;
   private static final byte[] EMPTY = {};
   private static final byte[] ZERO64 = new byte[64];
 
@@ -36,6 +42,7 @@ final class FullHost {
     final ByteBuffer wb;
     final ByteBuffer tx;
     final byte[] word32 = new byte[32];
+    boolean arenaBound;
 
     Scratch(int txCapacity) {
       arena = ByteBuffer.allocateDirect(Math.addExact(IO_CAP + WB_CAP, txCapacity));
@@ -199,8 +206,9 @@ final class FullHost {
 
   void run() {
     if (f.getState() != State.CODE_EXECUTING || f.getPC() != 0 || f.memoryByteSize() != 0 ||
-        f.getMaxStackSize() != 1024 || tracer.tracesOperations())
-      throw new IllegalStateException("Unsupported frame entry or operation tracer");
+        f.getMaxStackSize() != 1024 || tracer.tracesOperations()) {
+      throwUnsupportedEntry();
+    }
     ByteBuffer io = scratch.io;
     io.put(20, bytes(f.getSenderAddress()), 0, 20);
     io.put(40, bytes(f.getContractAddress()), 0, 20);
@@ -208,28 +216,105 @@ final class FullHost {
 
     Bytes inputBytes = f.getInputData();
     int inSize = inputBytes.size();
+    Bytes codeBytes = f.getCode().getBytes();
+    int codeLen = codeBytes.size();
+    int depth = f.getDepth();
+
+    if (Totals.timed && inSize <= INLINE_EXEC_IN_CAP && codeLen <= INLINE_CODE_CAP
+        && (depth > 0 || scratch.arenaBound)) {
+      int txLen = depth == 0 ? writeTx(scratch.tx) : 224;
+      if (txLen == 224) {
+        if (inSize > 0) io.put(92, exact(inputBytes), 0, inSize);
+        if (codeLen > 0) io.put(92 + inSize, exact(codeBytes), 0, codeLen);
+        long gas = f.getRemainingGas();
+        long meta = (codeLen & 0xffffL)
+            | ((inSize & 0xffffL) << 16)
+            | ((evmcRev & 0xffL) << 32)
+            | ((depth & 0xfffL) << 40)
+            | (f.isStatic() ? (1L << 52) : 0L);
+        long res = executeFast(gas, meta);
+        Reference.reachabilityFence(scratch.arena);
+        counts.evmcFrames++;
+        int status = (byte) res;
+        int wbPending = (int) ((res >>> 8) & 0xffL);
+        int outLen = (int) (res >>> 24);
+        long left = io.getLong(0);
+        long refund = (res & (1L << 16)) != 0 ? io.getLong(8) : 0L;
+        long cacheState = (res & (1L << 18)) != 0 ? -1L : ((res >>> 19) & 3L);
+        byte[] largeOutput = (res & (1L << 17)) != 0 ? takeLargeOutput() : null;
+        if (wbPending > 0) applyWriteback(wbPending);
+        if (cacheState < 0) throw new IllegalStateException("Keccak cache disabled");
+        if (depth == 0) counts.cacheState = cacheState;
+        if (status == 0 && left >= 0 && left <= gas && outLen >= 0) {
+          Bytes data;
+          if (outLen == 0) {
+            data = Bytes.EMPTY;
+          } else if (largeOutput != null) {
+            data = Bytes.wrap(largeOutput);
+          } else {
+            byte[] inlineOut = new byte[outLen];
+            io.get(16, inlineOut, 0, outLen);
+            data = Bytes.wrap(inlineOut);
+          }
+          f.setGasRemaining(left);
+          f.setOutputData(data);
+          if (refund != 0) f.incrementGasRefund(refund);
+          f.setState(State.CODE_SUCCESS);
+          return;
+        }
+        finishNonSuccess(status, left, refund, gas, outLen, largeOutput, 16);
+        return;
+      }
+      runSlow(inputBytes, inSize, codeBytes, codeLen, depth, txLen);
+      return;
+    }
+    int txLen = depth == 0 ? writeTx(scratch.tx) : -1;
+    runSlow(inputBytes, inSize, codeBytes, codeLen, depth, txLen);
+  }
+
+  private static void throwUnsupportedEntry() {
+    throw new IllegalStateException("Unsupported frame entry or operation tracer");
+  }
+
+  private void runSlow(Bytes inputBytes, int inSize, Bytes codeBytes, int codeLen, int depth, int txLen) {
+    ByteBuffer io = scratch.io;
     byte[] largeInput = null;
     int inlineInputLen;
+    int inlineInOff;
     if (inSize == 0) {
       inlineInputLen = 0;
+      inlineInOff = 0;
     } else if (inSize <= INLINE_EXEC_IN_CAP) {
       io.put(92, exact(inputBytes), 0, inSize);
       inlineInputLen = inSize;
+      inlineInOff = inSize;
     } else {
       largeInput = exact(inputBytes);
       inlineInputLen = -1;
+      inlineInOff = 0;
     }
 
-    int depth = f.getDepth();
-    int txLen = depth == 0 ? writeTx(scratch.tx) : -1;
-    long[] detailedFields = (!Totals.timed && depth == 0) ? new long[21] : null;
-    long gas = f.getRemainingGas();
-    Bytes codeBytes = f.getCode().getBytes();
-    byte[] largeOutput = executePacked(
-        codeBytes.isEmpty() ? null : exact(codeBytes),
-        largeInput, inlineInputLen,
-        depth == 0 ? scratch.arena : null, txLen, evmcRev, depth, f.isStatic(), gas, detailedFields);
+    byte[] largeCode = null;
+    int inlineCodeLen;
+    if (codeLen == 0) {
+      inlineCodeLen = 0;
+    } else if (codeLen <= INLINE_CODE_CAP) {
+      io.put(92 + inlineInOff, exact(codeBytes), 0, codeLen);
+      inlineCodeLen = codeLen;
+    } else {
+      largeCode = exact(codeBytes);
+      inlineCodeLen = -1;
+    }
 
+    long gas = f.getRemainingGas();
+    long[] detailedFields = (!Totals.timed && depth == 0) ? new long[21] : null;
+    ByteBuffer arenaArg = (depth == 0 && !scratch.arenaBound) ? scratch.arena : null;
+    byte[] largeOutput = executePacked(
+        largeCode, inlineCodeLen,
+        largeInput, inlineInputLen,
+        arenaArg, txLen, evmcRev, depth, f.isStatic(), gas, detailedFields);
+    Reference.reachabilityFence(scratch.arena);
+    if (depth == 0) scratch.arenaBound = true;
     counts.evmcFrames++;
     int status = (int) io.getLong(0);
     long left = io.getLong(8);
@@ -238,13 +323,6 @@ final class FullHost {
     long cacheState = io.getLong(32);
     int outLen = (int) io.getLong(40);
     int wbPending = (int) io.getLong(48);
-
-    if (wbPending > 0) {
-      applyWriteback(wbPending);
-    }
-
-    if (cacheState < 0) throw new IllegalStateException("Keccak cache disabled");
-    if (depth == 0) counts.cacheState = cacheState;
     if (detailedFields != null) {
       counts.tiers = Arrays.copyOfRange(detailedFields, 5, 11);
       counts.writeback = Arrays.copyOfRange(detailedFields, 11, 21);
@@ -254,9 +332,10 @@ final class FullHost {
       counts.maxStack = Math.max(counts.maxStack, stackPtr);
       counts.maxDepth = Math.max(counts.maxDepth, depth);
     }
-    if (left < 0 || left > gas || (status != 0 && refund != 0) || outLen < 0)
-      throw new IllegalStateException("Invalid EVMC settlement status=" + status + " left=" + left + " refund=" + refund);
-    if (status == 0 || status == 2) {
+    if (wbPending > 0) applyWriteback(wbPending);
+    if (cacheState < 0) throw new IllegalStateException("Keccak cache disabled");
+    if (depth == 0) counts.cacheState = cacheState;
+    if (status == 0 && left >= 0 && left <= gas && outLen >= 0) {
       Bytes data;
       if (outLen == 0) {
         data = Bytes.EMPTY;
@@ -267,11 +346,34 @@ final class FullHost {
         io.get(56, inlineOut, 0, outLen);
         data = Bytes.wrap(inlineOut);
       }
-      f.decrementRemainingGas(gas - left);
+      f.setGasRemaining(left);
       f.setOutputData(data);
-      if (status == 2) f.setRevertReason(data);
-      else f.incrementGasRefund(refund);
-      f.setState(status == 0 ? State.CODE_SUCCESS : State.REVERT);
+      if (refund != 0) f.incrementGasRefund(refund);
+      f.setState(State.CODE_SUCCESS);
+      return;
+    }
+    finishNonSuccess(status, left, refund, gas, outLen, largeOutput, 56);
+  }
+
+  private void finishNonSuccess(int status, long left, long refund, long gas, int outLen,
+      byte[] largeOutput, int inlineOutOff) {
+    if (left < 0 || left > gas || (status != 0 && refund != 0) || outLen < 0)
+      throw new IllegalStateException("Invalid EVMC settlement status=" + status + " left=" + left + " refund=" + refund);
+    if (status == 2) {
+      Bytes data;
+      if (outLen == 0) {
+        data = Bytes.EMPTY;
+      } else if (largeOutput != null) {
+        data = Bytes.wrap(largeOutput);
+      } else {
+        byte[] inlineOut = new byte[outLen];
+        scratch.io.get(inlineOutOff, inlineOut, 0, outLen);
+        data = Bytes.wrap(inlineOut);
+      }
+      f.setGasRemaining(left);
+      f.setOutputData(data);
+      f.setRevertReason(data);
+      f.setState(State.REVERT);
       return;
     }
     ExceptionalHaltReason reason = switch (status) {
@@ -555,7 +657,7 @@ final class FullHost {
     io.putLong(4, child.getRemainingGas());
     io.put(12, bytes(childRecipient), 0, 20);
     io.putInt(32, output.length);
-    if (output.length <= INLINE_OUT_CAP) {
+    if (output.length <= CHILD_INLINE_OUT_CAP) {
       if (output.length > 0) io.put(36, output, 0, output.length);
       return null;
     }

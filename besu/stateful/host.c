@@ -21,16 +21,34 @@ static uint64_t (*memory_limit)(void);
 
 #include "worker.h"
 
-#define BESU_IO_MIN_CAP 8192
+#define BESU_IO_MIN_CAP 32768
 #define BESU_WB_MIN_CAP 8192
 #define BESU_INLINE_INPUT 512
 #define BESU_INLINE_EXEC_IN 4096
+#define BESU_INLINE_CODE 24576
 #define BESU_INLINE_CHILD_IN 4096
 #define BESU_INLINE_LOG_DATA 4096
-#define BESU_INLINE_OUT 512
+#define BESU_INLINE_OUT 16384
+#define BESU_CHILD_INLINE_OUT 512
 #define BESU_CODE_SLAB_CAP 24576
 #define BESU_CODE_SLAB_DEPTH 16
 #define BESU_VM_POOL_MAX 256
+
+#define BESU_FAST_CODE_MASK 0xffffULL
+#define BESU_FAST_IN_SHIFT 16
+#define BESU_FAST_IN_MASK 0xffffULL
+#define BESU_FAST_REV_SHIFT 32
+#define BESU_FAST_REV_MASK 0xffULL
+#define BESU_FAST_DEPTH_SHIFT 40
+#define BESU_FAST_DEPTH_MASK 0xfffULL
+#define BESU_FAST_READONLY_BIT (1ULL << 52)
+
+#define BESU_RES_WB_SHIFT 8
+#define BESU_RES_REFUND_BIT (1ULL << 16)
+#define BESU_RES_LARGE_OUT_BIT (1ULL << 17)
+#define BESU_RES_CACHE_ERR_BIT (1ULL << 18)
+#define BESU_RES_CACHE_SHIFT 19
+#define BESU_RES_OUTLEN_SHIFT 24
 
 typedef evmc_address A;
 typedef evmc_bytes32 W;
@@ -52,7 +70,7 @@ typedef struct evmc_host_context {
     size_t hint_len;
     uint8_t hint_code23[23];
     uint8_t hint_state;
-    uint8_t call_out[BESU_INLINE_OUT];
+    uint8_t call_out[BESU_CHILD_INLINE_OUT];
 } H;
 
 typedef struct {
@@ -345,7 +363,7 @@ static R child(H *h, const M *m) {
     r.gas_left = gas_left;
     if (out_len > 0) {
         if (!large_out) {
-            if ((size_t)out_len > BESU_INLINE_OUT) {
+            if ((size_t)out_len > BESU_CHILD_INLINE_OUT) {
                 fail(h, "child inline overflow");
                 r.status_code = EVMC_INTERNAL_ERROR;
                 goto done_out;
@@ -456,29 +474,40 @@ static void wb_delta(const WB *after, const WB *before, jlong *out) {
 typedef struct {
     uint8_t *slabs[BESU_CODE_SLAB_DEPTH];
     int in_use;
+    uint8_t *large_out;
+    size_t large_out_len;
 } CodeSlabPool;
 static pthread_key_t slab_key;
+static _Thread_local CodeSlabPool *tls_slab_pool;
 static void free_code_slabs(void *p) {
     CodeSlabPool *pool = p;
     if (!pool) return;
     for (int i = 0; i < BESU_CODE_SLAB_DEPTH; i++) free(pool->slabs[i]);
+    free(pool->large_out);
     free(pool);
 }
-static uint8_t *borrow_code_slab(size_t n, int *from_pool) {
-    if (n <= BESU_CODE_SLAB_CAP) {
-        CodeSlabPool *pool = pthread_getspecific(slab_key);
-        if (!pool) {
-            pool = calloc(1, sizeof *pool);
-            if (!pool || pthread_setspecific(slab_key, pool)) abort();
-        }
-        if (pool->in_use < BESU_CODE_SLAB_DEPTH) {
+static inline CodeSlabPool *thread_slab_pool(void) {
+    CodeSlabPool *pool = tls_slab_pool;
+    if (__builtin_expect(!pool, 0)) {
+        pool = calloc(1, sizeof *pool);
+        if (!pool || pthread_setspecific(slab_key, pool)) abort();
+        tls_slab_pool = pool;
+    }
+    return pool;
+}
+static inline uint8_t *borrow_code_slab(size_t n, int *from_pool) {
+    if (__builtin_expect(n <= BESU_CODE_SLAB_CAP, 1)) {
+        CodeSlabPool *pool = thread_slab_pool();
+        if (__builtin_expect(pool->in_use < BESU_CODE_SLAB_DEPTH, 1)) {
             int idx = pool->in_use++;
-            if (!pool->slabs[idx]) {
-                pool->slabs[idx] = malloc(BESU_CODE_SLAB_CAP);
-                if (!pool->slabs[idx]) abort();
+            uint8_t *slab = pool->slabs[idx];
+            if (__builtin_expect(!slab, 0)) {
+                slab = malloc(BESU_CODE_SLAB_CAP);
+                if (!slab) abort();
+                pool->slabs[idx] = slab;
             }
             *from_pool = 1;
-            return pool->slabs[idx];
+            return slab;
         }
     }
     *from_pool = 0;
@@ -486,10 +515,10 @@ static uint8_t *borrow_code_slab(size_t n, int *from_pool) {
     if (!buf) abort();
     return buf;
 }
-static void return_code_slab(uint8_t *buf, int from_pool) {
+static inline void return_code_slab(uint8_t *buf, int from_pool) {
     if (!buf) return;
-    if (from_pool) {
-        CodeSlabPool *pool = pthread_getspecific(slab_key);
+    if (__builtin_expect(from_pool, 1)) {
+        CodeSlabPool *pool = tls_slab_pool;
         if (!pool || pool->in_use <= 0) abort();
         pool->in_use--;
     } else {
@@ -507,9 +536,14 @@ static WB wb_base;
 static int tuned;
 static int osaka_only;
 static pthread_mutex_t vm_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct evmc_vm *hot_vm;
 static struct evmc_vm *vm_pool[BESU_VM_POOL_MAX];
 static size_t vm_pool_len;
 static _Thread_local struct evmc_vm *active_vm;
+static _Thread_local uint8_t *tls_arena;
+static _Thread_local size_t tls_arena_cap;
+static _Thread_local int tls_cache_state;
+static _Thread_local uint64_t tls_root_calls;
 static _Thread_local uint8_t *active_io;
 static _Thread_local uint8_t *active_wb;
 static _Thread_local unsigned char *active_tx;
@@ -605,8 +639,9 @@ static void *cold_vm_thread(void *arg) {
     return create_verified_vm();
 }
 
-static struct evmc_vm *checkout_vm(void) {
-    struct evmc_vm *vm = NULL;
+static inline struct evmc_vm *checkout_vm(void) {
+    struct evmc_vm *vm = __atomic_exchange_n(&hot_vm, NULL, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(vm != NULL, 1)) return vm;
     if (pthread_mutex_lock(&vm_pool_mu)) abort();
     if (vm_pool_len > 0) vm = vm_pool[--vm_pool_len];
     if (pthread_mutex_unlock(&vm_pool_mu)) abort();
@@ -622,8 +657,14 @@ static struct evmc_vm *checkout_vm(void) {
     return (struct evmc_vm *)created;
 }
 
-static void checkin_vm(struct evmc_vm *vm) {
+static inline void checkin_vm(struct evmc_vm *vm) {
     if (!vm) return;
+    struct evmc_vm *expected = NULL;
+    if (__builtin_expect(
+            __atomic_compare_exchange_n(&hot_vm, &expected, vm, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED),
+            1)) {
+        return;
+    }
     if (pthread_mutex_lock(&vm_pool_mu)) abort();
     if (vm_pool_len < BESU_VM_POOL_MAX) {
         vm_pool[vm_pool_len++] = vm;
@@ -635,6 +676,8 @@ static void checkin_vm(struct evmc_vm *vm) {
 
 static void __attribute__((destructor)) destroy_vm_pool(void) {
     if (!worker_library) return;
+    struct evmc_vm *hvm = __atomic_exchange_n(&hot_vm, NULL, __ATOMIC_ACQUIRE);
+    if (hvm) hvm->destroy(hvm);
     if (pthread_mutex_lock(&vm_pool_mu)) return;
     size_t n = vm_pool_len;
     struct evmc_vm *local[BESU_VM_POOL_MAX];
@@ -644,8 +687,165 @@ static void __attribute__((destructor)) destroy_vm_pool(void) {
     for (size_t i = 0; i < n; i++) local[i]->destroy(local[i]);
 }
 
+static inline int sample_timed_cache_state(void) {
+    int cs = tls_cache_state;
+    uint64_t rc = tls_root_calls++;
+    if (__builtin_expect(cs < 2 && (rc < 4 || (rc & 1023u) == 0), 0)) {
+        cs = cache_state();
+        if (cs >= 0) tls_cache_state = cs;
+    }
+    return cs;
+}
+
+static inline void release_root_state(void) {
+    struct evmc_vm *done_vm = active_vm;
+    active_vm = NULL;
+    active_io = NULL;
+    active_wb = NULL;
+    active_tx = NULL;
+    active_tx_len = 0;
+    checkin_vm(done_vm);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(JNIEnv *e, jobject obj) {
+    (void)obj;
+    CodeSlabPool *pool = tls_slab_pool;
+    if (!pool || !pool->large_out || !pool->large_out_len) abort();
+    uint8_t *buf = pool->large_out;
+    size_t len = pool->large_out_len;
+    pool->large_out = NULL;
+    pool->large_out_len = 0;
+    jbyteArray out = array(e, buf, len);
+    free(buf);
+    if (!out) abort();
+    return out;
+}
+
+JNIEXPORT jlong JNICALL Java_org_hyperledger_besu_evm_FullHost_executeFast(
+    JNIEnv *e, jobject obj, jlong gas, jlong packedMeta) {
+    if (__builtin_expect(!__atomic_load_n(&vm_init_done, __ATOMIC_ACQUIRE), 0)) {
+        pthread_once(&once, init_vm);
+    }
+    init_jni_ids(e, obj);
+    uint64_t meta = (uint64_t)packedMeta;
+    size_t code_n = (size_t)(meta & BESU_FAST_CODE_MASK);
+    size_t in_n = (size_t)((meta >> BESU_FAST_IN_SHIFT) & BESU_FAST_IN_MASK);
+    int rev = (int)((meta >> BESU_FAST_REV_SHIFT) & BESU_FAST_REV_MASK);
+    int depth = (int)((meta >> BESU_FAST_DEPTH_SHIFT) & BESU_FAST_DEPTH_MASK);
+    int readonly = (meta & BESU_FAST_READONLY_BIT) != 0;
+
+    if (__builtin_expect(osaka_only ? (rev != EVMC_OSAKA) : (rev < EVMC_CANCUN || rev > EVMC_OSAKA), 0)) abort();
+    if (__builtin_expect(depth < 0 || depth > 1024 || in_n > BESU_INLINE_EXEC_IN || code_n > BESU_INLINE_CODE, 0))
+        abort();
+
+    uint8_t *io;
+    uint8_t *wb;
+    unsigned char *ctx;
+    size_t ctx_len;
+    if (depth == 0) {
+        if (__builtin_expect(!tls_arena || tls_arena_cap < BESU_IO_MIN_CAP + BESU_WB_MIN_CAP + 224 || active_vm != NULL, 0))
+            abort();
+        io = tls_arena;
+        wb = io + BESU_IO_MIN_CAP;
+        ctx = wb + BESU_WB_MIN_CAP;
+        ctx_len = 224;
+        active_io = io;
+        active_wb = wb;
+        active_tx = ctx;
+        active_tx_len = ctx_len;
+        active_vm = checkout_vm();
+    } else {
+        if (__builtin_expect(!active_vm || !active_io || !active_wb || !active_tx || active_tx_len < 224, 0))
+            abort();
+        io = active_io;
+        wb = active_wb;
+        ctx = active_tx;
+        ctx_len = active_tx_len;
+    }
+
+    H h = {
+        .env = e,
+        .host = obj,
+        .io = io,
+        .wb = wb,
+        .context = ctx,
+        .context_len = ctx_len,
+    };
+    struct evmc_vm *vm = active_vm;
+
+    M m = {.kind = EVMC_CALL, .flags = readonly ? EVMC_STATIC : 0, .gas = gas, .depth = depth};
+    memcpy(&m.recipient, io, 20);
+    memcpy(&m.sender, io + 20, 20);
+    memcpy(&m.code_address, io + 40, 20);
+    memcpy(&m.value, io + 60, 32);
+
+    uint8_t input_stack[BESU_INLINE_INPUT];
+    uint8_t *input_heap = NULL;
+    if (__builtin_expect(in_n > 0, 0)) {
+        m.input_size = in_n;
+        uint8_t *dst = in_n <= BESU_INLINE_INPUT ? input_stack : (input_heap = malloc(in_n));
+        if (!dst) abort();
+        memcpy(dst, io + 92, in_n);
+        m.input_data = dst;
+    }
+
+    int code_from_pool = 0;
+    uint8_t *c = NULL;
+    if (__builtin_expect(code_n > 0, 1)) {
+        c = borrow_code_slab(code_n, &code_from_pool);
+        memcpy(c, io + 92 + in_n, code_n);
+    }
+
+    R r = vm->execute(vm, &host, &h, (enum evmc_revision)rev, &m, c, code_n);
+
+    return_code_slab(c, code_from_pool);
+    if (__builtin_expect(input_heap != NULL, 0)) free(input_heap);
+
+    if (__builtin_expect(h.error != NULL, 0)) {
+        if (r.release) r.release(&r);
+        if (depth == 0) release_root_state();
+        (*e)->Throw(e, h.error);
+        return 0;
+    }
+
+    int64_t f_left = r.gas_left;
+    int64_t f_refund = r.gas_refund;
+    int cs = depth == 0 ? sample_timed_cache_state() : 0;
+    int wb_pending = h.wb_pending;
+    h.wb_pending = 0;
+
+    memcpy(io, &f_left, 8);
+    if (__builtin_expect(f_refund != 0, 0)) memcpy(io + 8, &f_refund, 8);
+
+    uint64_t res = ((uint64_t)(uint8_t)r.status_code)
+                 | ((uint64_t)(uint8_t)wb_pending << BESU_RES_WB_SHIFT)
+                 | (f_refund != 0 ? BESU_RES_REFUND_BIT : 0ULL)
+                 | (cs < 0 ? BESU_RES_CACHE_ERR_BIT : ((uint64_t)(cs & 3) << BESU_RES_CACHE_SHIFT))
+                 | ((uint64_t)(uint32_t)r.output_size << BESU_RES_OUTLEN_SHIFT);
+
+    if (r.output_size > 0) {
+        if (__builtin_expect(r.output_size <= BESU_INLINE_OUT, 1)) {
+            memcpy(io + 16, r.output_data, r.output_size);
+        } else {
+            if (r.output_size > INT32_MAX) abort();
+            CodeSlabPool *pool = thread_slab_pool();
+            if (pool->large_out) abort();
+            uint8_t *copy = malloc(r.output_size);
+            if (!copy) abort();
+            memcpy(copy, r.output_data, r.output_size);
+            pool->large_out = copy;
+            pool->large_out_len = r.output_size;
+            res |= BESU_RES_LARGE_OUT_BIT;
+        }
+    }
+    if (r.release) r.release(&r);
+    if (depth == 0) release_root_state();
+    return (jlong)res;
+}
+
 JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacked(
-    JNIEnv *e, jobject obj, jbyteArray code, jbyteArray largeInput, jint inlineInputLen,
+    JNIEnv *e, jobject obj, jbyteArray largeCode, jint inlineCodeLen,
+    jbyteArray largeInput, jint inlineInputLen,
     jobject arena, jint txLen, jint rev, jint depth,
     jboolean readonly, jlong gas, jlongArray detailedFields) {
     if (__builtin_expect(!__atomic_load_n(&vm_init_done, __ATOMIC_ACQUIRE), 0)) {
@@ -660,11 +860,18 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
     unsigned char *ctx;
     size_t ctx_len;
     if (depth == 0) {
-        if (!arena || txLen < 224 || (txLen - 224) % 32) abort();
-        io = (uint8_t *)(*e)->GetDirectBufferAddress(e, arena);
-        jlong capacity = (*e)->GetDirectBufferCapacity(e, arena);
-        if (!io || capacity < (jlong)txLen + BESU_IO_MIN_CAP + BESU_WB_MIN_CAP)
-            abort();
+        if (txLen < 224 || (txLen - 224) % 32) abort();
+        size_t required = (size_t)txLen + BESU_IO_MIN_CAP + BESU_WB_MIN_CAP;
+        if (arena) {
+            io = (uint8_t *)(*e)->GetDirectBufferAddress(e, arena);
+            jlong capacity = (*e)->GetDirectBufferCapacity(e, arena);
+            if (!io || capacity < (jlong)required) abort();
+            tls_arena = io;
+            tls_arena_cap = (size_t)capacity;
+        } else {
+            if (!tls_arena || tls_arena_cap < required) abort();
+            io = tls_arena;
+        }
         wb = io + BESU_IO_MIN_CAP;
         ctx = wb + BESU_WB_MIN_CAP;
         ctx_len = (size_t)txLen;
@@ -700,9 +907,11 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
 
     uint8_t input_stack[BESU_INLINE_INPUT];
     uint8_t *input_heap = NULL;
+    size_t inline_in_off = 0;
     if (inlineInputLen >= 0) {
         size_t in_n = (size_t)inlineInputLen;
         if (in_n > BESU_INLINE_EXEC_IN) abort();
+        inline_in_off = in_n;
         m.input_size = in_n;
         if (in_n > 0) {
             uint8_t *dst = in_n <= BESU_INLINE_INPUT ? input_stack : (input_heap = malloc(in_n));
@@ -722,13 +931,23 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
         }
     }
 
-    size_t n = code ? (size_t)(*e)->GetArrayLength(e, code) : 0;
+    size_t n = 0;
     int code_from_pool = 0;
     uint8_t *c = NULL;
-    if (n > 0) {
-        c = borrow_code_slab(n, &code_from_pool);
-        (*e)->GetByteArrayRegion(e, code, 0, (jsize)n, (jbyte *)c);
-        if ((*e)->ExceptionCheck(e)) abort();
+    if (inlineCodeLen >= 0) {
+        n = (size_t)inlineCodeLen;
+        if (n > BESU_INLINE_CODE) abort();
+        if (n > 0) {
+            c = borrow_code_slab(n, &code_from_pool);
+            memcpy(c, io + 92 + inline_in_off, n);
+        }
+    } else if (largeCode != NULL) {
+        n = (size_t)(*e)->GetArrayLength(e, largeCode);
+        if (n > 0) {
+            c = borrow_code_slab(n, &code_from_pool);
+            (*e)->GetByteArrayRegion(e, largeCode, 0, (jsize)n, (jbyte *)c);
+            if ((*e)->ExceptionCheck(e)) abort();
+        }
     }
 
     // Besu's creation processor validates/deposits output once. Run initcode
@@ -742,20 +961,12 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
     R r = vm->execute(vm, &host, &h, (enum evmc_revision)rev, &m, c, n);
 
     return_code_slab(c, code_from_pool);
-    free(input_heap);
+    if (__builtin_expect(input_heap != NULL, 0)) free(input_heap);
 
     jbyteArray out = NULL;
     if (h.error) {
         if (r.release) r.release(&r);
-        if (depth == 0) {
-            struct evmc_vm *done_vm = active_vm;
-            active_vm = NULL;
-            active_io = NULL;
-            active_wb = NULL;
-            active_tx = NULL;
-            active_tx_len = 0;
-            checkin_vm(done_vm);
-        }
+        if (depth == 0) release_root_state();
         (*e)->Throw(e, h.error);
         return NULL;
     }
@@ -764,7 +975,18 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
     int64_t f1 = r.gas_left;
     int64_t f2 = r.gas_refund;
     int64_t f3 = (int64_t)(uintptr_t)&h;
-    int64_t f4 = (depth == 0 ? cache_state() : 0);
+    int64_t f4;
+    if (depth == 0) {
+        if (detailed) {
+            int cs = cache_state();
+            if (cs >= 0 && cs > tls_cache_state) tls_cache_state = cs;
+            f4 = cs;
+        } else {
+            f4 = sample_timed_cache_state();
+        }
+    } else {
+        f4 = 0;
+    }
     int64_t f5 = (int64_t)r.output_size;
     int64_t f6 = (int64_t)h.wb_pending;
     h.wb_pending = 0;
@@ -797,14 +1019,6 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacke
     }
     if (r.release) r.release(&r);
 
-    if (depth == 0) {
-        struct evmc_vm *done_vm = active_vm;
-        active_vm = NULL;
-        active_io = NULL;
-        active_wb = NULL;
-        active_tx = NULL;
-        active_tx_len = 0;
-        checkin_vm(done_vm);
-    }
+    if (depth == 0) release_root_state();
     return out;
 }

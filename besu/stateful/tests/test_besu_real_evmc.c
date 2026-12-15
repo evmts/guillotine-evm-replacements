@@ -24,8 +24,13 @@
 #include "writeback.h"
 
 extern JNIEXPORT jlongArray JNICALL Java_org_hyperledger_besu_evm_FullHost_processStats(JNIEnv *e, jclass cls);
+extern JNIEXPORT jlong JNICALL Java_org_hyperledger_besu_evm_FullHost_executeFast(
+    JNIEnv *e, jobject obj, jlong gas, jlong packedMeta);
+extern JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(
+    JNIEnv *e, jobject obj);
 extern JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacked(
-    JNIEnv *e, jobject obj, jbyteArray code, jbyteArray largeInput, jint inlineInputLen,
+    JNIEnv *e, jobject obj, jbyteArray largeCode, jint inlineCodeLen,
+    jbyteArray largeInput, jint inlineInputLen,
     jobject arena, jint txLen, jint rev, jint depth,
     jboolean readonly, jlong gas, jlongArray detailedFields);
 
@@ -70,10 +75,11 @@ typedef struct {
 } World;
 
 typedef struct {
-    uint8_t arena[8192 + 8192 + 224 + 32 * 128];
+    uint8_t arena[32768 + 8192 + 224 + 32 * 128];
     jint tx_len;
     uint8_t *io, *wb, *tx;
     MockObj arena_obj, host_obj;
+    int arena_bound;
     uint8_t recipient[20];
     int64_t block_number;
     int rev;
@@ -462,20 +468,32 @@ static jobject jni_CallObjectMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) 
     jbyteArray exec_large_in = NULL;
     MockObj in_arr = { .kind = OBJ_BYTES, .len = in_len, .data = in_copy };
     jint exec_inline_in = 0;
+    size_t exec_in_off = 0;
     if (in_len == 0) {
         exec_inline_in = 0;
     } else if (in_len <= 4096) {
         memcpy(io + 92, in_copy, in_len);
         exec_inline_in = (jint)in_len;
+        exec_in_off = in_len;
     } else {
         exec_large_in = &in_arr;
         exec_inline_in = -1;
     }
 
     Acct *target = find_acct(s, ctr);
-    MockObj code_arr = { .kind = OBJ_BYTES, .len = target ? target->code_len : 0, .data = (void *)(target ? target->code : NULL) };
+    size_t tcode_len = target ? target->code_len : 0;
+    MockObj code_arr = { .kind = OBJ_BYTES, .len = tcode_len, .data = (void *)(target ? target->code : NULL) };
+    jbyteArray exec_large_code = NULL;
+    jint exec_inline_code = 0;
+    if (tcode_len > 0 && tcode_len <= 24576) {
+        memcpy(io + 92 + exec_in_off, target->code, tcode_len);
+        exec_inline_code = (jint)tcode_len;
+    } else if (tcode_len > 24576) {
+        exec_large_code = &code_arr;
+        exec_inline_code = -1;
+    }
     jbyteArray child_large_out = Java_org_hyperledger_besu_evm_FullHost_executePacked(
-        e, obj, (target && target->code_len) ? &code_arr : NULL, exec_large_in, exec_inline_in,
+        e, obj, exec_large_code, exec_inline_code, exec_large_in, exec_inline_in,
         NULL, -1, s->rev, s->depth, (flags & 1) != 0, gas, NULL);
 
     s->depth--;
@@ -505,21 +523,26 @@ static jobject jni_CallObjectMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) 
 
     int32_t st32 = (int32_t)st;
     int32_t out_len = (int32_t)out_len64;
-    uint8_t inline_tmp[512];
+    uint8_t inline_tmp[16384];
+    jbyteArray ret_large_out = child_large_out;
     if (out_len > 0 && !child_large_out) {
-        assert(out_len <= 512);
+        assert(out_len <= 16384);
         memcpy(inline_tmp, io + 56, (size_t)out_len);
+        if (out_len > 512) {
+            ret_large_out = jni_NewByteArray(e, out_len);
+            jni_SetByteArrayRegion(e, ret_large_out, 0, out_len, (const jbyte *)inline_tmp);
+        }
     }
 
     memcpy(io, &st32, 4);
     memcpy(io + 4, &left, 8);
     memcpy(io + 12, rec, 20);
     memcpy(io + 32, &out_len, 4);
-    if (out_len > 0 && !child_large_out) {
+    if (out_len > 0 && !ret_large_out) {
         memcpy(io + 36, inline_tmp, (size_t)out_len);
         return NULL;
     }
-    return child_large_out;
+    return ret_large_out;
 }
 
 static const struct JNINativeInterface_ g_jni = {
@@ -544,8 +567,8 @@ static void init_besu(BesuState *s, int64_t block_num, int rev) {
     s->rev = rev;
     s->recipient[19] = 0x55;
     s->io = s->arena;
-    s->wb = s->arena + 8192;
-    s->tx = s->arena + 16384;
+    s->wb = s->arena + 32768;
+    s->tx = s->arena + 40960;
     s->tx_len = 256;
     s->arena_obj = (MockObj){ .kind = OBJ_DIRBUF, .len = sizeof s->arena, .data = s->arena };
     s->host_obj = (MockObj){ .kind = OBJ_HOST, .data = s };
@@ -559,8 +582,62 @@ static void init_besu(BesuState *s, int64_t block_num, int rev) {
 
 typedef struct {
     int64_t status, gas_left, refund, out_len;
-    uint8_t out_data[2048];
+    uint8_t out_data[20000];
 } TopRes;
+
+static TopRes run_top_fast(JNIEnv *e, BesuState *s, const uint8_t *code, size_t code_len,
+                           const uint8_t *in, size_t in_len, int64_t gas) {
+    TopRes tr = {0};
+    assert(s->arena_bound && s->tx_len == 224 && code_len <= 24576 && in_len <= 4096);
+    memset(s->io, 0, 92);
+    memcpy(s->io, s->recipient, 20);
+    s->io[20 + 19] = 0x11;
+    memcpy(s->io + 40, s->recipient, 20);
+    if (in_len > 0) memcpy(s->io + 92, in, in_len);
+    if (code_len > 0) memcpy(s->io + 92 + in_len, code, code_len);
+
+    uint64_t meta = ((uint64_t)code_len & 0xffffULL)
+                  | (((uint64_t)in_len & 0xffffULL) << 16)
+                  | (((uint64_t)s->rev & 0xffULL) << 32);
+    s->snaps[s->n_snaps++] = s->world;
+    uint64_t res = (uint64_t)Java_org_hyperledger_besu_evm_FullHost_executeFast(
+        e, &s->host_obj, gas, (jlong)meta);
+    if (tls_thrown_exc) {
+        s->world = s->snaps[--s->n_snaps];
+        tr.status = -99;
+        return tr;
+    }
+    tr.status = (int8_t)(res & 0xffULL);
+    int wb_pend = (int)((res >> 8) & 0xffULL);
+    tr.out_len = (int32_t)(res >> 24);
+    memcpy(&tr.gas_left, s->io, 8);
+    if (res & (1ULL << 16)) memcpy(&tr.refund, s->io + 8, 8);
+    jbyteArray out = (res & (1ULL << 17))
+        ? Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(e, &s->host_obj)
+        : NULL;
+    if (wb_pend > 0) {
+        s->piggyback_exec_wb++;
+        assert(apply_wb_from_buf(e, s, wb_pend));
+    }
+    if (tr.status == 0) s->n_snaps--;
+    else s->world = s->snaps[--s->n_snaps];
+
+    if (tr.out_len > 0) {
+        assert((size_t)tr.out_len <= sizeof tr.out_data);
+        if (out) {
+            MockObj *mo = out;
+            assert((int64_t)mo->len == tr.out_len);
+            memcpy(tr.out_data, mo->data, mo->len);
+            jni_DeleteLocalRef(e, out);
+        } else {
+            assert(tr.out_len <= 16384);
+            memcpy(tr.out_data, s->io + 16, (size_t)tr.out_len);
+        }
+    } else {
+        assert(out == NULL);
+    }
+    return tr;
+}
 
 static TopRes run_top(JNIEnv *e, BesuState *s, const uint8_t *code, size_t code_len,
                       const uint8_t *in, size_t in_len, int64_t gas, jlongArray detailed) {
@@ -573,26 +650,38 @@ static TopRes run_top(JNIEnv *e, BesuState *s, const uint8_t *code, size_t code_
     jbyteArray large_in = NULL;
     MockObj in_arr = { .kind = OBJ_BYTES, .len = in_len, .data = (void *)in };
     jint inline_in = 0;
+    size_t in_off = 0;
     if (in_len == 0) {
         inline_in = 0;
     } else if (in_len <= 4096) {
         memcpy(s->io + 92, in, in_len);
         inline_in = (jint)in_len;
+        in_off = in_len;
     } else {
         large_in = &in_arr;
         inline_in = -1;
     }
     MockObj code_arr = { .kind = OBJ_BYTES, .len = code_len, .data = (void *)code };
+    jbyteArray large_code = NULL;
+    jint inline_code = 0;
+    if (code_len > 0 && code_len <= 24576) {
+        memcpy(s->io + 92 + in_off, code, code_len);
+        inline_code = (jint)code_len;
+    } else if (code_len > 24576) {
+        large_code = &code_arr;
+        inline_code = -1;
+    }
 
     s->snaps[s->n_snaps++] = s->world;
     jbyteArray out = Java_org_hyperledger_besu_evm_FullHost_executePacked(
-        e, &s->host_obj, code_len ? &code_arr : NULL, large_in, inline_in,
+        e, &s->host_obj, large_code, inline_code, large_in, inline_in,
         &s->arena_obj, s->tx_len, s->rev, 0, 0, gas, detailed);
     if (tls_thrown_exc) {
         s->world = s->snaps[--s->n_snaps];
         tr.status = -99;
         return tr;
     }
+    s->arena_bound = 1;
     int64_t wb_pend = 0;
     memcpy(&tr.status, s->io, 8);
     memcpy(&tr.gas_left, s->io + 8, 8);
@@ -614,7 +703,7 @@ static TopRes run_top(JNIEnv *e, BesuState *s, const uint8_t *code, size_t code_
             memcpy(tr.out_data, mo->data, mo->len);
             jni_DeleteLocalRef(e, out);
         } else {
-            assert(tr.out_len <= 512);
+            assert(tr.out_len <= 16384);
             memcpy(tr.out_data, s->io + 56, (size_t)tr.out_len);
         }
     } else {
@@ -857,30 +946,58 @@ int main(int argc, char **argv) {
         assert(s->codesize_jni_calls == 1);
     }
 
-    // 4. Multi-chunk 12 KiB EXTCODECOPY + large LOG (>4096B) + large input (4097B) + large output (1024B)
+    // 4. Multi-chunk 40 KiB EXTCODECOPY + large LOG (>4096B) + large input (4097B) + large output (18000B)
     {
-        static uint8_t big12k[12000];
-        for (size_t i = 0; i < sizeof big12k; i++) big12k[i] = (uint8_t)((i * 3 + 5) & 0xff);
+        static uint8_t big40k[40000];
+        for (size_t i = 0; i < sizeof big40k; i++) big40k[i] = (uint8_t)((i * 3 + 5) & 0xff);
         static uint8_t big_in[4097];
         big_in[4096] = 0xEE;
 
-        // EXTCODECOPY(0x66, off=0, size=12000) -> mem[0..12000]; LOG1(mem[0..5000], topic=1);
-        // Copy CALLDATALOAD(4096) byte into mem[0], RETURN(mem[0..1024])
+        // EXTCODECOPY(0x66, off=0, size=40000) -> mem[0..40000]; LOG1(mem[0..5000], topic=1);
+        // Copy CALLDATALOAD(4096) byte into mem[0], RETURN(mem[0..18000])
         Code c = {0};
-        ep2(&c, 12000); ep1(&c, 0); ep1(&c, 0); ep1(&c, 0x66); e1(&c, 0x3c); // EXTCODECOPY
+        ep2(&c, 40000); ep1(&c, 0); ep1(&c, 0); ep1(&c, 0x66); e1(&c, 0x3c); // EXTCODECOPY
         ep1(&c, 1); ep2(&c, 5000); ep1(&c, 0); e1(&c, 0xa1); // LOG1 5000B -> emitLogLarge!
         ep2(&c, 4096); e1(&c, 0x35); ep1(&c, 248); e1(&c, 0x1c); // byte 4096 = 0xEE
         ep1(&c, 0); e1(&c, 0x53); // MSTORE8(0, 0xEE)
-        ep2(&c, 1024); ep1(&c, 0); e1(&c, 0xf3); // RETURN(0, 1024) -> large output!
+        ep2(&c, 18000); ep1(&c, 0); e1(&c, 0xf3); // RETURN(0, 18000) -> large output (>16384B)!
 
         init_besu(s, 300, EVMC_OSAKA);
         add_acct(s, 0x55, c.buf, c.len, 0);
-        add_acct(s, 0x66, big12k, sizeof big12k, 0); // NOT ram cached -> exercises multi-chunk copycode!
+        add_acct(s, 0x66, big40k, sizeof big40k, 0); // NOT ram cached -> exercises multi-chunk copycode!
         TopRes r = run_top(&env, s, c.buf, c.len, big_in, sizeof big_in, 5000000, NULL);
-        assert(r.status == 0 && r.out_len == 1024);
-        assert(r.out_data[0] == 0xEE && r.out_data[1023] == big12k[1023]);
-        assert(s->copycode_jni_calls == 2); // 8192 + 3808
+        assert(r.status == 0 && r.out_len == 18000);
+        assert(r.out_data[0] == 0xEE && r.out_data[17999] == big40k[17999]);
+        assert(s->copycode_jni_calls == 2); // 32768 + 7232
         assert(s->world.large_logs == 1);
+    }
+
+    // 4b. executeFast zero-GetDirectBufferAddress reuse, inline 24 KiB code, >24 KiB largeCode, and >16 KiB takeLargeOutput
+    {
+        // First bind arena on this thread with tx_len=224, then run executeFast with 0 GetDirectBufferAddress calls!
+        uint8_t ret42[] = {0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
+        init_besu(s, 301, EVMC_OSAKA);
+        s->tx_len = 224;
+        add_acct(s, 0x55, ret42, sizeof ret42, 1);
+        TopRes r0 = run_top(&env, s, ret42, sizeof ret42, NULL, 0, 100000, NULL);
+        assert(r0.status == 0 && r0.out_len == 32 && r0.out_data[31] == 0x2a);
+
+        uint64_t dbuf0 = g_get_direct_buf_calls, cap0 = g_get_capacity_calls, nba0 = g_new_byte_array_calls;
+        TopRes rf = run_top_fast(&env, s, ret42, sizeof ret42, NULL, 0, 100000);
+        assert(rf.status == 0 && rf.out_len == 32 && rf.out_data[31] == 0x2a);
+        assert(g_get_direct_buf_calls == dbuf0 && g_get_capacity_calls == cap0 && g_new_byte_array_calls == nba0);
+
+        // executeFast with >16384B output exercises takeLargeOutput()!
+        uint8_t bigret[] = {0x60, 0x7b, 0x5f, 0x53, 0x61, 0x46, 0x50, 0x5f, 0xf3}; // MSTORE8(0,0x7b); RETURN(0,18000)
+        TopRes rl = run_top_fast(&env, s, bigret, sizeof bigret, NULL, 0, 500000);
+        assert(rl.status == 0 && rl.out_len == 18000 && rl.out_data[0] == 0x7b && rl.out_data[17999] == 0);
+
+        // >24576B initcode fallback via executePacked largeCode path (JUMPDESTs + RETURN(42))
+        static uint8_t big_code[26000];
+        memset(big_code, 0x5b, sizeof big_code); // JUMPDEST
+        memcpy(big_code + sizeof big_code - sizeof ret42, ret42, sizeof ret42);
+        TopRes rbc = run_top(&env, s, big_code, sizeof big_code, NULL, 0, 5000000, NULL);
+        assert(rbc.status == 0 && rbc.out_len == 32 && rbc.out_data[31] == 0x2a);
     }
 
     // 5. Deep recursion (depth 18 > 16-slot code slab pool!) + multi-fork Cancun/Prague/Osaka

@@ -34,7 +34,9 @@ def main():
 
     # 2. Exact JNI method signatures C <-> Java
     for sig in (
-        'private native byte[] executePacked(byte[] code, byte[] largeInput, int inlineInputLen,',
+        'private native long executeFast(long gas, long packedMeta);',
+        'private native byte[] takeLargeOutput();',
+        'private native byte[] executePacked(byte[] largeCode, int inlineCodeLen,',
         'private long dispatchIO(int op, int arg1, long arg2)',
         'private void emitLogLarge(byte[] data, int topicsCount, int wbCount)',
         'private byte[] childCall(byte[] largeInput, int inlineInputLen, long gas, int wbCount)',
@@ -48,10 +50,19 @@ def main():
     ):
         assert c_sig in host_c, f"Missing C JNI lookup: {c_sig}"
 
+    assert "Java_org_hyperledger_besu_evm_FullHost_executeFast(" in host_c
+    assert "Java_org_hyperledger_besu_evm_FullHost_takeLargeOutput(" in host_c
     assert "Java_org_hyperledger_besu_evm_FullHost_executePacked(" in host_c
-    for region in ("IO", "WB"):
-        assert f"int {region}_CAP = 8192;" in full_java
-        assert f"#define BESU_{region}_MIN_CAP 8192" in host_c
+    assert "int IO_CAP = 32768;" in full_java
+    assert "#define BESU_IO_MIN_CAP 32768" in host_c
+    assert "int WB_CAP = 8192;" in full_java
+    assert "#define BESU_WB_MIN_CAP 8192" in host_c
+    assert "int INLINE_CODE_CAP = 24576;" in full_java
+    assert "#define BESU_INLINE_CODE 24576" in host_c
+    assert "int INLINE_OUT_CAP = 16384;" in full_java
+    assert "#define BESU_INLINE_OUT 16384" in host_c
+    assert "int CHILD_INLINE_OUT_CAP = 512;" in full_java
+    assert "#define BESU_CHILD_INLINE_OUT 512" in host_c
     assert "arena.slice(IO_CAP, WB_CAP)" in full_java
     assert "arena.slice(IO_CAP + WB_CAP, txCapacity)" in full_java
 
@@ -62,6 +73,8 @@ def main():
         "io.put(40, bytes(f.getContractAddress()), 0, 20);",
         "putWord32(io, 60, f.getApparentValue().toUInt256());",
         "io.put(92, exact(inputBytes), 0, inSize);",
+        "io.put(92 + inlineInOff, exact(codeBytes), 0, codeLen);",
+        "long res = executeFast(gas, meta);",
         "int status = (int) io.getLong(0);",
         "long left = io.getLong(8);",
         "long refund = io.getLong(16);",
@@ -69,14 +82,14 @@ def main():
         "long cacheState = io.getLong(32);",
         "int outLen = (int) io.getLong(40);",
         "int wbPending = (int) io.getLong(48);",
+        "io.get(16, inlineOut, 0, outLen);",
         "io.get(56, inlineOut, 0, outLen);",
         "io.putInt(0, status);",
         "io.putLong(4, child.getRemainingGas());",
         "io.put(12, bytes(childRecipient), 0, 20);",
         "io.putInt(32, output.length);",
         "io.put(36, output, 0, output.length);",
-        "if (wbPending > 0) {",
-        "applyWriteback(wbPending);",
+        "if (wbPending > 0) applyWriteback(wbPending);",
         "int wbCount = arg1 >>> 8;",
         "Code cached = evm.peekCachedCode(ac.getCodeHash());",
         "io.put(8, exact(cb), 0, 23);",
