@@ -820,6 +820,58 @@ fn makeRecursivePureCode(alloc: std.mem.Allocator) ![]u8 {
 fn runDifferential(alloc: std.mem.Allocator, base: LoadedLib, cand: LoadedLib) !u64 {
     var checks: u64 = 0;
 
+    // STOP must return all gas even with nonzero value or unreachable
+    // invalid instructions. Include the bytecode admission boundary.
+    for ([_]u8{ 1, 2 }) |wb_mode| {
+        const v_a = try base.makeVm(wb_mode, true, true);
+        defer v_a.destroy(v_a);
+        const v_b = try cand.makeVm(wb_mode, true, true);
+        defer v_b.destroy(v_b);
+        var h_a = Host.init(alloc, v_a, .prague, true);
+        defer h_a.deinit();
+        var h_b = Host.init(alloc, v_b, .prague, true);
+        defer h_b.deinit();
+        var code: [257]u8 = @splat(0xfe);
+        const start = checks;
+        for ([_]usize{ 1, 2, 31, 32, 33, 255, 256, 257 }) |len| {
+            for ([_]i64{ 0, 1, 100_000 }) |gas| {
+                for ([_]EvmcCallKind{ .call, .delegatecall, .callcode }) |kind| {
+                    code[0] = 0;
+                    const msg = EvmcMessage{ .gas = gas, .kind = kind, .depth = 1, .recipient = addrTag(0x42), .value = u64ToBytes32(9) };
+                    const ra = v_a.execute(v_a, &Host.iface, @ptrCast(&h_a), .prague, &msg, &code, len);
+                    defer releaseRes(&ra);
+                    const rb = v_b.execute(v_b, &Host.iface, @ptrCast(&h_b), .prague, &msg, &code, len);
+                    defer releaseRes(&rb);
+                    try assertSameResult("entry STOP", ra, rb, &h_a, &h_b);
+                    if (rb.status_code != .success or rb.gas_left != gas or rb.gas_refund != 0 or rb.output_size != 0) return error.BadStop;
+                    checks += 1;
+                }
+            }
+            // Reuse the same address and input buffer after mutating byte zero.
+            code[0] = 0xfe;
+            const bad = EvmcMessage{ .gas = 100_000, .depth = 1, .recipient = addrTag(0x42) };
+            const ra = v_a.execute(v_a, &Host.iface, @ptrCast(&h_a), .prague, &bad, &code, len);
+            defer releaseRes(&ra);
+            const rb = v_b.execute(v_b, &Host.iface, @ptrCast(&h_b), .prague, &bad, &code, len);
+            defer releaseRes(&rb);
+            try assertSameResult("mutated STOP", ra, rb, &h_a, &h_b);
+            if (rb.status_code == .success) return error.StaleStop;
+            checks += 1;
+        }
+        var ta: TierStats = .{};
+        var tb: TierStats = .{};
+        _ = base.get_stats(v_a, &ta);
+        _ = cand.get_stats(v_b, &tb);
+        if (tb.interpreted_frames + tb.native_frames != checks - start or !std.meta.eql(ta, tb)) return error.StopCountMismatch;
+        if (wb_mode == 2) {
+            var wa: WbStats = .{};
+            var wb: WbStats = .{};
+            _ = base.wb_stats(v_a, &wa);
+            _ = cand.wb_stats(v_b, &wb);
+            if (wb.frames != checks - start or !std.meta.eql(wa, wb)) return error.StopWritebackMismatch;
+        }
+    }
+
     // 1. All 15 forks (Frontier .. Osaka): SLOAD/SSTORE/BALANCE/EXTCODESIZE/LOG + fork-gated opcodes + static violations + OOG
     const basic_sstore = [_]u8{
         0x60, 0x42, 0x60, 0x01, 0x55, // SSTORE(1, 0x42)

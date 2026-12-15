@@ -83,6 +83,12 @@ bridge uses direct hosted storage, balance and code queries. This mode
 does not change the default build. Compare it with `workspace` on the same
 revision, toolchain, real precompiles and optimization flags.
 
+For hosted calls whose first opcode is STOP and whose code is below the
+JIT size threshold, the owning thread can return the full frame gas
+without taking a workspace. Digest lookup and frame accounting still run.
+EVMC CREATE and CREATE2 messages, eager compilation and contended execution
+use the regular path.
+
 From this directory, with two distinct shared library paths, run
 
 ```bash

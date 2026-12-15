@@ -1249,7 +1249,7 @@ index 4b8a6c7..b636843 100644
          }
  
 diff --git a/src/evmc_c_api.zig b/src/evmc_c_api.zig
-index 14ce501..38d114a 100644
+index 14ce501..ed75ead 100644
 --- a/src/evmc_c_api.zig
 +++ b/src/evmc_c_api.zig
 @@ -98,7 +98,12 @@ pub export fn guillotine_evmc_profile_v1(ptr: ?*EvmcVm, out: ?*NodeProfile) call
@@ -1714,7 +1714,7 @@ index 14ce501..38d114a 100644
      }
  
      const EvmType = MessageVm(hardfork, enable_fusion);
-@@ -470,27 +668,36 @@ fn executeForFork(
+@@ -470,27 +668,54 @@ fn executeForFork(
          @compileError("Stateful EVMC requires Keccak caching on every fork");
  
      // Acquire before the first host callback. Only the owning thread
@@ -1743,6 +1743,24 @@ index 14ce501..38d114a 100644
 +        tls_state.owned_slot = prior_slot;
 +    };
 +    const reusable = (already_owned or locked) and inst.cache != null and inst.cache.?.fork == hardfork and inst.cache.?.fusion == enable_fusion;
++    // STOP has zero gas cost and cannot read calldata or modify host state.
++    // For a hosted interpreter frame, resolve the same code digest and count
++    // the instruction without allocating a stack or a nested workspace.
++    // Keep creation, eager compilation, JIT candidates and contention on the
++    // regular path. The host has already performed call setup and transfers.
++    if (code_size != 0 and code_size < node_policy.min_code_bytes and code_ptr.?[0] == 0 and
++        reusable and host != null and msg.kind != .create and msg.kind != .create2 and
++        @atomicLoad(bool, &inst.host_journal, .monotonic) and !@atomicLoad(bool, &inst.eager, .monotonic) and
++        std.math.cast(EvmType.Frame.GasType, msg.gas) != null and EvmType.KeccakCache.status() >= 0)
++    {
++        if (owned_slot) |slot| {
++            _ = inst.cache.?.digests.resolve(code_ptr.?[0..code_size], fullDigest);
++            addWithSlot(inst, slot, "interpreted_frames", 1);
++            if (inst.writeback != null) updateSingle(&slot.storage.frames, 1, false);
++            return emptyResult(.success, msg.gas);
++        }
++    }
++
 +    const pool: ?*WorkspacePool(EvmType) = if (reusable) @ptrCast(@alignCast(inst.cache.?.pool)) else null;
 +    const ws = (if (pool) |p| p.take(c_alloc) else Workspace(EvmType).create(c_alloc)) catch |err| {
 +        return failResult(if (err == error.OutOfMemory) .out_of_memory else .internal_error);
@@ -1769,7 +1787,7 @@ index 14ce501..38d114a 100644
  
      const code_slice: []const u8 = if (code_ptr) |p| p[0..code_size] else &.{};
      const input_slice: []const u8 = if (msg.input_data) |p| p[0..msg.input_size] else &.{};
-@@ -499,36 +706,17 @@ fn executeForFork(
+@@ -499,36 +724,17 @@ fn executeForFork(
      if (is_create and is_static) return emptyResult(.static_mode_violation, 0);
  
      var code_hash: ?[32]u8 = null;
@@ -1810,7 +1828,7 @@ index 14ce501..38d114a 100644
      vm.skip_next_jit_lookup = !use_native;
      if (use_native) vm.evmc_bridge = @ptrCast(@alignCast(inst.cache.?.bridge));
      const bridge: ?*EvmType.JitBridge = if (locked) @ptrCast(@alignCast(inst.cache.?.bridge)) else null;
-@@ -536,90 +724,142 @@ fn executeForFork(
+@@ -536,90 +742,142 @@ fn executeForFork(
      const failures = if (bridge) |b| b.stats.compile_failures else 0;
      defer {
          if (bridge) |b| {
@@ -2003,7 +2021,7 @@ index 14ce501..38d114a 100644
      };
  }
  
-@@ -654,7 +894,7 @@ fn evmcSetOption(vm_ptr: *EvmcVm, name_z: [*:0]const u8, value_z: ?[*:0]const u8
+@@ -654,7 +912,7 @@ fn evmcSetOption(vm_ptr: *EvmcVm, name_z: [*:0]const u8, value_z: ?[*:0]const u8
      if (std.mem.eql(u8, name, "writeback")) return fixedSwitch(value, inst.writeback != null);
      if (std.mem.eql(u8, name, "writeback_batch")) return fixedSwitch(value, inst.writeback != null and inst.writeback.?.apply != null);
      if (std.mem.eql(u8, name, "host_journal")) {
@@ -2012,7 +2030,7 @@ index 14ce501..38d114a 100644
          @atomicStore(bool, &inst.host_journal, parseSwitch(value) orelse return .invalid_value, .monotonic);
          return .success;
      }
-@@ -705,14 +945,14 @@ fn evmcExecute(
+@@ -705,14 +963,14 @@ fn evmcExecute(
      code: ?[*]const u8,
      code_size: usize,
  ) callconv(.c) EvmcResult {
@@ -2034,7 +2052,7 @@ index 14ce501..38d114a 100644
      vm_ptr: *EvmcVm,
      host: ?*const EvmcHostInterface,
      ctx: ?*EvmcHostContext,
-@@ -720,14 +960,34 @@ fn executeChecked(
+@@ -720,14 +978,34 @@ fn executeChecked(
      msg: *const EvmcMessage,
      code: ?[*]const u8,
      code_size: usize,
@@ -2073,7 +2091,7 @@ index 14ce501..38d114a 100644
  }
  
  /// EVMC loaders derive this symbol from the installed libguillotine_evmc filename.
-@@ -882,6 +1142,380 @@ test "evmc_c_api bytes32 u256 roundtrip" {
+@@ -882,6 +1160,380 @@ test "evmc_c_api bytes32 u256 roundtrip" {
      try std.testing.expectEqual(val, bytes32ToU256(u256ToBytes32(val)));
  }
  
