@@ -1,4 +1,7 @@
-{.passl: staticExec("pwd") & "/bridge.o".}
+from std/os import parentDir, `/`
+# prepare.sh writes the object at the export root, two levels above execution_chain/evm.
+const stateBridgeObject = currentSourcePath().parentDir.parentDir.parentDir / "bridge.o"
+{.passl: stateBridgeObject.}
 import stint, eth/common/addresses, ../common/evmforks, ../utils/utils, ./code_bytes, ./interpreter/gas_meter
 
 const stateEvmcOsaka = 14.cint

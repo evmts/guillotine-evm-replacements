@@ -43,7 +43,9 @@ nimbus/stateful/verify.sh "$EVMC_LIB" /path/to/nimbus-eth1-v0.4.5
 ```
 
 The optional Git checkout argument enables testing both patched exports
-and their submodule metadata. This check does not compile Nim.
+and their submodule metadata. Set `NIM` to the path of the Nim compiler to
+also link a small probe against each export's `bridge.o` using the same
+linker pragma as the node. The complete node build remains a separate step.
 
 ### Full Linux Node Build (Nimbus v0.4.5)
 

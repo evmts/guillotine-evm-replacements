@@ -68,6 +68,18 @@ if [[ -n "${2:-}" ]]; then
         "$HERE/prepare.sh" "$2" "$tmp/$mode" "$mode"
         test -s "$tmp/$mode/bridge.o"
         cmp "$HERE/stateful.nim" "$tmp/$mode/execution_chain/evm/stateful.nim"
+        if [[ -n "${NIM:-}" ]]; then
+            # Exercise the actual linker pragma at the same include depth as interpreter_dispatch.
+            evm="$tmp/$mode/execution_chain/evm"
+            awk '{print} /^[{][.]passl:/ {exit}' "$evm/stateful.nim" > "$evm/link_probe.nim"
+            cat >> "$evm/link_probe.nim" <<'NIM'
+proc stateMode(): cint {.importc: "state_mode".}
+discard stateMode()
+NIM
+            echo 'include evm/link_probe' > "$tmp/$mode/execution_chain/link_main.nim"
+            "$NIM" c --skipParentCfg:on --skipProjCfg:on --hints:off --nimcache:"$tmp/cache-$mode" --passL:-ldl --passL:-pthread \
+                "$tmp/$mode/execution_chain/link_main.nim"
+        fi
         git -C "$tmp/$mode" submodule status vendor/nimbus-build-system vendor/nimbus-eth2 > "$tmp/$mode.modules"
         test "$(wc -l < "$tmp/$mode.modules")" -eq 2
     done
