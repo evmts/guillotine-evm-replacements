@@ -67,3 +67,31 @@ ethrex/stateful/prepare.sh /path/to/ethrex-v34.0.0 "$out/ethrex" timed
 Pass `audit` as the third argument to `prepare.sh` to build with `c-stateful/host.c`
 (`COVERAGE` JSONL diagnostics). Runtime controls (`BENCH_MODE`, `GUILLOTINE_EVMC`,
 `GUILLOTINE_OSAKA_ONLY`) are documented in [`../../c-stateful/README.md`](../../c-stateful/README.md).
+
+### Differential LEVM fixtures
+
+Use a pristine v34.0.0 source directory and an absolute path to the stateful
+EVMC library. Supply fresh build and results directories outside the source
+tree. The build script exports the pinned revision for Git inputs and checks
+key release blobs for unpacked inputs. It keeps the Cargo targets separate.
+
+```bash
+ethrex/stateful/tests/build-workloads.sh /path/to/ethrex /tmp/ethrex-pair
+python3 ethrex/stateful/tests/run-workloads.py /tmp/ethrex-pair \
+  /absolute/path/to/libguillotine_evmc.so /tmp/ethrex-results
+```
+
+Both release binaries run the same Rust example. The 27 parity cases compare
+execution results, gas, refunds, logs, access lists, account snapshots and
+transaction state transitions. In the static-call rejection fixture, the
+adapter may cache a read of absent address 0x99. The check permits that
+specific empty, unmodified cache entry and compares the full transition list.
+The raw logs retain both snapshots.
+
+The runner alternates stock and replacement order for six pairs. Each process
+uses fresh in-memory state per workload, then runs 10,000 consecutive transactions
+including the first execution. Each pair must agree on gas, refund, log count,
+the selected slot and final output. The runner also checks the EVMC frame and
+writeback totals. It reports the median of paired stock time divided by adapter
+time. These synthetic transaction timings exclude node I/O and consensus.
+Retain the audit build and the canonical replay checks for full-node scoring.
