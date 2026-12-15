@@ -1,0 +1,53 @@
+# Nimbus Stateful Guillotine Integration (`v0.4.5`)
+
+Reproducible full-node stateful integration of Guillotine (`evmts/guillotine` pinned at
+`d2462d8c634f966bce325cf2b49dcff12a3a80f7`, built with [`../../evmc/stateful/prepare.sh`](../../evmc/stateful/README.md))
+into `status-im/nimbus-eth1` (`v0.4.5`) via EVMC v12 + batched write-back (`writeback_v1`)
+and the shared [`../../c-stateful/`](../../c-stateful/README.md) C host bridge.
+
+## Provenance
+
+- Derived from the verified 100-block prior-qualified historical archive (`nimbus.patch`,
+  `stateful.nim`, `host.c`, `clean.c`, `bridge.h`), which passed 0 failures / 0 fallbacks
+  with canonical state-root and receipt parity against stock `Nimbus v0.4.5`.
+- Provenance caveat: the exact upstream git commit SHA of `status-im/nimbus-eth1` `v0.4.5`
+  is not stored in this repository's local archive (patch blob prefix is `7cad215` on
+  `execution_chain/evm/interpreter_dispatch.nim`). Confirm the release tag `v0.4.5`
+  checkout on the Linux build host before building.
+
+## Improvements Over the Historical Archive
+
+1. **Cached thread stack bounds (`c-stateful/`)**: Eliminates calling glibc
+   `pthread_getattr_np` (`/proc/self/maps` open/read/parse on the main thread) on every
+   one of ~335,364 transactions in a 1,000-block replay.
+2. **Direct typed `StateVtable` (`state_run_v2`)**: Eliminates the 18-way `stateDispatch`
+   case switch and the intermediate 64-byte stack copy on every `wb_load` (writing
+   `getCommittedStorage` and `getStorage` big-endian words directly into Guillotine's buffers).
+3. **Per-transaction `StateTx` cache (`c-stateful/`)**: Eliminates ~1.8M nested `nimTx` FFI
+   crossings and their repeated `UInt256.toBytesBE` conversions across subcalls.
+4. **512-byte inline child output buffer & fast mode check**: Eliminates `malloc`/`free` in
+   `state_output` for typical subcall return data, caches `BENCH_MODE` via TLS + atomic load,
+   pre-allocates `LOG` topic sequences via `newSeqOfCap[Topic]`, and skips `stateFree` when
+   `r.release.isNil`.
+5. **LIFO `evmc_vm` pool**: Reuses a single main-thread-created verified VM on single-threaded
+   Nimbus (hitting Guillotine's zero-atomic `ownedCounters` path) while remaining thread-safe
+   under concurrent workers.
+
+## Build & Verify
+
+### Local Structural, ABI Alignment & Real-DSO Bridge Verification
+
+```bash
+nimbus/stateful/verify.sh /path/to/libguillotine_evmc.{so,dylib}
+```
+
+### Full Linux Node Build (Nimbus v0.4.5)
+
+```bash
+out=$(mktemp -d)
+nimbus/stateful/prepare.sh /path/to/nimbus-eth1-v0.4.5 "$out/nimbus" timed
+# Then build nimbus_execution_client with the host's pinned Nim toolchain (linking $out/bridge.o).
+```
+
+Pass `audit` as the third argument to `prepare.sh` to compile `bridge.o` from
+`c-stateful/host.c` (`COVERAGE` JSONL diagnostics).

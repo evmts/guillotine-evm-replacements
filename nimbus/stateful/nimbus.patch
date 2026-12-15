@@ -1,0 +1,33 @@
+diff --git a/execution_chain/evm/interpreter_dispatch.nim b/execution_chain/evm/interpreter_dispatch.nim
+index 7cad215..370b69b 100644
+--- a/execution_chain/evm/interpreter_dispatch.nim
++++ b/execution_chain/evm/interpreter_dispatch.nim
+@@ -193,6 +193,8 @@ template handleEvmError(x: EvmErrorObj) =
+     depth = $(c.msg.depth + 1) # plus one to match tracer depth, and avoid confusion
+   c.setError("Opcode Dispatch Error: " & msg & ", depth=" & depth, true)
+ 
++include stateful
++
+ proc executeOpcodes*(c: Computation) =
+   let fork = c.fork
+ 
+@@ -201,6 +203,7 @@ proc executeOpcodes*(c: Computation) =
+     if cont.isNil:
+       if MsgFlags.Precompile in c.msg.flags:
+         let precompile = c.fork.getPrecompile(c.msg.codeAddress)
++        stateNative(1)
+         c.execPrecompile(precompile[])
+         break blockOne
+     else:
+@@ -221,6 +224,11 @@ proc executeOpcodes*(c: Computation) =
+       if c.tracingEnabled:
+         c.traceOpCodeEnded(c.instr, c.opIndex)
+ 
++    if stateModeFast():
++      doAssert cont.isNil
++      c.executeStateful()
++      break blockOne
++    stateNative(0)
+     c.selectVM(fork, c.tracingEnabled).isOkOr:
+       handleEvmError(error)
+       break blockOne # this break is not needed but make the flow clear

@@ -1,0 +1,19 @@
+{
+  "guillotine": {
+    "repository": "https://github.com/evmts/guillotine.git",
+    "branch": "main",
+    "commit": "d2462d8c634f966bce325cf2b49dcff12a3a80f7",
+    "evmc_builder": "../../evmc/stateful/prepare.sh"
+  },
+  "nimbus": {
+    "repository": "https://github.com/status-im/nimbus-eth1.git",
+    "version": "v0.4.5",
+    "commit": null,
+    "provenance_note": "Derived from verified historical archive nimbus.patch/stateful.nim (blob prefix 7cad215 on execution_chain/evm/interpreter_dispatch.nim); exact upstream v0.4.5 git commit SHA is not stored locally and must be confirmed from the release tag on the build host."
+  },
+  "c_bridge": "../../c-stateful",
+  "expb_windows": {
+    "prior_only_training": [26607930, 26608029],
+    "scored_benchmark": [26608030, 26609029]
+  }
+}
