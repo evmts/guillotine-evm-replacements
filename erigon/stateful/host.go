@@ -188,6 +188,7 @@ type HostStack struct {
 	pinner       runtime.Pinner
 	pinned       bool
 	deep         bool
+	wbPhase      bool
 	borrowDepth  uint16
 	borrowOwner  uint16
 	// The active native call is synchronous. No sibling can run concurrently.
@@ -241,6 +242,18 @@ func AcquireHostStack() *HostStack {
 	return AcquireHostStackFor(uintptr(hostStackPoolCursor.Add(1)) << 9)
 }
 
+// PoolSlot returns the owned hostStackPool index (0..hostStackPoolSlots-1),
+// or -1 when this HostStack was heap-allocated outside the static pool.
+func (st *HostStack) PoolSlot() int {
+	return int(st.poolSlot) - 1
+}
+
+// SetWBPhase records whether a fused fast-call callback is currently inside
+// writeback publication so guardFastCall attributes panics accurately.
+func (st *HostStack) SetWBPhase(v bool) {
+	st.wbPhase = v
+}
+
 func ReleaseHostStack(st *HostStack) {
 	if st == nil || st.poolSlot <= 0 {
 		return
@@ -251,28 +264,36 @@ func ReleaseHostStack(st *HostStack) {
 		st.Cancelled = false
 		st.turn = cancellation{}
 	}
-	st.fault = nil
-	st.hashes = nil
-	st.fcPrep.Code = nil
+	if st.fault != nil {
+		st.fault = nil
+	}
+	if st.hashes != nil {
+		st.hashes = nil
+	}
 	atomic.StoreUint32(&hostStackPool[idx].inUse, 0)
 }
 
 func (stack *HostStack) push(h Host) uintptr {
 	curLen := len(stack.active)
 	if curLen == 0 {
-		stack.active = stack.inlineActive[:0]
 		stack.id = acquireHandle(stack)
-	} else {
-		prev := &stack.active[curLen-1]
-		if prev.fh != nil {
-			if fh, ok := h.(fullHost); ok && prev.fh == fh {
-				stack.active = append(stack.active, *prev)
-				return stack.id
-			}
-		} else if prev.ext.h == h {
+		if fh, ok := h.(fullHost); ok {
+			stack.inlineActive[0] = activeEntry{fh: fh}
+			stack.active = stack.inlineActive[:1]
+			return stack.id
+		}
+		stack.active = stack.inlineActive[:0]
+		return stack.pushSlow(h)
+	}
+	prev := &stack.active[curLen-1]
+	if prev.fh != nil {
+		if fh, ok := h.(fullHost); ok && prev.fh == fh {
 			stack.active = append(stack.active, *prev)
 			return stack.id
 		}
+	} else if prev.ext.h == h {
+		stack.active = append(stack.active, *prev)
+		return stack.id
 	}
 	if fh, ok := h.(fullHost); ok {
 		stack.active = append(stack.active, activeEntry{fh: fh})
@@ -307,9 +328,12 @@ func (stack *HostStack) pop() {
 			stack.pinner.Unpin()
 			stack.pinned = false
 		}
-		stack.fault = nil
-		stack.hashes = nil
-		stack.fcPrep.Code = nil
+		if stack.fault != nil {
+			stack.fault = nil
+		}
+		if stack.hashes != nil {
+			stack.hashes = nil
+		}
 		stack.borrowDepth = 0
 		stack.borrowOwner = 0
 		id := stack.id
@@ -489,22 +513,30 @@ type FastCallReq struct {
 	TryDirect               bool
 }
 
+// FastCallPrep is pointer-free so writing it inside pooled HostStack incurs
+// zero GC write barriers; direct-call bytecode is returned separately.
 type FastCallPrep struct {
-	DirectCallPrep
-	OOG          bool
-	ExtraGas     uint64
-	ForwardedGas uint64
-	Delegated    bool
-	EffCodeAddr  Address
-	HasDelegate  bool
-	DelegateAddr Address
-	HintLen      int
-	HintCode23   [23]byte
-	HintState    uint8
+	Mode              uint8
+	Static            bool
+	OOG               bool
+	Delegated         bool
+	HasDelegate       bool
+	HintState         uint8
+	_                 [2]byte
+	ExtraGas          uint64
+	ForwardedGas      uint64
+	HintLen           int
+	Sender, Recipient Address
+	CodeAddress       Address
+	EffCodeAddr       Address
+	DelegateAddr      Address
+	HintCode23        [23]byte
+	_                 byte
+	Value             Word
 }
 
 type fastCaller interface {
-	PrepareFastCall(*FastCallReq, *FastCallPrep)
+	PrepareFastCall(*FastCallReq, *FastCallPrep) []byte
 }
 
 type DirectCreateReq struct {
@@ -536,6 +568,8 @@ type fullHost interface {
 	fastCaller
 	txProvider
 	logBatcher
+	PublishAndPrepareFastCall(wbAddr Address, wbRecords []Change, req *FastCallReq, prep *FastCallPrep) (code []byte, wbOK bool)
+	PublishAndReadSlot(wbAddr Address, wbRecords []Change, addr Address, key Word) (orig, cur Word, warm, ok bool)
 }
 
 type directCaller interface {
@@ -681,8 +715,9 @@ func (st *HostStack) poison(x any, kind string) {
 	}
 }
 
-func (st *HostStack) guardQuery(q *C.Query, prevBorrow uint16, isCall bool) {
-	if x := recover(); x != nil {
+//go:noinline
+func (st *HostStack) guardQueryPanic(x any, q *C.Query, prevBorrow uint16, isCall bool) {
+	if x != nil {
 		st.poison(x, fmt.Sprintf("query_%d", int(q.op)))
 	}
 	if isCall {
@@ -706,9 +741,12 @@ func (st *HostStack) guardQuery(q *C.Query, prevBorrow uint16, isCall bool) {
 	}
 }
 
-func (st *HostStack) guardFastCall(fc *C.FastCallCtx, prevBorrow uint16, wbPhase *bool) {
-	if x := recover(); x != nil {
-		if *wbPhase {
+//go:noinline
+func (st *HostStack) guardFastCallPanic(x any, fc *C.FastCallCtx, prevBorrow uint16) {
+	wbPhase := st.wbPhase
+	st.wbPhase = false
+	if x != nil {
+		if wbPhase {
 			st.poison(x, "apply")
 			atomic.AddUint64(&poisonedStorage, 1)
 		} else {
@@ -720,7 +758,7 @@ func (st *HostStack) guardFastCall(fc *C.FastCallCtx, prevBorrow uint16, wbPhase
 	}
 	st.borrowDepth = prevBorrow
 	if st.fault != nil {
-		if *wbPhase {
+		if wbPhase {
 			fc.wb_failed = 1
 		}
 		fc.result = C.Res{status_code: -1}
@@ -733,9 +771,18 @@ func (st *HostStack) guardFastCall(fc *C.FastCallCtx, prevBorrow uint16, wbPhase
 func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCallCtx) {
 	stack := lookupHandle(uintptr(id))
 	prevBorrow := stack.borrowDepth
-	wbPhase := false
-	defer stack.guardFastCall(fc, prevBorrow, &wbPhase)
+	stack.wbPhase = false
+	done := false
+	defer func() {
+		if !done {
+			stack.guardFastCallPanic(recover(), fc, prevBorrow)
+		}
+	}()
 	if stack.fault != nil {
+		fc.result = C.Res{status_code: -1}
+		fc.call_out_inline = 0
+		fc.direct_ready = 0
+		done = true
 		return
 	}
 	if req == nil {
@@ -743,61 +790,23 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 	}
 	active := &stack.active[len(stack.active)-1]
 	fh := active.fh
-	if fc.pre_commits != 0 {
-		if fh != nil {
-			fh.CommitDirect(int(fc.pre_commits))
-		} else {
-			dc := active.ext.dc
-			if dc == nil {
-				panic("unexpected direct commit")
-			}
-			dc.CommitDirect(int(fc.pre_commits))
-		}
-	}
-	if fc.wb_count != 0 {
-		cnt := int(fc.wb_count)
-		if cnt <= 0 || cnt > C.HOST_WB_INLINE || fc.wb_data == nil || (fh == nil && active.ext.w == nil) || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
-			fc.wb_failed = 1
-			fc.result = C.Res{status_code: -1}
-			return
-		}
-		records := unsafe.Slice((*Change)(unsafe.Pointer(fc.wb_data)), cnt)
-		wbPhase = true
-		var ok bool
-		if fh != nil {
-			ok = fh.Publish(address(fc.wb_addr), records)
-		} else {
-			ok = active.ext.w.Publish(address(fc.wb_addr), records)
-		}
-		wbPhase = false
-		if !ok {
-			fc.wb_failed = 1
-			fc.result = C.Res{status_code: -1}
-			return
-		}
-	}
-	if fc.pending_commits != 0 {
-		if fh != nil {
-			fh.CommitDirect(int(fc.pending_commits))
-		} else {
-			dc := active.ext.dc
-			if dc == nil {
-				panic("unexpected direct commit")
-			}
-			dc.CommitDirect(int(fc.pending_commits))
-		}
-	}
-	if fc.log_count != 0 {
-		if !stack.flushLogsSlice(fc.log_recs, int(fc.log_count), fc.log_data, int(fc.log_data_len)) {
-			fc.wb_failed = 1
-			fc.result = C.Res{status_code: -1}
-			return
-		}
-	}
 	prep := &stack.fcPrep
-	if fh != nil {
+	var directCode []byte
+	if fh != nil && fc.pre_commits == 0 && fc.pending_commits == 0 && fc.log_count == 0 {
+		var wbRecords []Change
+		var wbAddr Address
+		if fc.wb_count != 0 {
+			cnt := int(fc.wb_count)
+			if cnt <= 0 || cnt > C.HOST_WB_INLINE || fc.wb_data == nil || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
+				fc.wb_failed = 1
+				fc.result = C.Res{status_code: -1}
+				done = true
+				return
+			}
+			wbAddr = address(fc.wb_addr)
+			wbRecords = unsafe.Slice((*Change)(unsafe.Pointer(fc.wb_data)), cnt)
+		}
 		fcReq := &stack.fcReq
-		fcReq.Sender = address(req.sender)
 		fcReq.To = address(req.recipient)
 		fcReq.CodeAddress = address(req.code_address)
 		fcReq.Value = word(req.value)
@@ -807,40 +816,118 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 		fcReq.WarmDelegateCost = uint64(req.warm_delegate_cost)
 		fcReq.ColdDelegateCost = uint64(req.cold_delegate_cost)
 		fcReq.Kind = int(req.kind)
-		fcReq.Depth = int(req.depth)
 		fcReq.Static = req.flags&1 != 0
 		fcReq.PragueDelegation = req.prague_delegation != 0
 		fcReq.TryDirect = fc.try_direct != 0
-		fh.PrepareFastCall(fcReq, prep)
+		var wbOK bool
+		directCode, wbOK = fh.PublishAndPrepareFastCall(wbAddr, wbRecords, fcReq, prep)
+		if !wbOK {
+			fc.wb_failed = 1
+			fc.result = C.Res{status_code: -1}
+			done = true
+			return
+		}
 	} else {
-		*prep = FastCallPrep{}
-		if active.ext.fc != nil {
-			fcReq := &stack.fcReq
-			*fcReq = FastCallReq{
-				Sender:           address(req.sender),
-				To:               address(req.recipient),
-				CodeAddress:      address(req.code_address),
-				Value:            word(req.value),
-				AvailableGas:     uint64(req.available_gas),
-				RequestedGas:     uint64(req.requested_gas),
-				ColdSurcharge:    uint64(req.cold_surcharge),
-				WarmDelegateCost: uint64(req.warm_delegate_cost),
-				ColdDelegateCost: uint64(req.cold_delegate_cost),
-				Kind:             int(req.kind),
-				Depth:            int(req.depth),
-				Static:           req.flags&1 != 0,
-				PragueDelegation: req.prague_delegation != 0,
-				TryDirect:        fc.try_direct != 0,
+		if fc.pre_commits != 0 {
+			if fh != nil {
+				fh.CommitDirect(int(fc.pre_commits))
+			} else {
+				dc := active.ext.dc
+				if dc == nil {
+					panic("unexpected direct commit")
+				}
+				dc.CommitDirect(int(fc.pre_commits))
 			}
-			active.ext.fc.PrepareFastCall(fcReq, prep)
+		}
+		if fc.wb_count != 0 {
+			cnt := int(fc.wb_count)
+			if cnt <= 0 || cnt > C.HOST_WB_INLINE || fc.wb_data == nil || (fh == nil && active.ext.w == nil) || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
+				fc.wb_failed = 1
+				fc.result = C.Res{status_code: -1}
+				done = true
+				return
+			}
+			records := unsafe.Slice((*Change)(unsafe.Pointer(fc.wb_data)), cnt)
+			stack.wbPhase = true
+			var ok bool
+			if fh != nil {
+				ok = fh.Publish(address(fc.wb_addr), records)
+			} else {
+				ok = active.ext.w.Publish(address(fc.wb_addr), records)
+			}
+			stack.wbPhase = false
+			if !ok {
+				fc.wb_failed = 1
+				fc.result = C.Res{status_code: -1}
+				done = true
+				return
+			}
+		}
+		if fc.pending_commits != 0 {
+			if fh != nil {
+				fh.CommitDirect(int(fc.pending_commits))
+			} else {
+				dc := active.ext.dc
+				if dc == nil {
+					panic("unexpected direct commit")
+				}
+				dc.CommitDirect(int(fc.pending_commits))
+			}
+		}
+		if fc.log_count != 0 {
+			if !stack.flushLogsSlice(fc.log_recs, int(fc.log_count), fc.log_data, int(fc.log_data_len)) {
+				fc.wb_failed = 1
+				fc.result = C.Res{status_code: -1}
+				done = true
+				return
+			}
+		}
+		if fh != nil {
+			fcReq := &stack.fcReq
+			fcReq.To = address(req.recipient)
+			fcReq.CodeAddress = address(req.code_address)
+			fcReq.Value = word(req.value)
+			fcReq.AvailableGas = uint64(req.available_gas)
+			fcReq.RequestedGas = uint64(req.requested_gas)
+			fcReq.ColdSurcharge = uint64(req.cold_surcharge)
+			fcReq.WarmDelegateCost = uint64(req.warm_delegate_cost)
+			fcReq.ColdDelegateCost = uint64(req.cold_delegate_cost)
+			fcReq.Kind = int(req.kind)
+			fcReq.Static = req.flags&1 != 0
+			fcReq.PragueDelegation = req.prague_delegation != 0
+			fcReq.TryDirect = fc.try_direct != 0
+			directCode = fh.PrepareFastCall(fcReq, prep)
 		} else {
-			fillFastCallFallback(active.ext.h, req, prep)
+			*prep = FastCallPrep{}
+			if active.ext.fc != nil {
+				fcReq := &stack.fcReq
+				*fcReq = FastCallReq{
+					Sender:           address(req.sender),
+					To:               address(req.recipient),
+					CodeAddress:      address(req.code_address),
+					Value:            word(req.value),
+					AvailableGas:     uint64(req.available_gas),
+					RequestedGas:     uint64(req.requested_gas),
+					ColdSurcharge:    uint64(req.cold_surcharge),
+					WarmDelegateCost: uint64(req.warm_delegate_cost),
+					ColdDelegateCost: uint64(req.cold_delegate_cost),
+					Kind:             int(req.kind),
+					Depth:            int(req.depth),
+					Static:           req.flags&1 != 0,
+					PragueDelegation: req.prague_delegation != 0,
+					TryDirect:        fc.try_direct != 0,
+				}
+				directCode = active.ext.fc.PrepareFastCall(fcReq, prep)
+			} else {
+				fillFastCallFallback(active.ext.h, req, prep)
+			}
 		}
 	}
 	req.extra_gas = C.uint64_t(prep.ExtraGas)
 	if prep.OOG {
 		req.oog = 1
 		fc.result = C.Res{status_code: C.EVMC_OUT_OF_GAS}
+		done = true
 		return
 	}
 	req.forwarded_gas = C.uint64_t(prep.ForwardedGas)
@@ -857,9 +944,9 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 		fc.fc_delegate_addr = a(prep.DelegateAddr)
 	}
 	if prep.Mode == 1 {
-		n := len(prep.Code)
+		n := len(directCode)
 		if n > 256 {
-			p := unsafe.SliceData(prep.Code)
+			p := unsafe.SliceData(directCode)
 			stack.pinner.Pin(p)
 			stack.pinned = true
 			fc.code_dst = (*C.uint8_t)(unsafe.Pointer(p))
@@ -877,7 +964,7 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 				fc.code_dst = dst
 				fc.code_heap = 1
 			}
-			copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), n), prep.Code)
+			copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), n), directCode)
 		}
 		fc.direct_code_len = C.size_t(n)
 		fc.direct_sender = a(prep.Sender)
@@ -888,13 +975,14 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 			fc.direct_static = 1
 		}
 		fc.direct_ready = 1
-		prep.Code = nil
+		done = true
 		return
 	}
 	fc.result = C.Res{}
 	if prep.Mode == 2 {
 		fc.fc_empty_ok = 1
 		fc.result.gas_left = C.int64_t(prep.ForwardedGas)
+		done = true
 		return
 	}
 	canBorrowCall := req.kind == C.EVMC_CALL || req.kind == C.EVMC_DELEGATECALL || req.kind == C.EVMC_CALLCODE
@@ -923,7 +1011,15 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 		Delegated:   prep.Delegated,
 		Input:       input,
 	})
+	if n := len(stack.active); n > 0 && n <= 0xffff && stack.borrowOwner == uint16(n) {
+		stack.borrowOwner = 0
+	}
+	stack.borrowDepth = prevBorrow
 	if stack.fault != nil {
+		fc.result = C.Res{status_code: -1}
+		fc.call_out_inline = 0
+		fc.direct_ready = 0
+		done = true
 		return
 	}
 	fc.result.status_code = C.enum_evmc_status_code(r.Status)
@@ -939,6 +1035,7 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 			fc.result.output_data = (*C.uint8_t)(C.CBytes(r.Output))
 		}
 	}
+	done = true
 }
 
 //go:noinline
@@ -999,7 +1096,12 @@ func goState(id C.uintptr_t, q *C.Query) {
 	stack := lookupHandle(uintptr(id))
 	prevBorrow := stack.borrowDepth
 	isCall := q.op == C.CALL || q.op == C.FAST_CALL
-	defer stack.guardQuery(q, prevBorrow, isCall)
+	done := false
+	defer func() {
+		if !done {
+			stack.guardQueryPanic(recover(), q, prevBorrow, isCall)
+		}
+	}()
 	if stack.fault != nil {
 		return
 	}
@@ -1017,6 +1119,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 			if isCall {
 				q.result.status_code = -1
 			}
+			done = stack.fault == nil
 			return
 		}
 	}
@@ -1033,6 +1136,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 			if isCall {
 				q.result.status_code = -1
 			}
+			done = stack.fault == nil
 			return
 		}
 	}
@@ -1067,6 +1171,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 			blob:   w(t.Blob),
 			count:  C.size_t(len(stack.hashes)),
 		}
+		done = true
 		return
 	}
 	if q.op == C.CALL {
@@ -1091,6 +1196,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 					if prep.Mode == 4 {
 						q.result.status_code = C.EVMC_FAILURE
 						q.result.gas_left = 0
+						done = true
 						return
 					}
 					if prep.Mode == 1 {
@@ -1099,6 +1205,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 						q.direct_code_addr = a(prep.Recipient)
 						q.direct_value = w(prep.Value)
 						q.direct_ready = 1
+						done = true
 						return
 					}
 				}
@@ -1115,6 +1222,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 				if prep.Mode == 2 {
 					q.result.status_code = 0
 					q.result.gas_left = m.gas
+					done = true
 					return
 				}
 				if prep.Mode == 1 {
@@ -1149,6 +1257,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 						q.direct_static = 1
 					}
 					q.direct_ready = 1
+					done = true
 					return
 				}
 			}
@@ -1181,6 +1290,10 @@ func goState(id C.uintptr_t, q *C.Query) {
 			Delegated:   m.flags&2 != 0,
 			Input:       input,
 		})
+		if n := len(stack.active); n > 0 && n <= 0xffff && stack.borrowOwner == uint16(n) {
+			stack.borrowOwner = 0
+		}
+		stack.borrowDepth = prevBorrow
 		if stack.fault != nil {
 			return
 		}
@@ -1197,6 +1310,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 				q.result.output_data = (*C.uint8_t)(C.CBytes(r.Output))
 			}
 		}
+		done = true
 		return
 	}
 	if q.op == C.WARM {
@@ -1216,6 +1330,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 					*(*[23]byte)(unsafe.Pointer(&q.hint_code23[0])) = code23
 				}
 			}
+			done = true
 			return
 		}
 	}
@@ -1226,6 +1341,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 	v, n := h.Query(int(q.op), address(q.a), address(q.b), word(q.k), word(q.v), uint64(q.n), unsafe.Slice((*byte)(unsafe.Pointer(q.data)), int(q.len)), topics)
 	q.v = w(v)
 	q.n = C.uint64_t(n)
+	done = true
 }
 
 // Retain at most eight idle 128 MiB native stacks. Saturation starts another
@@ -1391,7 +1507,9 @@ func executeNative(h Host, t *Tx, reuse bool, hashes []Word, m *Message, code []
 		if !reuse || len(stack.active) == 1 {
 			stack.arg.lazy_tx = 1
 			stack.arg.hash_count = C.size_t(len(hashes))
-			stack.hashes = hashes
+			if len(hashes) > 0 || stack.hashes != nil {
+				stack.hashes = hashes
+			}
 		}
 	} else if !t.Reuse || len(stack.active) == 1 {
 		hasTP := active.fh != nil || active.ext.tp != nil
@@ -1606,6 +1724,17 @@ type writer interface {
 	Publish(Address, []Change) bool
 }
 
+//go:noinline
+func (st *HostStack) guardStoragePanic(x any, status *C.int, failed C.int, kind string) {
+	if x != nil {
+		st.poison(x, kind)
+	}
+	if st.fault != nil {
+		atomic.AddUint64(&poisonedStorage, 1)
+		*status = failed
+	}
+}
+
 func (st *HostStack) guardStorage(status *C.int, failed C.int, kind string) {
 	if x := recover(); x != nil {
 		st.poison(x, kind)
@@ -1631,22 +1760,57 @@ func goWBLoad(id C.uintptr_t, addr, key, original, current, wbAddr, wbData *C.ui
 		return -1
 	}
 	stack := lookupHandle(uintptr(id))
-	defer stack.guardStorage(&status, -1, "load")
 	if stack.fault != nil {
+		atomic.AddUint64(&poisonedStorage, 1)
 		return -1
 	}
+	done := false
+	defer func() {
+		if !done {
+			stack.guardStoragePanic(recover(), &status, -1, "load")
+		}
+	}()
 	active := &stack.active[len(stack.active)-1]
 	fh := active.fh
 	if fh != nil {
+		if preCommits == 0 && pendingCommits == 0 {
+			if wbCount == 0 {
+				o, c, warm, ok := fh.ReadSlot(*(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
+				if !ok {
+					done = true
+					return -1
+				}
+				*(*Word)(unsafe.Pointer(original)) = o
+				*(*Word)(unsafe.Pointer(current)) = c
+				done = true
+				return C.int(Bool(warm))
+			}
+			if wbAddr == nil || wbData == nil || wbCount < 0 || wbCount > C.HOST_WB_INLINE || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
+				done = true
+				return -1
+			}
+			records := unsafe.Slice((*Change)(unsafe.Pointer(wbData)), int(wbCount))
+			o, c, warm, ok := fh.PublishAndReadSlot(*(*Address)(unsafe.Pointer(wbAddr)), records, *(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
+			if !ok {
+				done = true
+				return -1
+			}
+			*(*Word)(unsafe.Pointer(original)) = o
+			*(*Word)(unsafe.Pointer(current)) = c
+			done = true
+			return C.int(Bool(warm))
+		}
 		if preCommits != 0 {
 			fh.CommitDirect(int(preCommits))
 		}
 		if wbCount != 0 {
 			if wbAddr == nil || wbData == nil || wbCount < 0 || wbCount > C.HOST_WB_INLINE || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
+				done = true
 				return -1
 			}
 			records := unsafe.Slice((*Change)(unsafe.Pointer(wbData)), int(wbCount))
 			if !fh.Publish(*(*Address)(unsafe.Pointer(wbAddr)), records) {
+				done = true
 				return -1
 			}
 		}
@@ -1655,10 +1819,12 @@ func goWBLoad(id C.uintptr_t, addr, key, original, current, wbAddr, wbData *C.ui
 		}
 		o, c, warm, ok := fh.ReadSlot(*(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
 		if !ok {
+			done = true
 			return -1
 		}
 		*(*Word)(unsafe.Pointer(original)) = o
 		*(*Word)(unsafe.Pointer(current)) = c
+		done = true
 		return C.int(Bool(warm))
 	}
 	if preCommits != 0 {
@@ -1670,10 +1836,12 @@ func goWBLoad(id C.uintptr_t, addr, key, original, current, wbAddr, wbData *C.ui
 	}
 	if wbCount != 0 {
 		if wbAddr == nil || wbData == nil || wbCount < 0 || wbCount > C.HOST_WB_INLINE || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
+			done = true
 			return -1
 		}
 		records := unsafe.Slice((*Change)(unsafe.Pointer(wbData)), int(wbCount))
 		if !active.ext.w.Publish(*(*Address)(unsafe.Pointer(wbAddr)), records) {
+			done = true
 			return -1
 		}
 	}
@@ -1686,10 +1854,12 @@ func goWBLoad(id C.uintptr_t, addr, key, original, current, wbAddr, wbData *C.ui
 	}
 	o, c, warm, ok := active.ext.w.ReadSlot(*(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
 	if !ok {
+		done = true
 		return -1
 	}
 	*(*Word)(unsafe.Pointer(original)) = o
 	*(*Word)(unsafe.Pointer(current)) = c
+	done = true
 	return C.int(Bool(warm))
 }
 
@@ -1782,9 +1952,12 @@ func goDirectRevert(id C.uintptr_t, innerCommits C.int) (ok C.int) {
 	return 1
 }
 
-func (st *HostStack) guardCreateCommit(ok *C.int, wbPhase *bool) {
-	if x := recover(); x != nil {
-		if *wbPhase {
+//go:noinline
+func (st *HostStack) guardCreateCommitPanic(x any, ok *C.int) {
+	wbPhase := st.wbPhase
+	st.wbPhase = false
+	if x != nil {
+		if wbPhase {
 			st.poison(x, "apply")
 			atomic.AddUint64(&poisonedStorage, 1)
 		} else {
@@ -1799,11 +1972,16 @@ func (st *HostStack) guardCreateCommit(ok *C.int, wbPhase *bool) {
 //export goDirectCreateCommit
 func goDirectCreateCommit(id C.uintptr_t, wbAddr, wbData *C.uint8_t, wbCount, preCommits, pendingCommits C.int, code *C.uint8_t, codeLen C.size_t) (ok C.int) {
 	stack := lookupHandle(uintptr(id))
-	wbPhase := false
-	defer stack.guardCreateCommit(&ok, &wbPhase)
 	if stack.fault != nil {
 		return 0
 	}
+	stack.wbPhase = false
+	done := false
+	defer func() {
+		if !done {
+			stack.guardCreateCommitPanic(recover(), &ok)
+		}
+	}()
 	active := &stack.active[len(stack.active)-1]
 	if active.fh == nil {
 		panic("unexpected direct create commit")
@@ -1813,14 +1991,16 @@ func goDirectCreateCommit(id C.uintptr_t, wbAddr, wbData *C.uint8_t, wbCount, pr
 	}
 	if wbCount != 0 {
 		if wbAddr == nil || wbData == nil || wbCount < 0 || wbCount > C.HOST_WB_INLINE || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
+			done = true
 			return 0
 		}
-		wbPhase = true
+		stack.wbPhase = true
 		if !active.fh.Publish(*(*Address)(unsafe.Pointer(wbAddr)), unsafe.Slice((*Change)(unsafe.Pointer(wbData)), int(wbCount))) {
-			wbPhase = false
+			stack.wbPhase = false
+			done = true
 			return 0
 		}
-		wbPhase = false
+		stack.wbPhase = false
 	}
 	if pendingCommits != 0 {
 		active.fh.CommitDirect(int(pendingCommits))
@@ -1828,11 +2008,13 @@ func goDirectCreateCommit(id C.uintptr_t, wbAddr, wbData *C.uint8_t, wbCount, pr
 	var deployed []byte
 	if codeLen > 0 {
 		if code == nil || codeLen > 0x7fffffff {
+			done = true
 			return 0
 		}
 		deployed = unsafe.Slice((*byte)(unsafe.Pointer(code)), int(codeLen))
 	}
 	active.fh.FinishDirectCreate(deployed)
+	done = true
 	return 1
 }
 
@@ -1861,10 +2043,17 @@ var totals = func() *[12]uint64 {
 	return (*[12]uint64)(unsafe.Pointer(&b[0]))
 }()
 
+const (
+	traceInAttemptBit uint32 = 1 << 31
+	traceAbortMask    uint32 = 0x7fff
+	traceRootShift           = 15
+	traceRootMask     uint32 = 0xffff
+)
+
+// Trace packs frame accounting into 8 bytes so vm.EVM stays in its 480-byte size class.
 type Trace struct {
-	nested    uint64
-	attempt   [3]uint64
-	inAttempt bool
+	nested uint32 // nested frame count (both serial and inside an OCC attempt)
+	meta   uint32 // bit 31 = inAttempt, bits 30..15 = root frames, bits 14..0 = dependency aborts
 }
 
 var occ [6]uint64
@@ -1872,37 +2061,44 @@ var conflicts, acknowledged, publishedAborts, unscopedAborts uint64
 
 func (t *Trace) DependencyAbort(fault bool) {
 	atomic.AddUint64(&conflicts, 1)
-	if !t.inAttempt {
+	if t.meta&traceInAttemptBit == 0 {
 		atomic.AddUint64(&unscopedAborts, 1)
 	}
 	if fault {
 		atomic.AddUint64(&acknowledged, 1)
 	}
-	t.attempt[2]++
+	if t.meta&traceAbortMask < traceAbortMask {
+		t.meta++
+	}
 }
 
-func (t *Trace) BeginAttempt() { t.attempt = [3]uint64{}; t.nested = 0; t.inAttempt = true }
+func (t *Trace) BeginAttempt() { t.nested = 0; t.meta = traceInAttemptBit }
 func (t *Trace) Dispatch(depth int) {
-	if t.inAttempt {
+	if t.meta&traceInAttemptBit != 0 {
 		if depth > 0 {
-			t.attempt[1]++
+			t.nested++
 		} else {
-			t.attempt[0]++
+			t.meta += 1 << traceRootShift
 		}
 	}
 }
 func (t *Trace) EndAttempt() [3]uint64 {
-	t.inAttempt = false
+	m := t.meta
+	a0 := uint64((m >> traceRootShift) & traceRootMask)
+	a1 := uint64(t.nested)
+	a2 := uint64(m & traceAbortMask)
+	t.nested = 0
+	t.meta = 0
 	i := 0
 	if Replacement {
 		i = 6
 	}
-	atomic.AddUint64(&totals[i], t.attempt[0])
-	atomic.AddUint64(&totals[i+1], t.attempt[1])
+	atomic.AddUint64(&totals[i], a0)
+	atomic.AddUint64(&totals[i+1], a1)
 	atomic.AddUint64(&occ[0], 1)
-	atomic.AddUint64(&occ[1], t.attempt[0])
-	atomic.AddUint64(&occ[2], t.attempt[1])
-	return t.attempt
+	atomic.AddUint64(&occ[1], a0)
+	atomic.AddUint64(&occ[2], a1)
+	return [3]uint64{a0, a1, a2}
 }
 func PublishAttempt(a [3]uint64) {
 	if a[2] != 0 {
@@ -1914,14 +2110,14 @@ func PublishAttempt(a [3]uint64) {
 }
 
 func (t *Trace) RecordNested(n uint64) {
-	if t.inAttempt {
+	if t.meta&traceInAttemptBit != 0 {
 		return
 	}
-	t.nested += n
+	t.nested += uint32(n)
 }
 
-func (t *Trace) Record(depth int, gas uint64, pre, system bool, to Address, r Result) {
-	if t.inAttempt {
+func (t *Trace) RecordFrame(depth int, pre, system bool) {
+	if t.meta&traceInAttemptBit != 0 {
 		return
 	}
 	if depth > 0 {
@@ -1937,13 +2133,14 @@ func (t *Trace) Record(depth int, gas uint64, pre, system bool, to Address, r Re
 	} else if pre {
 		i += 2
 	}
-	if !system && !pre {
-		t.attempt[0]++
-		t.attempt[1] += t.nested
-	}
-	if t.nested != 0 {
-		atomic.AddUint64(&totals[i+1], t.nested)
+	nested := uint64(t.nested)
+	if nested != 0 {
+		atomic.AddUint64(&totals[i+1], nested)
 		t.nested = 0
 	}
 	atomic.AddUint64(&totals[i], 1)
+}
+
+func (t *Trace) Record(depth int, gas uint64, pre, system bool, to Address, r Result) {
+	t.RecordFrame(depth, pre, system)
 }

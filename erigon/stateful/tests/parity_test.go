@@ -5,15 +5,65 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
 	"github.com/holiman/uint256"
 )
+
+type recordingStateWriter struct {
+	entries []string
+}
+
+func (w *recordingStateWriter) UpdateAccountData(address accounts.Address, original, account *accounts.Account) error {
+	w.entries = append(w.entries, fmt.Sprintf("acct:%x:n=%d:b=%s:ch=%x", address.Value(), account.Nonce, account.Balance.Hex(), account.CodeHash.Value()))
+	return nil
+}
+
+func (w *recordingStateWriter) UpdateAccountCode(address accounts.Address, incarnation uint64, codeHash accounts.CodeHash, code []byte) error {
+	w.entries = append(w.entries, fmt.Sprintf("code:%x:inc=%d:len=%d:ch=%x", address.Value(), incarnation, len(code), codeHash.Value()))
+	return nil
+}
+
+func (w *recordingStateWriter) DeleteAccount(address accounts.Address, original *accounts.Account) error {
+	w.entries = append(w.entries, fmt.Sprintf("del:%x", address.Value()))
+	return nil
+}
+
+func (w *recordingStateWriter) WriteAccountStorage(address accounts.Address, incarnation uint64, key accounts.StorageKey, original, value uint256.Int) error {
+	w.entries = append(w.entries, fmt.Sprintf("sto:%x:%x:%s->%s", address.Value(), key.Value(), original.Hex(), value.Hex()))
+	return nil
+}
+
+func (w *recordingStateWriter) CreateContract(address accounts.Address) error {
+	w.entries = append(w.entries, fmt.Sprintf("create:%x", address.Value()))
+	return nil
+}
+
+func (w *recordingStateWriter) canonical() string {
+	sort.Strings(w.entries)
+	return strings.Join(w.entries, "|")
+}
+
+type highAddrPrecompile struct{}
+
+func (highAddrPrecompile) RequiredGas(input []byte) uint64 { return 15 }
+func (highAddrPrecompile) Run(input []byte) ([]byte, error) {
+	out := make([]byte, 32)
+	out[31] = 0x7e
+	if len(input) > 0 {
+		out[30] = input[0] ^ 0x55
+	}
+	return out, nil
+}
+func (highAddrPrecompile) Name() string { return "HIGH_ADDR_TEST" }
 
 func newErigonOsakaCfg(tb testing.TB) *Config {
 	tb.Helper()
@@ -665,6 +715,196 @@ func TestDifferentialStateParity(t *testing.T) {
 			t.Fatalf("warm revert/repeat failed: err=%v out=%x", e6, o6)
 		}
 		t.Logf("parity direct-warm-revert left=%d val=%x", l6.Execution, o6[31])
+	}
+
+	// 9. External outer snapshot + RevertToSnapshot across committed root Call
+	// (storage, access list, refund, logs, and nested CREATE must all roll back).
+	{
+		cfg := newErigonOsakaCfg(t)
+		inner := "6008600a5f3960085ff3602a5f5260205ff3"
+		// Set slot 0 -> 1 -> 0 (+19900 refund), set slot 1 -> 0xab, emit LOG1, deploy child via CREATE, return child addr.
+		rootHex := "60015f555f5f5560ab60015560cc60205fa1601260235f3960125f5ff05f5260205ff3" + inner
+		rootCode, _ := hex.DecodeString(rootHex)
+		rootAddr := accounts.InternAddress(common.HexToAddress("0xf901"))
+		_ = cfg.State.CreateAccount(rootAddr, true)
+		_ = cfg.State.SetCode(rootAddr, rootCode, tracing.CodeChangeUnspecified)
+
+		vmenv := NewEnv(cfg)
+		rules := vmenv.ChainRules()
+		cfg.State.Prepare(rules, cfg.Origin, cfg.Coinbase, rootAddr, vm.ActivePrecompiles(rules), nil)
+		outerSnap := cfg.State.PushSnapshot()
+		refundBefore := cfg.State.GetRefund()
+		logsBefore := len(cfg.State.Logs())
+		out, left, _, err := vmenv.Call(cfg.Origin, rootAddr, nil, mdgas.SplitTxnGasLimit(cfg.GasLimit, 0, rules, false), cfg.Value, false)
+		if err != nil || len(out) != 32 {
+			t.Fatalf("outer-snap call failed: err=%v out=%x", err, out)
+		}
+		deployed := accounts.InternAddress(common.BytesToAddress(out))
+		k1 := accounts.InternKey(common.Hash{31: 1})
+		if v, _ := cfg.State.GetState(rootAddr, k1); v.Uint64() != 0xab {
+			t.Fatalf("outer-snap pre-revert slot1=%d", v.Uint64())
+		}
+		if !cfg.State.AddressInAccessList(deployed) || cfg.State.GetRefund() <= refundBefore || len(cfg.State.Logs()) != logsBefore+1 {
+			t.Fatalf("outer-snap pre-revert state missing: al=%v refund=%d logs=%d", cfg.State.AddressInAccessList(deployed), cfg.State.GetRefund(), len(cfg.State.Logs()))
+		}
+		cfg.State.RevertToSnapshot(outerSnap, nil)
+		cfg.State.PopSnapshot(outerSnap)
+		if v, _ := cfg.State.GetState(rootAddr, k1); !v.IsZero() {
+			t.Fatalf("outer-snap revert leaked slot1=%d", v.Uint64())
+		}
+		if exists, _ := cfg.State.Exist(deployed); exists {
+			t.Fatalf("outer-snap revert leaked deployed contract")
+		}
+		if cfg.State.AddressInAccessList(deployed) {
+			t.Fatalf("outer-snap revert leaked access list")
+		}
+		if cfg.State.GetRefund() != refundBefore || len(cfg.State.Logs()) != logsBefore {
+			t.Fatalf("outer-snap revert leaked refund/logs: refund=%d/%d logs=%d/%d", cfg.State.GetRefund(), refundBefore, len(cfg.State.Logs()), logsBefore)
+		}
+		t.Logf("parity outer-snapshot-revert left=%d refund=%d logs=%d", left.Execution, cfg.State.GetRefund(), len(cfg.State.Logs()))
+	}
+
+	// 10. Interleaved txUndo + ibs.journal LIFO revert (direct SSTORE -> fallback ETH value CALL
+	// + CREATE + LOG -> middle revert -> sibling commit + FinalizeTx StateWriter diff) and root revert.
+	{
+		for _, rootRevert := range []bool{false, true} {
+			cfg := newErigonOsakaCfg(t)
+			valSink := common.HexToAddress("0xfa01")
+			gcAddr := common.HexToAddress("0xfa02")
+			midAddr := common.HexToAddress("0xfa03")
+			sibAddr := common.HexToAddress("0xfa04")
+			rootAddr := common.HexToAddress("0xfa10")
+
+			// valSink (called with 5 wei -> forces fallback Host.Call -> ibs.journal): writes slot 0=0x22, returns.
+			valSinkCode, _ := hex.DecodeString("60225f5500")
+			// gcAddr (direct call after fallback): writes slot 0=0x33, emits LOG1, deploys 1B STOP via CREATE.
+			gcCode, _ := hex.DecodeString("60335f5560aa60205fa16360015ff35f526004601c5ff05000")
+			// midAddr: writes slot 0=0x11 (txUndo), sends 5 wei to valSink (ibs.journal), calls gcAddr (txUndo), then REVERTS!
+			midCode, _ := hex.DecodeString(fmt.Sprintf(
+				"60115f555f5f5f5f600573%x5af1505f5f5f5f5f73%x5af1505f5ffd",
+				valSink[:], gcAddr[:],
+			))
+			// sibAddr: writes slot 0=0x44, slot 1=0x55, emits LOG1, calls identity precompile 0x04, returns.
+			sibCode, _ := hex.DecodeString("60445f55605560015560bb60205fa1602a5f5260205f60205f60045afa5060205ff3")
+			stopOp := "f3"
+			if rootRevert {
+				stopOp = "fd"
+			}
+			// rootAddr: writes slot 0=0x09, calls midAddr (reverts), calls sibAddr (commits), returns/reverts.
+			rootCode, _ := hex.DecodeString(fmt.Sprintf(
+				"60095f555f5f5f5f5f73%x5af15060205f5f5f5f73%x5af15060205f%s",
+				midAddr[:], sibAddr[:], stopOp,
+			))
+			for _, item := range []struct {
+				addr common.Address
+				code []byte
+			}{
+				{valSink, valSinkCode},
+				{gcAddr, gcCode},
+				{midAddr, midCode},
+				{sibAddr, sibCode},
+				{rootAddr, rootCode},
+			} {
+				ia := accounts.InternAddress(item.addr)
+				_ = cfg.State.CreateAccount(ia, true)
+				_ = cfg.State.SetCode(ia, item.code, tracing.CodeChangeUnspecified)
+			}
+			_ = cfg.State.SetBalance(accounts.InternAddress(midAddr), *uint256.NewInt(100), 0)
+			// Finalize setup cleanly so FinalizeTx below reflects strictly this tx's mutations.
+			rules := NewEnv(cfg).ChainRules()
+			if err := cfg.State.FinalizeTx(rules, state.NewNoopWriter()); err != nil {
+				t.Fatal(err)
+			}
+			cfg.State.ResetLogs()
+
+			out, left, err := Call(accounts.InternAddress(rootAddr), nil, cfg)
+			if (err != nil) != rootRevert {
+				t.Fatalf("interleaved rootRevert=%v err=%v", rootRevert, err)
+			}
+			if !rootRevert && (len(out) != 32 || out[31] != 0x2a) {
+				t.Fatalf("interleaved commit bad out=%x", out)
+			}
+			sw := &recordingStateWriter{}
+			if fErr := cfg.State.FinalizeTx(rules, sw); fErr != nil {
+				t.Fatal(fErr)
+			}
+			t.Logf("parity interleaved-lifo rev=%v left=%d logs=%d sw=%s", rootRevert, left.Execution, len(cfg.State.Logs()), sw.canonical())
+		}
+	}
+
+	// 11. Undo buffer overflow (>128 cold access-list entries + >64 storage writes in one tx),
+	// verifying both commit and revert against stock plus FinalizeTx StateWriter output.
+	{
+		for _, rev := range []bool{false, true} {
+			cfg := newErigonOsakaCfg(t)
+			stopOp := "f3"
+			if rev {
+				stopOp = "fd"
+			}
+			// Loop i = 150 down to 1: SSTORE(i, i^0x5a).
+			code, _ := hex.DecodeString("60965b80605a18815560019003806002575060205f" + stopOp)
+			addr := accounts.InternAddress(common.HexToAddress("0xfb01"))
+			_ = cfg.State.CreateAccount(addr, true)
+			_ = cfg.State.SetCode(addr, code, tracing.CodeChangeUnspecified)
+			rules := NewEnv(cfg).ChainRules()
+			_ = cfg.State.FinalizeTx(rules, state.NewNoopWriter())
+
+			_, left, err := Call(addr, nil, cfg)
+			if (err != nil) != rev {
+				t.Fatalf("undo-overflow rev=%v err=%v", rev, err)
+			}
+			for i := 1; i <= 150; i++ {
+				v, _ := cfg.State.GetState(addr, accounts.InternKey(common.Hash{31: byte(i)}))
+				want := uint64(i ^ 0x5a)
+				if rev {
+					want = 0
+				}
+				if v.Uint64() != want {
+					t.Fatalf("undo-overflow rev=%v slot=%d got=%d want=%d", rev, i, v.Uint64(), want)
+				}
+			}
+			sw := &recordingStateWriter{}
+			if fErr := cfg.State.FinalizeTx(rules, sw); fErr != nil {
+				t.Fatal(fErr)
+			}
+			t.Logf("parity undo-overflow rev=%v left=%d swlen=%d", rev, left.Execution, len(sw.entries))
+		}
+	}
+
+	// 12. Custom SetPrecompiles override at a high non-zero-prefix address (root + nested CALL).
+	{
+		cfg := newErigonOsakaCfg(t)
+		highRaw := common.HexToAddress("0x1234567890abcdef1234567890abcdef12345678")
+		highAddr := accounts.InternAddress(highRaw)
+		// Put contract code at highAddr too, so if precompile filter wrongly skipped custom
+		// precompile dispatch, it would execute bytecode returning 0x11 instead of 0x7e.
+		decoyCode, _ := hex.DecodeString("60115f5260205ff3")
+		_ = cfg.State.CreateAccount(highAddr, true)
+		_ = cfg.State.SetCode(highAddr, decoyCode, tracing.CodeChangeUnspecified)
+		callerCode, _ := hex.DecodeString(fmt.Sprintf(
+			"60aa5f5360205f60015f5f73%x5af15060205ff3",
+			highRaw[:],
+		))
+		callerAddr := accounts.InternAddress(common.HexToAddress("0xfc01"))
+		_ = cfg.State.CreateAccount(callerAddr, true)
+		_ = cfg.State.SetCode(callerAddr, callerCode, tracing.CodeChangeUnspecified)
+
+		vmenv := NewEnv(cfg)
+		rules := vmenv.ChainRules()
+		cfg.State.Prepare(rules, cfg.Origin, cfg.Coinbase, callerAddr, vm.ActivePrecompiles(rules), nil)
+		custom := vm.ActivePrecompiledContracts(rules)
+		custom[highAddr] = highAddrPrecompile{}
+		vmenv.SetPrecompiles(custom)
+
+		rootOut, rootLeft, _, rootErr := vmenv.Call(cfg.Origin, highAddr, []byte{0xaa}, mdgas.SplitTxnGasLimit(cfg.GasLimit, 0, rules, false), cfg.Value, false)
+		if rootErr != nil || len(rootOut) != 32 || rootOut[31] != 0x7e || rootOut[30] != (0xaa^0x55) {
+			t.Fatalf("custom precompile root failed: err=%v out=%x", rootErr, rootOut)
+		}
+		nestedOut, nestedLeft, _, nestedErr := vmenv.Call(cfg.Origin, callerAddr, nil, mdgas.SplitTxnGasLimit(cfg.GasLimit, 0, rules, false), cfg.Value, false)
+		if nestedErr != nil || len(nestedOut) != 32 || nestedOut[31] != 0x7e || nestedOut[30] != (0xaa^0x55) {
+			t.Fatalf("custom precompile nested failed: err=%v out=%x", nestedErr, nestedOut)
+		}
+		t.Logf("parity custom-precompile-high rootLeft=%d nestedLeft=%d out=%x", rootLeft.Execution, nestedLeft.Execution, nestedOut[30:32])
 	}
 }
 
