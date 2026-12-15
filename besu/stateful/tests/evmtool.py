@@ -12,14 +12,15 @@ CASES = {
     "increment": "5f54600101805f555f5260205ff3",
     "revert_write": "602a5f5560055f5260205ffd",
     "copy_8k": "602a5f526120005ff3",
+    "fees": "345f523a6020524a60405260605ff3",  # CALLVALUE, GASPRICE, BLOBBASEFEE
     "hash": "602a5f5260205f205f5260205ff3",
 }
 
 
-def invoke(java, cp, code, env):
+def invoke(java, cp, code, env, options):
     command = [java, "-XX:ActiveProcessorCount=2", "--enable-native-access=ALL-UNNAMED",
                "-cp", cp, "org.hyperledger.besu.evmtool.EvmTool", "--fork=Osaka",
-               "--gas=1000000", "--notime", "--repeat=3", "--code=0x" + code]
+               "--gas=1000000", "--notime", "--repeat=3", "--code=0x" + code, *options]
     raw = subprocess.check_output(command, env=env, text=True)
     # EvmTool prints a revert reason before the JSON result.
     *prefix, line = raw.strip().splitlines()
@@ -48,10 +49,22 @@ def run(dist, tree, library, tmp):
         baseline.pop(key, None)
     for case, code in CASES.items():
         coverage = tmp / (case + ".jsonl")
-        expected = invoke(jdk / "java", cp, code, baseline)
+        options = []
+        if case == "fees":
+            genesis = tmp / "funded.json"
+            genesis.write_text(json.dumps({
+                "config": {"chainId": 1, "ethash": {}},
+                "gasLimit": "0x1c9c380", "difficulty": "0x1",
+                "alloc": {"000000000000000000000000000073656e646572": {"balance": "1000000"}},
+            }))
+            options = [f"--prestate={genesis}", "--value=37", "--price=42", "--blob-price=19"]
+        expected = invoke(jdk / "java", cp, code, baseline, options)
+        if case == "fees" and expected["output"] != "0x" + "".join(
+                f"{word:064x}" for word in (37, 42, 19)):
+            raise ValueError("unexpected fee fixture result")
         env = dict(baseline, BESU_ENGINE="guillotine", BESU_JNI=str(jni),
                    GUILLOTINE_EVMC_LIB=str(library), COVERAGE=str(coverage))
-        actual = invoke(jdk / "java", str(tmp) + os.pathsep + cp, code, env)
+        actual = invoke(jdk / "java", str(tmp) + os.pathsep + cp, code, env, options)
         if actual != expected:
             raise ValueError(f"{case} result differs from stock Besu")
         records = [json.loads(line) for line in coverage.read_text().splitlines()]

@@ -68,7 +68,6 @@ final class FullHost {
   private final int evmcRev;
   private final Scratch scratch;
   private final Address recipient;
-  private final byte[] recipientBytes;
   private final long recLo;
   private final long recHi;
   private final int recTail;
@@ -81,8 +80,9 @@ final class FullHost {
     this.evmcRev = evmcRev;
     this.scratch = scratchFor(f);
     this.recipient = f.getRecipientAddress();
-    this.recipientBytes = exact(recipient.getBytes());
-    ByteBuffer rb = ByteBuffer.wrap(this.recipientBytes).order(ByteOrder.nativeOrder());
+    // FullHost is constructed immediately before run. Stage the recipient once.
+    ByteBuffer rb = scratch.io;
+    rb.put(0, bytes(recipient), 0, 20);
     this.recLo = rb.getLong(0);
     this.recHi = rb.getLong(8);
     this.recTail = rb.getInt(16);
@@ -179,7 +179,7 @@ final class FullHost {
     var block = f.getBlockValues();
     var hashes = f.getVersionedHashes().orElse(List.of());
     int total = 224 + hashes.size() * 32;
-    putWord32(out, 0, f.getGasPrice().toBytes());
+    putWord32(out, 0, f.getGasPrice().toUInt256());
     out.put(32, bytes(f.getOriginatorAddress()), 0, 20);
     out.put(52, bytes(f.getMiningBeneficiary()), 0, 20);
     out.putLong(72, block.getNumber());
@@ -187,8 +187,8 @@ final class FullHost {
     out.putLong(88, block.getGasLimit());
     putWord32(out, 96, block.getMixHashOrPrevRandao());
     putWord32(out, 128, evm.getChainId().orElseThrow());
-    putWord32(out, 160, block.getBaseFee().orElse(Wei.ZERO).toBytes());
-    putWord32(out, 192, f.getBlobGasPrice().toBytes());
+    putWord32(out, 160, block.getBaseFee().orElse(Wei.ZERO).toUInt256());
+    putWord32(out, 192, f.getBlobGasPrice().toUInt256());
     int off = 224;
     for (var hash : hashes) {
       putWord32(out, off, hash.getBytes());
@@ -202,10 +202,9 @@ final class FullHost {
         f.getMaxStackSize() != 1024 || tracer.tracesOperations())
       throw new IllegalStateException("Unsupported frame entry or operation tracer");
     ByteBuffer io = scratch.io;
-    io.put(0, recipientBytes, 0, 20);
     io.put(20, bytes(f.getSenderAddress()), 0, 20);
     io.put(40, bytes(f.getContractAddress()), 0, 20);
-    putWord32(io, 60, f.getApparentValue().toBytes());
+    putWord32(io, 60, f.getApparentValue().toUInt256());
 
     Bytes inputBytes = f.getInputData();
     int inSize = inputBytes.size();

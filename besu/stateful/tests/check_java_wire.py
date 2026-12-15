@@ -57,10 +57,10 @@ def main():
 
     # 3. Direct-buffer byte offset parity (io + wb)
     for stmt in (
-        "io.put(0, recipientBytes, 0, 20);",
+        "rb.put(0, bytes(recipient), 0, 20);",
         "io.put(20, bytes(f.getSenderAddress()), 0, 20);",
         "io.put(40, bytes(f.getContractAddress()), 0, 20);",
-        "putWord32(io, 60, f.getApparentValue().toBytes());",
+        "putWord32(io, 60, f.getApparentValue().toUInt256());",
         "io.put(92, exact(inputBytes), 0, inSize);",
         "int status = (int) io.getLong(0);",
         "long left = io.getLong(8);",
