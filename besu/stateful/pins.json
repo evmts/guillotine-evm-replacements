@@ -1,0 +1,19 @@
+{
+  "guillotine": {
+    "repository": "https://github.com/evmts/guillotine.git",
+    "branch": "main",
+    "commit": "d2462d8c634f966bce325cf2b49dcff12a3a80f7",
+    "evmc_builder": "../../evmc/stateful/prepare.sh"
+  },
+  "besu": {
+    "repository": "https://github.com/besu-eth/besu.git",
+    "version": "26.11.3",
+    "commit": "88978bb4849f97fc0413636d243bbbe0b90c47f1",
+    "provenance_note": "C JNI host derived from verified Osaka-era besu/verified-host.c; upstream Besu 26.11.3 Java injection targets verified against EVM.java, MessageCallProcessor.java, and ContractCreationProcessor.java. Historical Java archive in host-audit was Prague-era; Java files here are updated for Cancun/Prague/Osaka with strict wire parity and require OpenJDK 25 compilation on the Linux build host."
+  },
+  "headers": "../../c-stateful",
+  "expb_windows": {
+    "prior_only_training": [26607930, 26608029],
+    "scored_benchmark": [26608030, 26609029]
+  }
+}
