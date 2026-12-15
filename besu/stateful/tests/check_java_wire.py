@@ -34,7 +34,7 @@ def main():
 
     # 2. Exact JNI method signatures C <-> Java
     for sig in (
-        'private native byte[] execute(byte[] code, byte[] largeInput, int inlineInputLen,',
+        'private native byte[] executePacked(byte[] code, byte[] largeInput, int inlineInputLen,',
         'private long dispatchIO(int op, int arg1, long arg2)',
         'private void emitLogLarge(byte[] data, int topicsCount, int wbCount)',
         'private byte[] childCall(byte[] largeInput, int inlineInputLen, long gas, int wbCount)',
@@ -47,6 +47,13 @@ def main():
         'GetMethodID(e, cls, "childCall", "([BIJI)[B")',
     ):
         assert c_sig in host_c, f"Missing C JNI lookup: {c_sig}"
+
+    assert "Java_org_hyperledger_besu_evm_FullHost_executePacked(" in host_c
+    for region in ("IO", "WB"):
+        assert f"int {region}_CAP = 8192;" in full_java
+        assert f"#define BESU_{region}_MIN_CAP 8192" in host_c
+    assert "arena.slice(IO_CAP, WB_CAP)" in full_java
+    assert "arena.slice(IO_CAP + WB_CAP, txCapacity)" in full_java
 
     # 3. Direct-buffer byte offset parity (io + wb)
     for stmt in (

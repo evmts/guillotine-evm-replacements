@@ -24,9 +24,9 @@
 #include "writeback.h"
 
 extern JNIEXPORT jlongArray JNICALL Java_org_hyperledger_besu_evm_FullHost_processStats(JNIEnv *e, jclass cls);
-extern JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_execute(
+extern JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacked(
     JNIEnv *e, jobject obj, jbyteArray code, jbyteArray largeInput, jint inlineInputLen,
-    jobject ioBuf, jobject wbBuf, jobject txBuf, jint txLen, jint rev, jint depth,
+    jobject arena, jint txLen, jint rev, jint depth,
     jboolean readonly, jlong gas, jlongArray detailedFields);
 
 typedef enum { OBJ_BYTES = 1, OBJ_LONGS, OBJ_DIRBUF, OBJ_HOST, OBJ_CLASS, OBJ_EXC } ObjKind;
@@ -70,10 +70,10 @@ typedef struct {
 } World;
 
 typedef struct {
-    uint8_t io[8192];
-    uint8_t wb[8192];
-    uint8_t tx[4096];
-    MockObj io_obj, wb_obj, tx_obj, host_obj;
+    uint8_t arena[8192 + 8192 + 224 + 32 * 128];
+    jint tx_len;
+    uint8_t *io, *wb, *tx;
+    MockObj arena_obj, host_obj;
     uint8_t recipient[20];
     int64_t block_number;
     int rev;
@@ -108,7 +108,7 @@ static struct mock_jmethodID g_mid_child = {3};
 static pthread_mutex_t g_jni_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_get_object_class_calls;
 static uint64_t g_get_method_id_calls;
-static uint64_t g_get_direct_buf_calls;
+static uint64_t g_get_direct_buf_calls, g_get_capacity_calls;
 static uint64_t g_new_byte_array_calls;
 static int64_t g_live_local_refs;
 
@@ -265,6 +265,7 @@ static void *jni_GetDirectBufferAddress(JNIEnv *e, jobject buf) {
 static jlong jni_GetDirectBufferCapacity(JNIEnv *e, jobject buf) {
     (void)e; MockObj *m = buf;
     assert(m && m->kind == OBJ_DIRBUF);
+    pthread_mutex_lock(&g_jni_mu); g_get_capacity_calls++; pthread_mutex_unlock(&g_jni_mu);
     return (jlong)m->len;
 }
 
@@ -445,7 +446,7 @@ static jobject jni_CallObjectMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) 
         in_copy = malloc(in_len); memcpy(in_copy, li->data, in_len);
     }
 
-    // Snapshot & reenter execute() at depth + 1 (passing NULL for ioBuf/wbBuf/txBuf to prove depth>0 reuse!)
+    // Snapshot & reenter execute() at depth + 1 (passing NULL for the packed buffer to prove depth>0 reuse!)
     assert(s->n_snaps < MAX_SNAPS);
     s->snaps[s->n_snaps++] = s->world;
     uint8_t prev_rec[20];
@@ -473,9 +474,9 @@ static jobject jni_CallObjectMethod(JNIEnv *e, jobject obj, jmethodID mid, ...) 
 
     Acct *target = find_acct(s, ctr);
     MockObj code_arr = { .kind = OBJ_BYTES, .len = target ? target->code_len : 0, .data = (void *)(target ? target->code : NULL) };
-    jbyteArray child_large_out = Java_org_hyperledger_besu_evm_FullHost_execute(
+    jbyteArray child_large_out = Java_org_hyperledger_besu_evm_FullHost_executePacked(
         e, obj, (target && target->code_len) ? &code_arr : NULL, exec_large_in, exec_inline_in,
-        NULL, NULL, NULL, -1, s->rev, s->depth, (flags & 1) != 0, gas, NULL);
+        NULL, -1, s->rev, s->depth, (flags & 1) != 0, gas, NULL);
 
     s->depth--;
     free(in_copy);
@@ -542,9 +543,11 @@ static void init_besu(BesuState *s, int64_t block_num, int rev) {
     s->block_number = block_num;
     s->rev = rev;
     s->recipient[19] = 0x55;
-    s->io_obj = (MockObj){ .kind = OBJ_DIRBUF, .len = sizeof s->io, .data = s->io };
-    s->wb_obj = (MockObj){ .kind = OBJ_DIRBUF, .len = sizeof s->wb, .data = s->wb };
-    s->tx_obj = (MockObj){ .kind = OBJ_DIRBUF, .len = sizeof s->tx, .data = s->tx };
+    s->io = s->arena;
+    s->wb = s->arena + 8192;
+    s->tx = s->arena + 16384;
+    s->tx_len = 256;
+    s->arena_obj = (MockObj){ .kind = OBJ_DIRBUF, .len = sizeof s->arena, .data = s->arena };
     s->host_obj = (MockObj){ .kind = OBJ_HOST, .data = s };
     int64_t ts = 1700000000, gl = 30000000;
     memcpy(s->tx + 72, &block_num, 8);
@@ -582,9 +585,9 @@ static TopRes run_top(JNIEnv *e, BesuState *s, const uint8_t *code, size_t code_
     MockObj code_arr = { .kind = OBJ_BYTES, .len = code_len, .data = (void *)code };
 
     s->snaps[s->n_snaps++] = s->world;
-    jbyteArray out = Java_org_hyperledger_besu_evm_FullHost_execute(
+    jbyteArray out = Java_org_hyperledger_besu_evm_FullHost_executePacked(
         e, &s->host_obj, code_len ? &code_arr : NULL, large_in, inline_in,
-        &s->io_obj, &s->wb_obj, &s->tx_obj, 256, s->rev, 0, 0, gas, detailed);
+        &s->arena_obj, s->tx_len, s->rev, 0, 0, gas, detailed);
     if (tls_thrown_exc) {
         s->world = s->snaps[--s->n_snaps];
         tr.status = -99;
@@ -718,6 +721,17 @@ int main(int argc, char **argv) {
     JNIEnv env = &g_jni;
     BesuState *s = calloc(1, sizeof *s);
 
+    // Read the final BLOBHASH from a context larger than the initial 4096 bytes.
+    {
+        uint8_t code[] = {0x60, 127, 0x49, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3};
+        init_besu(s, 99, EVMC_OSAKA);
+        s->tx_len = 224 + 32 * 128;
+        s->tx[s->tx_len - 1] = 0xa5;
+        add_acct(s, 0x55, code, sizeof code, 1);
+        TopRes r = run_top(&env, s, code, sizeof code, NULL, 0, 100000, NULL);
+        assert(r.status == 0 && r.out_len == 32 && r.out_data[31] == 0xa5);
+    }
+
     // 1. Coalesced write-back on LOG3 (ERC-20 transfer pattern) + execute return:
     //    SSTORE(0, 0x11), SSTORE(1, 0x22), LOG3(32B), SSTORE(2, 0x33), RETURN(32B)
     //    -> ZERO standalone op 17 calls! First batch piggybacked onto LOG3, second onto execute return!
@@ -798,7 +812,7 @@ int main(int argc, char **argv) {
         ep1(&parent, 64); ep1(&parent, 0); e1(&parent, 0xf3);
 
         uint64_t nba0 = g_new_byte_array_calls;
-        uint64_t dbuf0 = g_get_direct_buf_calls;
+        uint64_t dbuf0 = g_get_direct_buf_calls, cap0 = g_get_capacity_calls;
         init_besu(s, 200, EVMC_OSAKA);
         add_acct(s, 0x55, parent.buf, parent.len, 1);
         add_acct(s, 0x66, deleg23, 23, 1);
@@ -813,8 +827,9 @@ int main(int argc, char **argv) {
         assert(s->copycode_jni_calls == 0); // 23B EIP-7702 delegator satisfied by RAM-only WARM hint!
         assert(s->piggyback_child_wb >= 1);
         assert(g_new_byte_array_calls == nba0); // ZERO NewByteArray across parent + 2 children!
-        // GetDirectBufferAddress called ONLY 3 times (io/wb/tx at depth 0), NEVER at depth 1!
-        assert(g_get_direct_buf_calls - dbuf0 == 3);
+        // GetDirectBufferAddress called once at depth 0, NEVER at depth 1!
+        assert(g_get_direct_buf_calls - dbuf0 == 1);
+        assert(g_get_capacity_calls - cap0 == 1);
     }
 
     // 3b. Verify RAM-only WARM hint is invalidated after child() so post-call EXTCODESIZE queries host!

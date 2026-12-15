@@ -644,9 +644,9 @@ static void __attribute__((destructor)) destroy_vm_pool(void) {
     for (size_t i = 0; i < n; i++) local[i]->destroy(local[i]);
 }
 
-JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_execute(
+JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_executePacked(
     JNIEnv *e, jobject obj, jbyteArray code, jbyteArray largeInput, jint inlineInputLen,
-    jobject ioBuf, jobject wbBuf, jobject txBuf, jint txLen, jint rev, jint depth,
+    jobject arena, jint txLen, jint rev, jint depth,
     jboolean readonly, jlong gas, jlongArray detailedFields) {
     if (__builtin_expect(!__atomic_load_n(&vm_init_done, __ATOMIC_ACQUIRE), 0)) {
         pthread_once(&once, init_vm);
@@ -660,16 +660,13 @@ JNIEXPORT jbyteArray JNICALL Java_org_hyperledger_besu_evm_FullHost_execute(
     unsigned char *ctx;
     size_t ctx_len;
     if (depth == 0) {
-        if (!ioBuf || !wbBuf || !txBuf || txLen < 224 || (txLen - 224) % 32) abort();
-        io = (uint8_t *)(*e)->GetDirectBufferAddress(e, ioBuf);
-        jlong io_cap = (*e)->GetDirectBufferCapacity(e, ioBuf);
-        wb = (uint8_t *)(*e)->GetDirectBufferAddress(e, wbBuf);
-        jlong wb_cap = (*e)->GetDirectBufferCapacity(e, wbBuf);
-        ctx = (unsigned char *)(*e)->GetDirectBufferAddress(e, txBuf);
-        jlong tx_cap = (*e)->GetDirectBufferCapacity(e, txBuf);
-        if (!io || io_cap < BESU_IO_MIN_CAP || !wb || wb_cap < BESU_WB_MIN_CAP ||
-            !ctx || tx_cap < txLen)
+        if (!arena || txLen < 224 || (txLen - 224) % 32) abort();
+        io = (uint8_t *)(*e)->GetDirectBufferAddress(e, arena);
+        jlong capacity = (*e)->GetDirectBufferCapacity(e, arena);
+        if (!io || capacity < (jlong)txLen + BESU_IO_MIN_CAP + BESU_WB_MIN_CAP)
             abort();
+        wb = io + BESU_IO_MIN_CAP;
+        ctx = wb + BESU_WB_MIN_CAP;
         ctx_len = (size_t)txLen;
         if (active_vm) abort();
         active_io = io;

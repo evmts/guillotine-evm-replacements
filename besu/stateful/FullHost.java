@@ -18,8 +18,8 @@ import static org.hyperledger.besu.evm.frame.ExceptionalHaltReason.*;
 final class FullHost {
   static { System.load(System.getenv("BESU_JNI")); }
   static native long[] processStats();
-  private native byte[] execute(byte[] code, byte[] largeInput, int inlineInputLen,
-      ByteBuffer ioBuf, ByteBuffer wbBuf, ByteBuffer txBuf, int txLen, int rev, int depth,
+  private native byte[] executePacked(byte[] code, byte[] largeInput, int inlineInputLen,
+      ByteBuffer arena, int txLen, int rev, int depth,
       boolean readonly, long gas, long[] detailedFields);
 
   private static final int IO_CAP = 8192;
@@ -31,18 +31,35 @@ final class FullHost {
   private static final byte[] ZERO64 = new byte[64];
 
   private static final class Scratch {
-    final ByteBuffer io = ByteBuffer.allocateDirect(IO_CAP).order(ByteOrder.nativeOrder());
-    final ByteBuffer wb = ByteBuffer.allocateDirect(WB_CAP).order(ByteOrder.nativeOrder());
-    ByteBuffer tx = ByteBuffer.allocateDirect(TX_INIT_CAP).order(ByteOrder.nativeOrder());
+    final ByteBuffer arena;
+    final ByteBuffer io;
+    final ByteBuffer wb;
+    final ByteBuffer tx;
     final byte[] word32 = new byte[32];
-    ByteBuffer ensureTx(int needed) {
-      if (tx.capacity() < needed) {
-        tx = ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder());
-      }
-      return tx;
+
+    Scratch(int txCapacity) {
+      arena = ByteBuffer.allocateDirect(Math.addExact(IO_CAP + WB_CAP, txCapacity));
+      io = arena.slice(0, IO_CAP).order(ByteOrder.nativeOrder());
+      wb = arena.slice(IO_CAP, WB_CAP).order(ByteOrder.nativeOrder());
+      tx = arena.slice(IO_CAP + WB_CAP, txCapacity).order(ByteOrder.nativeOrder());
     }
   }
-  private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+  private static final ThreadLocal<Scratch> SCRATCH =
+      ThreadLocal.withInitial(() -> new Scratch(TX_INIT_CAP));
+
+  private static Scratch scratchFor(MessageFrame frame) {
+    Scratch current = SCRATCH.get();
+    // Descendants must use the region held by the root JNI invocation.
+    if (frame.getDepth() == 0) {
+      int hashes = frame.getVersionedHashes().orElse(List.of()).size();
+      int needed = Math.addExact(224, Math.multiplyExact(32, hashes));
+      if (needed > current.tx.capacity()) {
+        current = new Scratch(needed);
+        SCRATCH.set(current);
+      }
+    }
+    return current;
+  }
 
   private final EVM evm;
   private final MessageFrame f;
@@ -62,7 +79,7 @@ final class FullHost {
     this.tracer = tracer;
     this.counts = counts;
     this.evmcRev = evmcRev;
-    this.scratch = SCRATCH.get();
+    this.scratch = scratchFor(f);
     this.recipient = f.getRecipientAddress();
     this.recipientBytes = exact(recipient.getBytes());
     ByteBuffer rb = ByteBuffer.wrap(this.recipientBytes).order(ByteOrder.nativeOrder());
@@ -205,24 +222,14 @@ final class FullHost {
     }
 
     int depth = f.getDepth();
-    ByteBuffer ioArg = null;
-    ByteBuffer wbArg = null;
-    ByteBuffer txBuf = null;
-    int txLen = -1;
-    if (depth == 0) {
-      ioArg = io;
-      wbArg = scratch.wb;
-      int needed = 224 + f.getVersionedHashes().map(List::size).orElse(0) * 32;
-      txBuf = scratch.ensureTx(needed);
-      txLen = writeTx(txBuf);
-    }
+    int txLen = depth == 0 ? writeTx(scratch.tx) : -1;
     long[] detailedFields = (!Totals.timed && depth == 0) ? new long[21] : null;
     long gas = f.getRemainingGas();
     Bytes codeBytes = f.getCode().getBytes();
-    byte[] largeOutput = execute(
+    byte[] largeOutput = executePacked(
         codeBytes.isEmpty() ? null : exact(codeBytes),
         largeInput, inlineInputLen,
-        ioArg, wbArg, txBuf, txLen, evmcRev, depth, f.isStatic(), gas, detailedFields);
+        depth == 0 ? scratch.arena : null, txLen, evmcRev, depth, f.isStatic(), gas, detailedFields);
 
     counts.evmcFrames++;
     int status = (int) io.getLong(0);

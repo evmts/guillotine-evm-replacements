@@ -20,14 +20,19 @@ via EVMC v12 + batched write-back (`writeback_v1`).
 
 ## Improvements Over the Historical Verified JNI Host
 
-1. **Direct per-thread `ByteBuffer` I/O (`ioBuf`, `wbBuf`, `txBuf`) & cached JNI IDs**:
-   Looks up `dispatchIO`, `emitLogLarge`, `childCall`, and `IllegalStateException` once
+1. **One direct buffer per thread and cached JNI IDs**
+   The root call resolves one address and capacity for 8192 bytes of I/O, 8192 bytes
+   of write-back data and a variable-length transaction context. Only a root can grow
+   the buffer. Children reuse its native pointers. Rebuild Java and JNI together
+   because the entry point changed to `executePacked`.
+
+   The host looks up `dispatchIO`, `emitLogLarge`, `childCall`, and `IllegalStateException` once
    per process (eliminating ~3.17M `GetObjectClass`+`GetMethodID` calls and nested local
    ref leaks) and replaces per-callback `NewByteArray` churn (~25M allocations / 1,000 blocks)
    with primitive `dispatchIO(int, int, long)` calls.
-2. **Coalesced write-back flushes (`wbBuf`)**: Buffers `apply_wb` batches (`1..64` records)
+2. **Coalesced write-back flushes (write-back region)**: Buffers `apply_wb` batches (`1..64` records)
    in C and piggybacks them directly onto the immediately following `childCall`, `emit`
-   (`LOG0..LOG4`), or `execute()` frame return — eliminating standalone `apply_wb` JNI
+   (`LOG0..LOG4`), or `executePacked()` frame return — eliminating standalone `apply_wb` JNI
    boundary crossings (~840k+ per 1,000 blocks) while flushing immediately before any other
    host callback or second batch.
 3. **RAM-only `WARM` (`access_account`) code-size & EIP-7702 23-byte hint collapse**:
