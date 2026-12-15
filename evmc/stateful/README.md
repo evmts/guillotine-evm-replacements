@@ -29,6 +29,7 @@ for mode in control reuse; do
     (cd "$out/$mode" && zig build evmc -Doptimize=ReleaseFast -Dllvm-jit=false)
 done
 zig test "$here/evmc_digest.zig"
+zig test "$out/reuse/src/writeback.zig"
 ```
 
 ## Correctness and local measurements
@@ -90,6 +91,22 @@ directly. A fork or fusion change frees the saved allocation and its contents.
 VM teardown does the same. Native CREATE/CREATE2, empty inputs, hostless calls
 and oversized code retain their existing paths. Hosts that pass initcode as
 CALL receive the same exact-byte identity check as for any CALL.
+
+### Storage writeback
+
+With writeback enabled, a segment holds up to four slots for a single owner
+inline. The first access obtains the original value, current value and warmth
+from the host. Repeated accesses use that entry, including writes made in the
+segment. Larger segments use an indexed allocation. A second owner adds an
+address array. Lookups compare the full key and owner.
+
+A dirty bit records whether a slot differs from its value at segment entry.
+Restoring that value removes the pending write. A successful flush visits
+dirty slots in first-access order, grouping at most 64 records per batch for
+one owner. Hosts without a batch callback receive individual writes. A child
+call or creation starts a new segment so the parent observes committed child
+changes and the host can roll back nested effects. A segment can reuse
+allocation capacity across barriers. Cached values expire at every flush.
 
 Stateful hosts must provide the complete EVMC host interface and journal all
 reversible effects. In host-journal mode, the client owns the checkpoint and
