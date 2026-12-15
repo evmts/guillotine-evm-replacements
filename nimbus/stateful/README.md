@@ -57,3 +57,19 @@ nimbus/stateful/prepare.sh /path/to/nimbus-eth1-v0.4.5 "$out/nimbus" timed
 
 Pass `audit` as the third argument to `prepare.sh` to compile `bridge.o` from
 `c-stateful/host.c` (`COVERAGE` JSONL diagnostics).
+
+### Osaka transaction parity
+
+After preparing a timed Git export and initializing the pinned vendor dependencies,
+build the transition tool and compare both engines in separate processes.
+
+```bash
+(cd "$out/nimbus" && make -j2 t8n)
+python3 nimbus/stateful/tests/transitions.py "$out/nimbus" "$EVMC_LIB"
+```
+
+The check reads four original fixture sets from the pinned Nimbus commit and
+executes them under Osaka rules. It compares the complete allocation and result
+objects, including roots, logs, gas, requests and receipts. It requires the
+expected success or failure status and EVMC frame count for each case.
+These small transitions do not measure full-node performance.
