@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/holiman/uint256"
 )
 
@@ -746,4 +747,28 @@ func BenchmarkStatefulWorkloads(b *testing.B) {
 			}
 		}
 	})
+}
+
+// A successful SLOAD must remain visible to later calls in the same
+// transaction. A reverted root must discard its newly warmed slots.
+func TestAccessListVisibility(t *testing.T) {
+	for _, revert := range []bool{false, true} {
+		cfg := newOsakaTestCfg(t)
+		addr := common.HexToAddress("0xaa77")
+		cfg.State.CreateAccount(addr)
+		code := []byte{0x5f, 0x54, 0x50} // PUSH0 SLOAD POP
+		if revert {
+			code = append(code, 0x5f, 0x5f, 0xfd)
+		}
+		cfg.State.SetCode(addr, code, tracing.CodeChangeUnspecified)
+		_, gas, err := Call(addr, nil, cfg)
+		if (!revert && err != nil) || (revert && err != vm.ErrExecutionReverted) {
+			t.Fatalf("revert=%t err=%v", revert, err)
+		}
+		addressWarm, slotWarm := cfg.State.SlotInAccessList(addr, common.Hash{})
+		if !addressWarm || slotWarm == revert {
+			t.Fatalf("revert=%t addressWarm=%t slotWarm=%t", revert, addressWarm, slotWarm)
+		}
+		t.Logf("parity access-list revert=%t gas=%d address=%t slot=%t", revert, gas, addressWarm, slotWarm)
+	}
 }
