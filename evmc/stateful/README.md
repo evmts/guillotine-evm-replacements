@@ -11,6 +11,16 @@ digest per hosted frame. The default variant reuses a digest only after checking
 the full executable byte sequence. Both variants are built from the same base
 and differ only by `reuse.patch` and `evmc_digest.zig`.
 
+### Storage across call barriers
+
+A barrier publishes pending changes and invalidates all cached storage slots.
+Within the same frame, the next segment reuses the allocation. Its first four
+slots stay inline. For a larger segment the index starts with at most 512
+cells to clear, even after a large burst of writes. If the segment exceeds
+that capacity it rehashes live entries into the full table. Dirty bits stay
+at the end of the allocated table so expansion preserves pending writes.
+The allocation is freed when the frame resets.
+
 ## Build
 
 Use Bash, Git, Zig 0.17.1, the Rust toolchain required by Guillotine, and the

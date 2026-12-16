@@ -127,6 +127,9 @@ const initial_heap_cap: u32 = 64;
 const Heap = struct {
     alloc_bytes: usize align(16),
     heap_cap: u32,
+    // After a barrier only a prefix of a large retained table needs clearing.
+    // active_cap limits insertions until that prefix expands to the full slab.
+    active_cap: u32,
     hash_mask: u32,
     dirty_min_word: u32,
     dirty_max_word: u32,
@@ -161,6 +164,7 @@ const Heap = struct {
         h.* = .{
             .alloc_bytes = bytes,
             .heap_cap = heap_cap,
+            .active_cap = heap_cap,
             .hash_mask = hash_cap - 1,
             .dirty_min_word = std.math.maxInt(u32),
             .dirty_max_word = 0,
@@ -190,7 +194,8 @@ const Heap = struct {
     }
 
     inline fn dirtyWords(h: *Heap) [*]u64 {
-        const hash_cap = @as(usize, h.hash_mask) + 1;
+        // Dirty words always follow the entire allocated table.
+        const hash_cap = @as(usize, h.heap_cap) * 2;
         const off = header_size + @as(usize, h.heap_cap) * @sizeOf(Entry) + hash_cap * @sizeOf(u64);
         return @ptrCast(@alignCast(h.basePtr() + off));
     }
@@ -212,6 +217,8 @@ const Heap = struct {
 
     fn resetForBarrier(h: *Heap) void {
         h.hash_active = false;
+        h.active_cap = @min(h.heap_cap, 256);
+        h.hash_mask = h.active_cap * 2 - 1;
         if (h.dirty_min_word <= h.dirty_max_word) {
             @memset(h.dirtyWords()[h.dirty_min_word .. h.dirty_max_word + 1], 0);
             h.dirty_min_word = std.math.maxInt(u32);
@@ -336,8 +343,13 @@ pub const Segment = struct {
             h.destroy(a);
             s.spill = new_h;
             h = new_h;
-        } else if (need_addrs) {
-            try h.ensureAddrs(a, needed_len);
+        } else {
+            if (need_addrs) try h.ensureAddrs(a, needed_len);
+            if (needed_len > @as(u64, inline_cap) + h.active_cap) {
+                h.active_cap = h.heap_cap;
+                h.hash_mask = h.active_cap * 2 - 1;
+                if (h.hash_active) s.activateHash(h, s.multi_addr);
+            }
         }
         return h;
     }
@@ -373,7 +385,7 @@ pub const Segment = struct {
         const i = s.len;
         if (i >= std.math.maxInt(u32)) return error.OutOfMemory;
         var h = s.spill.?;
-        const grew = @as(u64, i) >= @as(u64, inline_cap) + @as(u64, h.heap_cap);
+        const grew = @as(u64, i) >= @as(u64, inline_cap) + @as(u64, h.active_cap);
         if (grew) {
             h = try s.ensureSpillCapacity(a, i + 1, false);
         }
@@ -817,5 +829,37 @@ test "dirty slot publication preserves order after growth, owner changes and rep
         try seg.flush(ctx, &host, true);
         try std.testing.expect(sink.ordered);
         try std.testing.expectEqual(count, sink.count);
+    }
+}
+
+test "retained spill expands its index without moving dirty bits or losing earlier owners" {
+    const a = std.testing.allocator;
+    var seg: Segment = .{ .config = .{ .load = TestSink.load, .apply = TestSink.apply } };
+    defer seg.deinit(a);
+    const host: t.EvmcHostInterface = undefined;
+    const owner: [20]u8 = @splat(0);
+    for (0..1024) |i| try std.testing.expect(try seg.access(a, null, owner, i));
+    try seg.flush(null, &host, true);
+    const heap = seg.spill.?;
+    for ([_]bool{ false, true }) |mixed| {
+        var sink: TestSink = .{};
+        const ctx: Ctx = @ptrCast(&sink);
+        try std.testing.expect(heap.active_cap < heap.heap_cap);
+        for (0..300) |i| {
+            var addr = owner;
+            addr[19] = @intFromBool(mixed and i >= 69);
+            try std.testing.expect(try seg.access(a, ctx, addr, i));
+            if (i == 64 or (mixed and i == 260)) _ = try seg.store(addr, i, i + 1);
+        }
+        try std.testing.expectEqual(heap, seg.spill.?);
+        try std.testing.expectEqual(heap.heap_cap, heap.active_cap);
+        for (0..300) |i| {
+            var addr = owner;
+            addr[19] = @intFromBool(mixed and i >= 69);
+            try std.testing.expect(!try seg.access(a, ctx, addr, i));
+        }
+        try seg.flush(ctx, &host, true);
+        try std.testing.expect(sink.ordered);
+        try std.testing.expectEqual(@as(usize, if (mixed) 2 else 1), sink.count);
     }
 }
