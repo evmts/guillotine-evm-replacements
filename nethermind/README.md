@@ -60,6 +60,28 @@ runner checks that Guillotine completed every selected frame. The additional
 STOP calls used for CLR warmup are outside the selected chains. This harness
 does not measure execution of arbitrary contracts or full blocks.
 
+### Paired hosted measurements
+
+With the same frame library and environment as above, choose a new output
+directory and run both commands from the repository root.
+
+```bash
+nethermind/upstream/run.sh --hosted-pairs "$work/pairs"
+python3 nethermind/upstream/hosted_pairs.py --recheck "$work/pairs"
+```
+
+The runner compares both engines against the archived receipts, then runs
+Nethermind, Guillotine, Guillotine and Nethermind in separate CLR processes.
+Each process uses four warmups and eight measured iterations per chain.
+The result is two stock-to-Guillotine ratios per chain using the median
+raw workload time per opcode, before BenchmarkDotNet overhead adjustment.
+The output includes input hashes, logs, JSON reports and `summary.json`.
+
+The audit counts setup, calibration, warmup, timed work and the GC sample. It
+requires native execution and the same interpreted frame count as verification.
+A failed run leaves the logs in place for diagnosis. Rechecking reads the
+archived measurements without starting a CLR.
+
 ## Whole-node EXPB suite
 
 Nethermind's default EXPB workflow uses Docker, 100 superblocks, and the AMD64 runner's staged `/mnt/sda/nethermind-flat-snapshot` plus `/mnt/sda/expb-data/github-action-compressed-mainnet-flat.yaml`. The block-pinned flat fixture lives at `/mnt/sda/nethermind-flat-25490000`. The exact staged snapshot and payload sizes are unavailable in the public workflow. Its campaign preflight checks for 2 GiB free at root and 10 GiB beyond staged data, and the job has a 12-hour limit. [Upstream EXPB workflow](https://github.com/NethermindEth/nethermind/blob/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e/.github/workflows/run-expb-reproducible-benchmarks.yml) · [EXPB tool](https://github.com/NethermindEth/execution-payloads-benchmarks)
