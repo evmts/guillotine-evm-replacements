@@ -5,6 +5,7 @@ import csv
 from itertools import permutations
 import json
 import math
+import runpy
 from pathlib import Path
 from statistics import median
 
@@ -99,6 +100,67 @@ def ethrex_results(directory):
     return lines
 
 
+GO_RESULTS = Path("go-stateful/results/m5-20261215")
+
+
+def go_results(directory):
+    runner = runpy.run_path(str(ROOT / "scripts/go-stateful-pairs.py"))
+    records = {}
+    modes = runner["MODES"]
+    builds = {"Geth": ("base",), "Erigon": ("base", "root")}
+    with (directory / "samples.csv").open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            client, workload, i = row["client"], row["workload"], int(row["round"])
+            build, mode = row["build"], row["mode"]
+            key = (client, workload, i, build, mode)
+            ns = float(row["ns"])
+            if (client not in builds or workload not in runner["WORKLOADS"]
+                    or key in records or not 0 <= i < 8 or not math.isfinite(ns) or ns <= 0):
+                raise ValueError(f"invalid Go sample {key}")
+            order = [(b, m) for b in builds[client] for m in modes]
+            if client == "Erigon":
+                order = order[i % 4:] + order[:i % 4]
+                if i >= 4:
+                    order.reverse()
+            elif i % 2:
+                order.reverse()
+            if (build, mode) not in order or order.index((build, mode)) != int(row["position"]):
+                raise ValueError(f"unexpected Go sample order {key}")
+            raw = bytes.fromhex(row["coverage_hex"])
+            if len(raw) != 96:
+                raise ValueError(f"incomplete Go coverage {key}")
+            records[key] = ns, runner["coverage"](raw, mode)
+
+    lines = [
+        "## Stateful Geth and Erigon calls",
+        "",
+        "Each Apple M5 sample timed 10,000 in-memory calls. Times are medians in ns/call. "
+        "Speedup is the median of eight paired stock-to-Guillotine ratios. "
+        f"[Method, build hashes and samples]({GO_RESULTS}/README.md)",
+        "",
+        "| Client | Workload | Stock | Guillotine | Speedup | Pairs won |",
+        "| --- | --- | ---: | ---: | ---: | ---: |",
+    ]
+    for client, variants in builds.items():
+        for workload in runner["WORKLOADS"]:
+            pairs = []
+            for i in range(8):
+                for build in variants:
+                    keys = [(client, workload, i, build, m) for m in modes]
+                    if not all(k in records for k in keys):
+                        raise ValueError(f"missing Go sample {keys}")
+                    counts = {k[-1]: records[k][1] for k in keys}
+                    runner["checked_counts"](workload, counts, 10000)
+                    if build == variants[-1]:
+                        pairs.append(tuple(records[k][0] for k in keys))
+            stock, candidate = zip(*pairs)
+            ratios = [a / b for a, b in pairs]
+            lines.append(f"| {client} | {workload} | {median(stock):,.1f} | "
+                         f"{median(candidate):,.1f} | {median(ratios):.3f}× | "
+                         f"{sum(x > 1 for x in ratios)}/8 |")
+    return lines
+
+
 def render():
     lines = [
         "# Guillotine EVM replacements",
@@ -143,6 +205,7 @@ def render():
             "Compare timings within each row.",
         ])
     lines.extend(["", *ethrex_results(ROOT / ETHREX_RESULTS)])
+    lines.extend(["", *go_results(ROOT / GO_RESULTS)])
     forks = json.loads((ROOT / "forks.json").read_text())
     links = [
         f"[{name} fork]({forks[directory]['repository'].removesuffix('.git')}/tree/{forks[directory]['commit']})"

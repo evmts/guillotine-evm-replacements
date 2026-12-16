@@ -1,0 +1,7 @@
+{
+  "erc20_bytecode.hex": "138698cbfef55a9ccb6d03beb61024f6a25632ba27709c5fa545f8c72e36267b",
+  "libguillotine_evmc.dylib": "9ab58e92cf7e46b43125f48d3d776b007fb37264b56dc2f1f3aa3df3e898b301",
+  "spill-erigon.test": "04d6af07c4781f24f556cf31dc5e897c56196f0da6f5d56c739072a79442385e",
+  "v2-erigon.test": "0fe88584351448a8211d81ca1039d802f7dee7e4111bfb7b3e6c02c132fdded0",
+  "v2-geth.test": "a377c1249bd9778ecbdf6a833d78db89aa895fee7e534258e530ecb9298f3def"
+}
