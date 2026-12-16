@@ -2,6 +2,14 @@
 
 Reproducible, full-node stateful integration of Guillotine (`evmts/guillotine` pinned at `d2462d8c634f966bce325cf2b49dcff12a3a80f7`) into upstream `erigontech/erigon` v3.8.3 (`0c8ba465bd6377e548dc7ab573adb43c1d6f0cd0`) via EVMC v12 + batched write-back (`writeback_v1`), preserving Cold Tier 0, fused Tier 1, adaptive non-LLVM Tier 2 JIT, `131,072`-entry Keccak TLS cache, `IntraBlockState` journaling, pooled 128 MiB deep-call workers, OCC speculative `state.ErrDependency` cancellation attribution, and strict consensus parity (zero stock fallback).
 
+## Runtime code reuse
+
+When Erigon supplies a code hash for nonempty runtime code up to 24,576 bytes, the frame build can use `guillotine_evmc_execute_into_hashed_v1`. The engine verifies the Keccak digest before caching its own copy. Active frames pin that copy so that nested execution cannot evict it. A hit uses the pinned bytes for execution, including STOP, CODESIZE and CODECOPY. The caller must supply the hash of the resolved code. A hit does not compare the input bytes again.
+
+For eligible nested calls the bridge can omit the bytecode. On a cold miss it fetches bytes at the resolved address and retries before executing any instructions. A digest mismatch rejects execution. Older libraries keep receiving code through the existing Guillotine interface. Both routes retain the selected engine.
+
+`verify.sh` runs `TestLargeCodeHashedParity` under stock Erigon and Guillotine. It checks nested cache pressure, large calls including CALLCODE, reverted writes and EIP-7702 delegation. For the frame build, append `--require-hashed` to the verification command. It runs a separate instrumented test and requires a successful cold retry and an omitted-code hit. The test diagnostics are absent from timing builds. Omit the flag for older libraries.
+
 ## Layout
 
 - `pins.json`: Upstream Erigon v3.8.3 and Guillotine commit pins, toolchain versions, and disjoint EXPB block windows (`26,607,930..26,608,029` prior-only vs `26,608,030..26,609,029` scored).
@@ -14,7 +22,7 @@ Reproducible, full-node stateful integration of Guillotine (`evmts/guillotine` p
 
 ## Build & Verify
 
-Build the shared EVMC library (`control`, `reuse`, or `workspace`) using [`../../evmc/stateful/prepare.sh`](../../evmc/stateful/README.md), then prepare and verify Erigon:
+Build the shared EVMC library (`control`, `reuse`, `workspace`, or `frame`) using [`../../evmc/stateful/prepare.sh`](../../evmc/stateful/README.md), then prepare and verify Erigon:
 
 ```bash
 out=$(mktemp -d)

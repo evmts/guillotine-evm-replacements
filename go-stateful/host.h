@@ -52,6 +52,8 @@ typedef struct {
  uint8_t allow_direct;
  uint8_t allow_logs;
  uint8_t lazy_tx;
+ uint8_t has_code_hash;
+ W code_hash;
  size_t hash_count;
  int pre_commits;
  int pending_commits;
@@ -84,7 +86,11 @@ typedef struct {
  A direct_sender;
  A direct_recipient;
  A direct_code_addr;
+ A direct_fetch_addr;
  W direct_value;
+ W direct_code_hash;
+ uint8_t direct_has_hash;
+ uint8_t has_hashed_exec;
  TxVal *tx_out;
  guillotine_fast_call_req_v1 *fc_req;
  A fc_delegate_addr;
@@ -118,7 +124,11 @@ typedef struct {
  A direct_sender;
  A direct_recipient;
  A direct_code_addr;
+ A direct_fetch_addr;
  W direct_value;
+ W direct_code_hash;
+ uint8_t direct_has_hash;
+ uint8_t has_hashed_exec;
  A fc_delegate_addr;
  uint8_t *call_out;
  size_t call_out_cap;

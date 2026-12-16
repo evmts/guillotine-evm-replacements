@@ -546,6 +546,11 @@ func (e *EVM) runWithAcct(c Contract, gas mdgas.MdGas, input []byte, readOnly bo
 	} else if e.chainRules.IsPrague {
 		rev = 13
 	}
+	var codeHashWord s.Word
+	hasCodeHash := len(c.Code) > 0 && len(c.Code) <= 24576 && !c.CodeHash.IsEmpty()
+	if hasCodeHash {
+		codeHashWord = c.CodeHash.Value()
+	}
 	m := s.Message{
 		Stack:        h.stack,
 		Revision:     rev,
@@ -553,6 +558,8 @@ func (e *EVM) runWithAcct(c Contract, gas mdgas.MdGas, input []byte, readOnly bo
 		To:           toRaw,
 		CodeAddress:  codeAddr,
 		Value:        valWord,
+		CodeHash:     codeHashWord,
+		HasCodeHash:  hasCodeHash,
 		Gas:          gas.Execution,
 		Static:       e.readOnly,
 		BorrowOutput: depth > 0 && tr == nil,
@@ -792,6 +799,15 @@ func (h *stateHost) PrepareFastCall(req *s.FastCallReq, prep *s.FastCallPrep) []
 				prep.ForwardedGas = fwd
 				prep.HintLen = codeSize
 				prep.HintState = 1
+				prep.FetchCodeAddr = req.CodeAddress
+				if codeSize <= 24576 && !fastCode.Hash.IsEmpty() {
+					prep.CodeHash = fastCode.Hash.Value()
+					prep.HasCodeHash = true
+					prep.AllowOmitCode = true
+				} else {
+					prep.HasCodeHash = false
+					prep.AllowOmitCode = false
+				}
 				return fastCode.Bytes
 			}
 		}
@@ -807,17 +823,21 @@ func (h *stateHost) PrepareFastCall(req *s.FastCallReq, prep *s.FastCallPrep) []
 			})
 		}
 		*prep = s.FastCallPrep{
-			Mode:         dp.Mode,
-			Static:       dp.Static,
-			Sender:       dp.Sender,
-			Recipient:    dp.Recipient,
-			CodeAddress:  dp.CodeAddress,
-			Value:        dp.Value,
-			ExtraGas:     extraGas,
-			ForwardedGas: fwd,
-			EffCodeAddr:  req.CodeAddress,
-			HintLen:      codeSize,
-			HintState:    1,
+			Mode:          dp.Mode,
+			Static:        dp.Static,
+			Sender:        dp.Sender,
+			Recipient:     dp.Recipient,
+			CodeAddress:   dp.CodeAddress,
+			FetchCodeAddr: dp.FetchCodeAddr,
+			CodeHash:      dp.CodeHash,
+			HasCodeHash:   dp.HasCodeHash,
+			AllowOmitCode: dp.AllowOmitCode,
+			Value:         dp.Value,
+			ExtraGas:      extraGas,
+			ForwardedGas:  fwd,
+			EffCodeAddr:   req.CodeAddress,
+			HintLen:       codeSize,
+			HintState:     1,
 		}
 		return dp.Code
 	}
@@ -877,21 +897,25 @@ func (h *stateHost) PrepareFastCall(req *s.FastCallReq, prep *s.FastCallPrep) []
 		})
 	}
 	*prep = s.FastCallPrep{
-		Mode:         dp.Mode,
-		Static:       dp.Static,
-		Sender:       dp.Sender,
-		Recipient:    dp.Recipient,
-		CodeAddress:  dp.CodeAddress,
-		Value:        dp.Value,
-		ExtraGas:     extraGas,
-		ForwardedGas: fwd,
-		Delegated:    delegated,
-		EffCodeAddr:  effCodeAddr,
-		HasDelegate:  hasDelegate,
-		DelegateAddr: delegateAddr,
-		HintLen:      codeSize,
-		HintCode23:   code23,
-		HintState:    hintState,
+		Mode:          dp.Mode,
+		Static:        dp.Static,
+		Sender:        dp.Sender,
+		Recipient:     dp.Recipient,
+		CodeAddress:   dp.CodeAddress,
+		FetchCodeAddr: dp.FetchCodeAddr,
+		CodeHash:      dp.CodeHash,
+		HasCodeHash:   dp.HasCodeHash,
+		AllowOmitCode: dp.AllowOmitCode,
+		Value:         dp.Value,
+		ExtraGas:      extraGas,
+		ForwardedGas:  fwd,
+		Delegated:     delegated,
+		EffCodeAddr:   effCodeAddr,
+		HasDelegate:   hasDelegate,
+		DelegateAddr:  delegateAddr,
+		HintLen:       codeSize,
+		HintCode23:    code23,
+		HintState:     hintState,
 	}
 	return dp.Code
 }
@@ -940,6 +964,7 @@ func (h *stateHost) PrepareDirectCall(req s.DirectCallReq) s.DirectCallPrep {
 		childVal              uint256.Int
 		childStatic           = e.readOnly
 		childAddrMarkedNonRev bool
+		allowOmitCode         bool
 		code                  accounts.Code
 		err                   error
 		jLen                  int
@@ -953,6 +978,7 @@ func (h *stateHost) PrepareDirectCall(req s.DirectCallReq) s.DirectCallPrep {
 				// System calls on AuRa must touch caller; use general path below.
 			} else {
 				code = fastCode
+				allowOmitCode = true
 				jLen, revLen = db.GuillotineJournalMark()
 				if undo != nil {
 					uAcc, uState = undo.Marks()
@@ -993,6 +1019,7 @@ func (h *stateHost) PrepareDirectCall(req s.DirectCallReq) s.DirectCallPrep {
 			codeKey = h.internAddr(req.CodeAddress)
 		}
 		code, err = db.EvmcRawCode(codeKey)
+		allowOmitCode = !db.GuillotineIsVersioned()
 	} else {
 		code, err = db.ResolveCode(dest)
 	}
@@ -1147,14 +1174,27 @@ prepared:
 	if !childVal.IsZero() {
 		valOut = childVal.Bytes32()
 	}
+	fetchAddr := targetRaw
+	if req.Delegated {
+		fetchAddr = req.CodeAddress
+	}
+	var hashVal s.Word
+	hasHash := code.Len() <= 24576 && !code.Hash.IsEmpty()
+	if hasHash {
+		hashVal = code.Hash.Value()
+	}
 	return s.DirectCallPrep{
-		Mode:        1,
-		Static:      childStatic,
-		Sender:      childCaller.Value(),
-		Recipient:   childRaw,
-		CodeAddress: codeAddr,
-		Value:       valOut,
-		Code:        code.Bytes,
+		Mode:          1,
+		Static:        childStatic,
+		Sender:        childCaller.Value(),
+		Recipient:     childRaw,
+		CodeAddress:   codeAddr,
+		FetchCodeAddr: fetchAddr,
+		CodeHash:      hashVal,
+		HasCodeHash:   hasHash,
+		AllowOmitCode: allowOmitCode,
+		Value:         valOut,
+		Code:          code.Bytes,
 	}
 }
 

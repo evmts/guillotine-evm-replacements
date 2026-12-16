@@ -1,0 +1,990 @@
+--- a/src/evmc_c_api.zig
++++ b/src/evmc_c_api.zig
+@@ -638,7 +638,27 @@
+     }
+     return packEvmcResult(call_res, total_refund, null, out_dup, true);
+ }
++
++const HashedExec = struct {
++    code_hash: *const types.EvmcBytes32,
++    code_miss: ?*u8,
++};
+
++noinline fn verifyUnreusableCode(
++    code_ptr: ?[*]const u8,
++    code_size: usize,
++    hr: *const HashedExec,
++) ?[]const u8 {
++    const p = code_ptr orelse {
++        if (hr.code_miss) |m| m.* = 1;
++        return null;
++    };
++    const c = p[0..code_size];
++    const actual = fullDigest(c);
++    if (!std.mem.eql(u8, &actual, &hr.code_hash.bytes)) return null;
++    return c;
++}
++
+ noinline fn executeForFork(
+     comptime hardfork: evm.Hardfork,
+     comptime enable_fusion: bool,
+@@ -651,17 +671,22 @@
+     code_size: usize,
+     out_buf: ?[*]u8,
+     out_cap: usize,
++    hashed: ?*const HashedExec,
+ ) EvmcResult {
+     if (msg.gas < 0) return emptyResult(.out_of_gas, 0);
+     if (msg.depth < 0) return failResult(.rejected);
+     if (msg.depth > 1024) return emptyResult(.call_depth_exceeded, 0);
+-    if (code_ptr == null and code_size > 0) return failResult(.rejected);
++    const is_create = msg.kind == .create or msg.kind == .create2;
++    if (hashed != null and (is_create or host == null or code_size == 0)) return failResult(.rejected);
++    if (code_ptr == null and code_size > 0 and (hashed == null or host == null)) return failResult(.rejected);
+     if (msg.input_data == null and msg.input_size > 0) return failResult(.rejected);
+     if (out_buf == null and out_cap > 0) return failResult(.rejected);
+     switch (msg.kind) {
+         .call, .delegatecall, .callcode, .create, .create2 => {},
+         else => return failResult(.rejected),
+     }
++    const is_static = (msg.flags & EVMC_STATIC) != 0;
++    if (is_create and is_static) return emptyResult(.static_mode_violation, 0);
+
+     const EvmType = MessageVm(hardfork, enable_fusion);
+     if (comptime !EvmType.Frame.config.enable_keccak_cache)
+@@ -686,18 +711,59 @@
+         tls_state.owned_slot = prior_slot;
+     };
+     const reusable = (already_owned or locked) and inst.cache != null and inst.cache.?.fork == hardfork and inst.cache.?.fusion == enable_fusion;
++
++    var code_slice: []const u8 = if (code_ptr) |p| p[0..code_size] else &.{};
++    var code_hash: ?[32]u8 = null;
++    var pinned_raw: u16 = CodeDigests.no_pin;
++    defer if (pinned_raw != CodeDigests.no_pin) inst.cache.?.digests.unpinRaw(pinned_raw);
++    if (host != null and code_size > 0 and !is_create) {
++        if (hashed) |hr| {
++            if (reusable) {
++                const code_opt: ?[]const u8 = if (code_ptr) |p| p[0..code_size] else null;
++                switch (inst.cache.?.digests.resolveVerified(&hr.code_hash.bytes, code_size, code_opt, fullDigest)) {
++                    .hit => |hit| {
++                        code_slice = hit.bytes;
++                        if (hit.slot) |sl| pinned_raw = (@as(u16, sl.set) << 2) | sl.way;
++                        code_hash = hr.code_hash.bytes;
++                    },
++                    .need_code => {
++                        if (hr.code_miss) |m| {
++                            m.* = 1;
++                            return emptyResult(.rejected, 0);
++                        }
++                        return failResult(.rejected);
++                    },
++                    .mismatch => return failResult(.rejected),
++                }
++            } else {
++                const c = verifyUnreusableCode(code_ptr, code_size, hr) orelse {
++                    if (hr.code_miss) |m| {
++                        if (m.* != 0) return emptyResult(.rejected, 0);
++                    }
++                    return failResult(.rejected);
++                };
++                code_slice = c;
++                code_hash = hr.code_hash.bytes;
++            }
++        } else {
++            code_hash = if (reusable)
++                inst.cache.?.digests.resolve(code_slice, fullDigest)
++            else
++                fullDigest(code_slice);
++        }
++    }
++
+     // STOP has zero gas cost and cannot read calldata or modify host state.
+-    // For a hosted interpreter frame, resolve the same code digest and count
++    // For a hosted interpreter frame, the digest is already resolved. Count
+     // the instruction without allocating a stack or a nested workspace.
+     // Keep creation, eager compilation, JIT candidates and contention on the
+     // regular path. The host has already performed call setup and transfers.
+-    if (code_size != 0 and code_size < node_policy.min_code_bytes and code_ptr.?[0] == 0 and
++    if (code_size != 0 and code_size < node_policy.min_code_bytes and code_slice[0] == 0 and
+         reusable and host != null and msg.kind != .create and msg.kind != .create2 and
+         @atomicLoad(bool, &inst.host_journal, .monotonic) and !@atomicLoad(bool, &inst.eager, .monotonic) and
+         std.math.cast(EvmType.Frame.GasType, msg.gas) != null and EvmType.KeccakCache.status() >= 0)
+     {
+         if (owned_slot) |slot| {
+-            _ = inst.cache.?.digests.resolve(code_ptr.?[0..code_size], fullDigest);
+             addWithSlot(inst, slot, "interpreted_frames", 1);
+             if (inst.writeback != null) updateSingle(&slot.storage.frames, 1, false);
+             return emptyResult(.success, msg.gas);
+@@ -717,21 +783,10 @@
+     db.prepareForMessage(host, ctx, inst.writeback, host_journal, inst.fast_call);
+     defer finishWb(inst, owned_slot, db);
+
+-    const code_slice: []const u8 = if (code_ptr) |p| p[0..code_size] else &.{};
+     const input_slice: []const u8 = if (msg.input_data) |p| p[0..msg.input_size] else &.{};
+-    const is_create = msg.kind == .create or msg.kind == .create2;
+-    const is_static = (msg.flags & EVMC_STATIC) != 0;
+-    if (is_create and is_static) return emptyResult(.static_mode_violation, 0);
+
+-    var code_hash: ?[32]u8 = null;
+     if (reusable) vm.borrowed_dispatch = @ptrCast(@alignCast(inst.cache.?.data));
+     const enabled = @atomicLoad(bool, &inst.enable_jit, .monotonic);
+-    if (host != null and code_slice.len > 0 and !is_create) {
+-        code_hash = if (reusable)
+-            inst.cache.?.digests.resolve(code_slice, fullDigest)
+-        else
+-            fullDigest(code_slice);
+-    }
+     const eager = @atomicLoad(bool, &inst.eager, .monotonic);
+     const jit_len_ok = eager or code_slice.len >= node_policy.min_code_bytes;
+     const use_native = enabled and reusable and jit_len_ok;
+@@ -842,20 +897,21 @@
+     code_size: usize,
+     out_buf: ?[*]u8,
+     out_cap: usize,
++    hashed: ?*const HashedExec,
+ ) EvmcResult {
+     return switch (rev) {
+-        .frontier => executeForFork(.FRONTIER, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .homestead => executeForFork(.HOMESTEAD, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .tangerine_whistle => executeForFork(.TANGERINE_WHISTLE, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .spurious_dragon => executeForFork(.SPURIOUS_DRAGON, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .byzantium => executeForFork(.BYZANTIUM, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .constantinople => executeForFork(.CONSTANTINOPLE, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .petersburg => executeForFork(.PETERSBURG, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .istanbul => executeForFork(.ISTANBUL, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .berlin => executeForFork(.BERLIN, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .london => executeForFork(.LONDON, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .paris => executeForFork(.MERGE, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .shanghai => executeForFork(.SHANGHAI, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
++        .frontier => executeForFork(.FRONTIER, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .homestead => executeForFork(.HOMESTEAD, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .tangerine_whistle => executeForFork(.TANGERINE_WHISTLE, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .spurious_dragon => executeForFork(.SPURIOUS_DRAGON, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .byzantium => executeForFork(.BYZANTIUM, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .constantinople => executeForFork(.CONSTANTINOPLE, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .petersburg => executeForFork(.PETERSBURG, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .istanbul => executeForFork(.ISTANBUL, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .berlin => executeForFork(.BERLIN, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .london => executeForFork(.LONDON, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .paris => executeForFork(.MERGE, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .shanghai => executeForFork(.SHANGHAI, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
+         else => failResult(.rejected),
+     };
+ }
+@@ -872,12 +928,13 @@
+     code_size: usize,
+     out_buf: ?[*]u8,
+     out_cap: usize,
++    hashed: ?*const HashedExec,
+ ) EvmcResult {
+     return switch (rev) {
+-        .osaka => executeForFork(.OSAKA, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .prague => executeForFork(.PRAGUE, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        .cancun => executeForFork(.CANCUN, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap),
+-        else => dispatchLegacyRevision(enable_fusion, inst, tls_state, host, ctx, rev, msg, code, code_size, out_buf, out_cap),
++        .osaka => executeForFork(.OSAKA, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .prague => executeForFork(.PRAGUE, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        .cancun => executeForFork(.CANCUN, enable_fusion, inst, tls_state, host, ctx, msg, code, code_size, out_buf, out_cap, hashed),
++        else => dispatchLegacyRevision(enable_fusion, inst, tls_state, host, ctx, rev, msg, code, code_size, out_buf, out_cap, hashed),
+     };
+ }
+
+@@ -963,7 +1020,7 @@
+     code: ?[*]const u8,
+     code_size: usize,
+ ) callconv(.c) EvmcResult {
+-    return executeChecked(vm_ptr, host, ctx, rev, msg, code, code_size, null, 0);
++    return executeChecked(vm_ptr, host, ctx, rev, msg, code, code_size, null, 0, null);
+ }
+
+ /// Additive optional EVMC execution entry point accepting a caller-owned
+@@ -981,9 +1038,37 @@
+     out_buf: ?[*]u8,
+     out_cap: usize,
+ ) callconv(.c) EvmcResult {
+-    return executeChecked(vm_ptr, host, ctx, rev, msg, code, code_size, out_buf, out_cap);
++    return executeChecked(vm_ptr, host, ctx, rev, msg, code, code_size, out_buf, out_cap, null);
+ }
+
++/// Additive optional EVMC execution entry point for content-addressed hosts
++/// holding immutable (code, code_hash) pairs. On cache miss the engine verifies
++/// `keccak256(code[0..code_size]) == *code_hash` fail-closed before caching an
++/// engine-owned copy; on hit it executes from that pinned copy in O(1) without
++/// reading caller bytes (and permits `code == null`, setting `*code_miss = 1`
++/// and returning `.rejected` without side effects if not yet resident).
++pub export fn guillotine_evmc_execute_into_hashed_v1(
++    vm_ptr: *EvmcVm,
++    host: ?*const EvmcHostInterface,
++    ctx: ?*EvmcHostContext,
++    rev: EvmcRevision,
++    msg: *const EvmcMessage,
++    code: ?[*]const u8,
++    code_size: usize,
++    code_hash: ?*const types.EvmcBytes32,
++    out_buf: ?[*]u8,
++    out_cap: usize,
++    code_miss: ?*u8,
++) callconv(.c) EvmcResult {
++    if (code_miss) |m| m.* = 0;
++    var hr: HashedExec = undefined;
++    const hashed_ptr: ?*const HashedExec = if (code_hash) |ch| blk: {
++        hr = .{ .code_hash = ch, .code_miss = code_miss };
++        break :blk &hr;
++    } else null;
++    return executeChecked(vm_ptr, host, ctx, rev, msg, code, code_size, out_buf, out_cap, hashed_ptr);
++}
++
+ inline fn executeChecked(
+     vm_ptr: *EvmcVm,
+     host: ?*const EvmcHostInterface,
+@@ -994,6 +1079,7 @@
+     code_size: usize,
+     out_buf: ?[*]u8,
+     out_cap: usize,
++    hashed: ?*const HashedExec,
+ ) EvmcResult {
+     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
+     const tls_state = &tls;
+@@ -1003,9 +1089,9 @@
+     if (inst.writeback != null and (host == null or !@atomicLoad(bool, &inst.host_journal, .monotonic) or @backingInt(rev) < 8 or @backingInt(rev) > 14)) return failResult(.rejected);
+     if (inst.fast_call != null and (host == null or !@atomicLoad(bool, &inst.host_journal, .monotonic))) return failResult(.rejected);
+     if (@atomicLoad(bool, &inst.enable_fusion, .monotonic)) {
+-        return dispatchRevision(true, inst, tls_state, host, ctx, rev, msg, code, code_size, out_buf, out_cap);
++        return dispatchRevision(true, inst, tls_state, host, ctx, rev, msg, code, code_size, out_buf, out_cap, hashed);
+     }
+-    return dispatchRevision(false, inst, tls_state, host, ctx, rev, msg, code, code_size, out_buf, out_cap);
++    return dispatchRevision(false, inst, tls_state, host, ctx, rev, msg, code, code_size, out_buf, out_cap, hashed);
+ }
+
+ /// EVMC loaders derive this symbol from the installed libguillotine_evmc filename.
+@@ -1537,3 +1623,242 @@
+ pub export fn guillotine_evmc_memory_limit_v1() callconv(.c) u64 {
+     return MessageVm(.PRAGUE, true).Frame.config.memory_limit;
+ }
++
++test "guillotine_evmc_execute_into_hashed_v1 miss, verify, hit without code, CODECOPY, and mismatch reject" {
++    const vm = evmc_create_guillotine().?;
++    defer vm.destroy(vm);
++    try std.testing.expectEqual(EvmcSetOptionResult.success, vm.set_option.?(vm, "host_journal", "1"));
++    try std.testing.expectEqual(EvmcSetOptionResult.success, vm.set_option.?(vm, "fusion", "1"));
++
++    const DummyHost = struct {
++        fn ex(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) bool { return false; }
++        fn get(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn set(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32, _: *const types.EvmcBytes32) callconv(.c) EvmcStorageStatus { return .assigned; }
++        fn bal(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn sz(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) usize { return 0; }
++        fn hash(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn copy(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: usize, _: [*]u8, _: usize) callconv(.c) usize { return 0; }
++        fn dest(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcAddress) callconv(.c) bool { return false; }
++        fn call(_: ?*EvmcHostContext, _: *const EvmcMessage) callconv(.c) EvmcResult { return emptyResult(.failure, 0); }
++        fn ctxFn(_: ?*EvmcHostContext) callconv(.c) EvmcTxContext { return std.mem.zeroes(EvmcTxContext); }
++        fn bh(_: ?*EvmcHostContext, _: i64) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn emit(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: ?[*]const u8, _: usize, _: ?[*]const types.EvmcBytes32, _: usize) callconv(.c) void {}
++        fn warm(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) EvmcAccessStatus { return .warm; }
++        fn slot(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32) callconv(.c) EvmcAccessStatus { return .warm; }
++        fn tl(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn ts(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32, _: *const types.EvmcBytes32) callconv(.c) void {}
++        const iface = EvmcHostInterface{
++            .account_exists = ex, .get_storage = get, .set_storage = set, .get_balance = bal,
++            .get_code_size = sz, .get_code_hash = hash, .copy_code = copy, .selfdestruct = dest,
++            .call = call, .get_tx_context = ctxFn, .get_block_hash = bh, .emit_log = emit,
++            .access_account = warm, .access_storage = slot, .get_transient_storage = tl, .set_transient_storage = ts,
++        };
++    };
++
++    // Contract that CODECOPYs its last 32 bytes (at offset 4096-32) and RETURNs them!
++    // PUSH1 0x20, PUSH2 0x0fe0, PUSH0, CODECOPY, PUSH1 0x20, PUSH0, RETURN
++    var code: [4096]u8 = @splat(0x5b);
++    const prog = [_]u8{ 0x60, 0x20, 0x61, 0x0f, 0xe0, 0x5f, 0x39, 0x60, 0x20, 0x5f, 0xf3 };
++    @memcpy(code[0..prog.len], &prog);
++    for (0..32) |i| code[4096 - 32 + i] = @intCast(0xa0 + i);
++    const good_hash = types.EvmcBytes32{ .bytes = fullDigest(&code) };
++    var bad_hash = good_hash;
++    bad_hash.bytes[0] ^= 0xff;
++
++    var msg = std.mem.zeroes(EvmcMessage);
++    msg.kind = .call;
++    msg.gas = 100_000;
++    var out: [64]u8 = undefined;
++    var miss: u8 = 0;
++    var dummy: u8 = 0;
++
++    // Hashed calls require a host and nonempty runtime code.
++    const standalone = guillotine_evmc_execute_into_hashed_v1(vm, null, null, .osaka, &msg, &code, code.len, &bad_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.rejected, standalone.status_code);
++    try std.testing.expectEqual(@as(u8, 0), miss);
++    const empty = guillotine_evmc_execute_into_hashed_v1(vm, &DummyHost.iface, @ptrCast(&dummy), .osaka, &msg, null, 0, &bad_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.rejected, empty.status_code);
++    try std.testing.expectEqual(@as(u8, 0), miss);
++
++    // 1. Cold call with code == null signals miss=1 without erroring state.
++    const r_miss = guillotine_evmc_execute_into_hashed_v1(vm, &DummyHost.iface, @ptrCast(&dummy), .osaka, &msg, null, code.len, &good_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.rejected, r_miss.status_code);
++    try std.testing.expectEqual(@as(u8, 1), miss);
++
++    // 2. Wrong hash with live code is rejected fail-closed with miss=0.
++    const r_bad = guillotine_evmc_execute_into_hashed_v1(vm, &DummyHost.iface, @ptrCast(&dummy), .osaka, &msg, &code, code.len, &bad_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.rejected, r_bad.status_code);
++    try std.testing.expectEqual(@as(u8, 0), miss);
++
++    // 3. Valid hash with live code verifies, caches, and returns tail bytes via CODECOPY.
++    const r_fill = guillotine_evmc_execute_into_hashed_v1(vm, &DummyHost.iface, @ptrCast(&dummy), .osaka, &msg, &code, code.len, &good_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.success, r_fill.status_code);
++    try std.testing.expectEqual(@as(u8, 0), miss);
++    try std.testing.expectEqual(@as(usize, 32), r_fill.output_size);
++    try std.testing.expectEqualSlices(u8, code[4096 - 32 ..], out[0..32]);
++
++    // 4. Subsequent hit with code == null executes directly from engine-owned copy!
++    @memset(&out, 0);
++    const r_hit = guillotine_evmc_execute_into_hashed_v1(vm, &DummyHost.iface, @ptrCast(&dummy), .osaka, &msg, null, code.len, &good_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.success, r_hit.status_code);
++    try std.testing.expectEqual(@as(u8, 0), miss);
++    try std.testing.expectEqual(@as(usize, 32), r_hit.output_size);
++    try std.testing.expectEqualSlices(u8, code[4096 - 32 ..], out[0..32]);
++
++    // A short STOP frame must use the resolved slice even on a hash-only hit.
++    const stop = [_]u8{0};
++    const stop_hash = types.EvmcBytes32{ .bytes = fullDigest(&stop) };
++    for ([_]?[*]const u8{ &stop, null }) |bytes| {
++        const result = guillotine_evmc_execute_into_hashed_v1(vm, &DummyHost.iface, @ptrCast(&dummy), .osaka, &msg, bytes, stop.len, &stop_hash, &out, out.len, &miss);
++        try std.testing.expectEqual(EvmcStatusCode.success, result.status_code);
++        try std.testing.expectEqual(msg.gas, result.gas_left);
++        try std.testing.expectEqual(@as(usize, 0), result.output_size);
++        try std.testing.expectEqual(@as(u8, 0), miss);
++    }
++
++    // 5. CREATE with non-null code_hash is rejected fail-closed.
++    var cmsg = msg;
++    cmsg.kind = .create;
++    const r_cr = guillotine_evmc_execute_into_hashed_v1(vm, &DummyHost.iface, @ptrCast(&dummy), .osaka, &cmsg, &code, code.len, &good_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.rejected, r_cr.status_code);
++    try std.testing.expectEqual(@as(u8, 0), miss);
++}
++
++test "guillotine_evmc_execute_into_hashed_v1 nested fast_call cold miss retry does not poison parent" {
++    const vm = evmc_create_guillotine().?;
++    defer vm.destroy(vm);
++    try std.testing.expectEqual(EvmcSetOptionResult.success, vm.set_option.?(vm, "host_journal", "1"));
++    try std.testing.expectEqual(EvmcSetOptionResult.success, vm.set_option.?(vm, "fusion", "1"));
++
++    const wb_cb = struct {
++        fn load(_: ?*EvmcHostContext, _: *const [20]u8, _: *const [32]u8, orig: *[32]u8, cur: *[32]u8) callconv(.c) c_int {
++            orig.* = @splat(0);
++            cur.* = @splat(0);
++            return 1;
++        }
++        fn apply(_: ?*EvmcHostContext, _: *const [20]u8, _: [*]const u8, _: usize) callconv(.c) c_int {
++            return 1;
++        }
++    };
++    try std.testing.expectEqual(@as(c_int, 1), guillotine_evmc_writeback_v1(vm, wb_cb.load, wb_cb.apply));
++
++    // Child returns 0x42 (4096 bytes).
++    var child_code: [4096]u8 = @splat(0x5b);
++    const child_prog = [_]u8{ 0x60, 0x42, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
++    @memcpy(child_code[0..child_prog.len], &child_prog);
++    const child_hash = types.EvmcBytes32{ .bytes = fullDigest(&child_code) };
++
++    // Parent CALLs 0x00..c1 with 32B out at [0..32], then RETURNs [0..32].
++    const parent_code = [_]u8{
++        0x60, 0x20, // retSize = 32
++        0x5f, // retOff = 0
++        0x5f, // argSize = 0
++        0x5f, // argOff = 0
++        0x5f, // value = 0
++        0x60, 0xc1, // addr = 0xc1
++        0x61, 0x75, 0x30, // gas = 30000
++        0xf1, // CALL
++        0x50, // POP
++        0x60, 0x20, 0x5f, 0xf3, // RETURN(0, 32)
++    };
++    const parent_hash = types.EvmcBytes32{ .bytes = fullDigest(&parent_code) };
++
++    const NestedHost = struct {
++        vm_ptr: *EvmcVm,
++        child_bytes: []const u8,
++        child_hash: types.EvmcBytes32,
++        corrupt_retry: bool = false,
++        misses: usize = 0,
++        calls: usize = 0,
++        child_out: [64]u8 = undefined,
++
++        fn ex(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) bool { return true; }
++        fn get(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn set(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32, _: *const types.EvmcBytes32) callconv(.c) EvmcStorageStatus { return .assigned; }
++        fn bal(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn sz(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) usize { return 0; }
++        fn hash(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn copy(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: usize, _: [*]u8, _: usize) callconv(.c) usize { return 0; }
++        fn dest(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcAddress) callconv(.c) bool { return false; }
++        fn call(_: ?*EvmcHostContext, _: *const EvmcMessage) callconv(.c) EvmcResult { return emptyResult(.failure, 0); }
++        fn ctxFn(_: ?*EvmcHostContext) callconv(.c) EvmcTxContext { return std.mem.zeroes(EvmcTxContext); }
++        fn bh(_: ?*EvmcHostContext, _: i64) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn emit(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: ?[*]const u8, _: usize, _: ?[*]const types.EvmcBytes32, _: usize) callconv(.c) void {}
++        fn warm(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) EvmcAccessStatus { return .warm; }
++        fn slot(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32) callconv(.c) EvmcAccessStatus { return .warm; }
++        fn tl(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn ts(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32, _: *const types.EvmcBytes32) callconv(.c) void {}
++
++        fn fastCall(ctx_ptr: ?*EvmcHostContext, req: *types.EvmcFastCallReqV1) callconv(.c) EvmcResult {
++            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
++            self.calls += 1;
++            req.extra_gas = 0;
++            const max_fwd = req.available_gas - req.available_gas / 64;
++            req.forwarded_gas = @min(req.requested_gas, max_fwd);
++            req.oog = 0;
++            var cmsg = std.mem.zeroes(EvmcMessage);
++            cmsg.kind = .call;
++            cmsg.depth = req.depth;
++            cmsg.gas = @intCast(req.forwarded_gas);
++            cmsg.recipient = req.recipient;
++            cmsg.sender = req.sender;
++            cmsg.code_address = req.code_address;
++            var miss: u8 = 0;
++            var res = guillotine_evmc_execute_into_hashed_v1(
++                self.vm_ptr, &iface, ctx_ptr, .osaka, &cmsg,
++                null, self.child_bytes.len, &self.child_hash,
++                &self.child_out, self.child_out.len, &miss,
++            );
++            if (miss != 0) {
++                self.misses += 1;
++                var h = self.child_hash;
++                if (self.corrupt_retry) h.bytes[0] ^= 0xff;
++                miss = 0;
++                res = guillotine_evmc_execute_into_hashed_v1(
++                    self.vm_ptr, &iface, ctx_ptr, .osaka, &cmsg,
++                    self.child_bytes.ptr, self.child_bytes.len, &h,
++                    &self.child_out, self.child_out.len, &miss,
++                );
++            }
++            return res;
++        }
++
++        const iface = EvmcHostInterface{
++            .account_exists = ex, .get_storage = get, .set_storage = set, .get_balance = bal,
++            .get_code_size = sz, .get_code_hash = hash, .copy_code = copy, .selfdestruct = dest,
++            .call = call, .get_tx_context = ctxFn, .get_block_hash = bh, .emit_log = emit,
++            .access_account = warm, .access_storage = slot, .get_transient_storage = tl, .set_transient_storage = ts,
++        };
++    };
++
++    try std.testing.expectEqual(@as(c_int, 1), guillotine_evmc_fast_call_v1(vm, NestedHost.fastCall));
++    var nh = NestedHost{ .vm_ptr = vm, .child_bytes = &child_code, .child_hash = child_hash };
++    var pmsg = std.mem.zeroes(EvmcMessage);
++    pmsg.kind = .call;
++    pmsg.gas = 200_000;
++    pmsg.recipient.bytes[19] = 0xc0;
++    pmsg.code_address = pmsg.recipient;
++    var out: [64]u8 = @splat(0);
++    var miss: u8 = 0;
++
++    // First call: child misses with code==null, retries with code, parent succeeds!
++    const r1 = guillotine_evmc_execute_into_hashed_v1(vm, &NestedHost.iface, @ptrCast(&nh), .osaka, &pmsg, &parent_code, parent_code.len, &parent_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.success, r1.status_code);
++    try std.testing.expectEqual(@as(usize, 1), nh.calls);
++    try std.testing.expectEqual(@as(usize, 1), nh.misses);
++    try std.testing.expectEqual(@as(u8, 0x42), out[31]);
++
++    // Second call: child hits in cache with code==null (0 misses)!
++    @memset(&out, 0);
++    const r2 = guillotine_evmc_execute_into_hashed_v1(vm, &NestedHost.iface, @ptrCast(&nh), .osaka, &pmsg, null, parent_code.len, &parent_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.success, r2.status_code);
++    try std.testing.expectEqual(@as(usize, 2), nh.calls);
++    try std.testing.expectEqual(@as(usize, 1), nh.misses);
++    try std.testing.expectEqual(@as(u8, 0x42), out[31]);
++
++    // Third call with uncached hash + corrupt retry: fails closed and poisons parent!
++    nh.child_hash.bytes[1] ^= 0x11;
++    nh.corrupt_retry = true;
++    const r3 = guillotine_evmc_execute_into_hashed_v1(vm, &NestedHost.iface, @ptrCast(&nh), .osaka, &pmsg, null, parent_code.len, &parent_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.internal_error, r3.status_code);
++}
+--- a/src/evmc_digest.zig
++++ b/src/evmc_digest.zig
+@@ -74,11 +74,13 @@
+ };
+
+ // Bitmask of sets promoted to full-buffer selector hashing after observing a
+-// fast-selector blind spot. Padding places `meta` at +128 and `bytes` at +10368
+-// (0x2880: 128-byte aligned relative to Self so every 128-byte comparison block
+-// stays inside a single 128-byte Apple Silicon or two 64-byte x86 cache lines).
++// fast-selector blind spot. Padding plus `pins` (512B) places `meta` at +640
++// and `bytes` at +10880 (0x2A80: 128-byte aligned relative to Self so every
++// 128-byte comparison block stays inside a single 128-byte Apple Silicon or
++// two 64-byte x86 cache lines).
+ full_sets: u64 align(2),
+ _pad_head: [120]u8,
++pins: [sets][ways]u16 align(2),
+ meta: [sets]Set,
+ bytes: [sets][ways][max_code]u8,
+
+@@ -90,7 +92,63 @@
+
+ pub fn reset(self: *Self) void {
+     self.full_sets = 0;
++    self.pins = @splat(@splat(0));
+     for (&self.meta) |*s| s.* = .{};
++}
++
++pub const PinnedSlot = struct {
++    set: u8,
++    way: u8,
++};
++
++pub const VerifiedHit = struct {
++    bytes: []const u8,
++    slot: ?PinnedSlot,
++};
++
++pub const VerifiedCode = union(enum) {
++    hit: VerifiedHit,
++    need_code,
++    mismatch,
++};
++
++pub const no_pin: u16 = 0xffff;
++
++pub inline fn unpin(self: *Self, slot: PinnedSlot) void {
++    self.pins[slot.set][slot.way] -= 1;
++}
++
++pub inline fn unpinRaw(self: *Self, raw: u16) void {
++    self.pins[raw >> 2][raw & 3] -= 1;
++}
++
++inline fn hashEq32(a: *const [32]u8, b: *const [32]u8) bool {
++    const d0 = @as(V16, a[0..16].*) ^ @as(V16, b[0..16].*);
++    const d1 = @as(V16, a[16..32].*) ^ @as(V16, b[16..32].*);
++    return @reduce(.Max, d0 | d1) == 0;
++}
++
++inline fn insertUnpinned(
++    self: *Self,
++    set: usize,
++    code: []const u8,
++    digest: [32]u8,
++    tag: u32,
++) ?usize {
++    const s = &self.meta[set];
++    inline for (0..ways) |k| {
++        const pos = ways - 1 - k;
++        const w = s.wayAt(pos);
++        if (self.pins[set][w] == 0) {
++            @memcpy(self.bytes[set][w][0..code.len], code);
++            s.hashes[w] = digest;
++            s.tag[w] = tag;
++            s.len[w] = @intCast(code.len);
++            s.promote(pos);
++            return w;
++        }
++    }
++    return null;
+ }
+
+ const V16 = @Vector(16, u8);
+@@ -378,22 +436,17 @@
+     var emptied = false;
+     inline for (0..ways) |w| {
+         const entry_len = src.len[w];
+-        if (entry_len != 0 and (src.tag[w] & 1) == 0) {
++        if (entry_len != 0 and (src.tag[w] & 1) == 0 and self.pins[src_set][w] == 0) {
+             const stored = self.bytes[src_set][w][0..entry_len];
+             const fs = fullSig(stored);
+             if (fs.set == src_set) {
+                 src.tag[w] = fs.tag;
+             } else {
+-                const dst = &self.meta[fs.set];
+-                const v = dst.victim();
+-                @memcpy(self.bytes[fs.set][v][0..entry_len], stored);
+-                dst.hashes[v] = src.hashes[w];
+-                dst.tag[v] = fs.tag;
+-                dst.len[v] = entry_len;
+-                dst.promote(ways - 1);
+-                src.len[w] = 0;
+-                src.tag[w] = 0;
+-                emptied = true;
++                if (self.insertUnpinned(fs.set, stored, src.hashes[w], fs.tag) != null) {
++                    src.len[w] = 0;
++                    src.tag[w] = 0;
++                    emptied = true;
++                }
+             }
+         }
+     }
+@@ -431,20 +484,10 @@
+     if (same_tag_misses >= 2 or (same_tag_misses >= 1 and s.len[v] != 0)) {
+         self.promoteSetToFull(fsig.set);
+         const full = fullSig(code);
+-        const ts = &self.meta[full.set];
+-        const tv = ts.victim();
+-        @memcpy(self.bytes[full.set][tv][0..code.len], code);
+-        ts.hashes[tv] = digest;
+-        ts.tag[tv] = full.tag;
+-        ts.len[tv] = @intCast(code.len);
+-        ts.promote(ways - 1);
++        _ = self.insertUnpinned(full.set, code, digest, full.tag);
+         return digest;
+     }
+-    @memcpy(self.bytes[fsig.set][v][0..code.len], code);
+-    s.hashes[v] = digest;
+-    s.tag[v] = fsig.tag;
+-    s.len[v] = @intCast(code.len);
+-    s.promote(ways - 1);
++    _ = self.insertUnpinned(fsig.set, code, digest, fsig.tag);
+     return digest;
+ }
+
+@@ -461,15 +504,76 @@
+         }
+     }
+     const digest = hash(code);
+-    const tv = ts.victim();
+-    @memcpy(self.bytes[full.set][tv][0..code.len], code);
+-    ts.hashes[tv] = digest;
+-    ts.tag[tv] = full.tag;
+-    ts.len[tv] = @intCast(code.len);
+-    ts.promote(ways - 1);
++    _ = self.insertUnpinned(full.set, code, digest, full.tag);
+     return digest;
+ }
+
++noinline fn resolveVerifiedSlow(
++    self: *Self,
++    code_hash: *const [32]u8,
++    code_len: usize,
++    code_opt: ?[]const u8,
++    comptime hash: fn ([]const u8) [32]u8,
++) VerifiedCode {
++    const set: usize = @intCast(code_hash[0] & (sets - 1));
++    const s = &self.meta[set];
++    inline for (1..ways) |pos| {
++        const idx = s.wayAt(pos);
++        if (s.len[idx] == code_len and hashEq32(&s.hashes[idx], code_hash)) {
++            s.promote(pos);
++            self.pins[set][idx] += 1;
++            return .{ .hit = .{
++                .bytes = self.bytes[set][idx][0..code_len],
++                .slot = .{ .set = @intCast(set), .way = @intCast(idx) },
++            } };
++        }
++    }
++    const code = code_opt orelse return .need_code;
++    if (code.len != code_len) return .mismatch;
++    const actual = hash(code);
++    if (!hashEq32(&actual, code_hash)) return .mismatch;
++    const is_full = (self.full_sets & (@as(u64, 1) << @intCast(set))) != 0;
++    const tag = if (is_full) fullSig(code).tag else fastSig(code).tag;
++    if (self.insertUnpinned(set, code, actual, tag)) |w| {
++        self.pins[set][w] += 1;
++        return .{ .hit = .{
++            .bytes = self.bytes[set][w][0..code_len],
++            .slot = .{ .set = @intCast(set), .way = @intCast(w) },
++        } };
++    }
++    return .{ .hit = .{ .bytes = code, .slot = null } };
++}
++
++/// Content-addressed code lookup verified by Keccak-256 on every cache miss.
++/// On hit, returns an engine-owned immutable pinned bytecode slice in O(1)
++/// without reading caller bytes; callers must call `unpin` when `slot != null`.
++pub fn resolveVerified(
++    self: *Self,
++    code_hash: *const [32]u8,
++    code_len: usize,
++    code_opt: ?[]const u8,
++    comptime hash: fn ([]const u8) [32]u8,
++) VerifiedCode {
++    if (code_len == 0 or code_len > max_code) {
++        const code = code_opt orelse return .need_code;
++        if (code.len != code_len) return .mismatch;
++        const actual = hash(code);
++        if (!hashEq32(&actual, code_hash)) return .mismatch;
++        return .{ .hit = .{ .bytes = code, .slot = null } };
++    }
++    const set: usize = @intCast(code_hash[0] & (sets - 1));
++    const s = &self.meta[set];
++    const idx = s.wayAt(0);
++    if (s.len[idx] == code_len and hashEq32(&s.hashes[idx], code_hash)) {
++        self.pins[set][idx] += 1;
++        return .{ .hit = .{
++            .bytes = self.bytes[set][idx][0..code_len],
++            .slot = .{ .set = @intCast(set), .way = @intCast(idx) },
++        } };
++    }
++    return self.resolveVerifiedSlow(code_hash, code_len, code_opt, hash);
++}
++
+ pub fn resolve(self: *Self, code: []const u8, comptime hash: fn ([]const u8) [32]u8) [32]u8 {
+     if (code.len == 0 or code.len > max_code) return hash(code);
+
+@@ -875,4 +979,81 @@
+     try std.testing.expectEqual(saved, parent);
+     const code = "hello evm bytecode";
+     try std.testing.expectEqual(Probe.direct(code), parent.digests.resolve(code, Probe.hash));
++}
++
++test "resolveVerified verifies on miss, serves O(1) pinned slice on hit, rejects mismatch, and protects active pins" {
++    const c = try std.testing.allocator.create(Self);
++    defer std.testing.allocator.destroy(c);
++    c.reset();
++    Probe.count = 0;
++
++    // Generate 5 distinct 2KiB contracts whose Keccak-256 hashes all map to set 11.
++    var bufs: [5][2048]u8 = undefined;
++    var hashes: [5][32]u8 = undefined;
++    var found: usize = 0;
++    var nonce: u64 = 1;
++    while (found < 5) : (nonce += 1) {
++        var tmp: [2048]u8 = @splat(0x5b);
++        std.mem.writeInt(u64, tmp[0..8], nonce, .little);
++        const h = Probe.direct(&tmp);
++        if ((h[0] & (sets - 1)) == 11) {
++            bufs[found] = tmp;
++            hashes[found] = h;
++            found += 1;
++        }
++    }
++
++    // 1. Cold lookup without code returns .need_code without hashing.
++    try std.testing.expect(c.resolveVerified(&hashes[0], 2048, null, Probe.hash) == .need_code);
++    try std.testing.expectEqual(@as(usize, 0), Probe.count);
++
++    // 2. Mismatched hash is rejected fail-closed and does not populate cache.
++    var bad_hash = hashes[0];
++    bad_hash[31] ^= 1;
++    try std.testing.expect(c.resolveVerified(&bad_hash, 2048, &bufs[0], Probe.hash) == .mismatch);
++    try std.testing.expectEqual(@as(usize, 1), Probe.count);
++    try std.testing.expect(c.resolveVerified(&bad_hash, 2048, null, Probe.hash) == .need_code);
++
++    // 3. Valid fill hashes once, returns pinned engine-owned slice, and hits with code=null.
++    const r0 = c.resolveVerified(&hashes[0], 2048, &bufs[0], Probe.hash);
++    try std.testing.expectEqual(@as(usize, 2), Probe.count);
++    try std.testing.expect(r0 == .hit);
++    try std.testing.expect(r0.hit.slot != null);
++    try std.testing.expectEqualSlices(u8, &bufs[0], r0.hit.bytes);
++
++    // Hit with code == null reuses same engine-owned slice without rehashing.
++    const r0b = c.resolveVerified(&hashes[0], 2048, null, Probe.hash);
++    try std.testing.expectEqual(@as(usize, 2), Probe.count);
++    try std.testing.expect(r0b == .hit);
++    try std.testing.expectEqual(r0.hit.bytes.ptr, r0b.hit.bytes.ptr);
++    c.unpin(r0b.hit.slot.?);
++
++    // 4. Pin all 4 ways simultaneously (simulating 4-deep reentrancy in same set)
++    // and verify a 5th colliding frame does NOT overwrite any pinned slot!
++    const r1 = c.resolveVerified(&hashes[1], 2048, &bufs[1], Probe.hash);
++    const r2 = c.resolveVerified(&hashes[2], 2048, &bufs[2], Probe.hash);
++    const r3 = c.resolveVerified(&hashes[3], 2048, &bufs[3], Probe.hash);
++    try std.testing.expect(r1 == .hit and r2 == .hit and r3 == .hit);
++
++    // 5th colliding contract with code == null returns .need_code (all 4 pinned).
++    try std.testing.expect(c.resolveVerified(&hashes[4], 2048, null, Probe.hash) == .need_code);
++    // 5th colliding contract with live code executes uncached (slot == null) without clobbering 0..3!
++    const r4 = c.resolveVerified(&hashes[4], 2048, &bufs[4], Probe.hash);
++    try std.testing.expect(r4 == .hit and r4.hit.slot == null);
++    try std.testing.expectEqualSlices(u8, &bufs[4], r4.hit.bytes);
++    // Verify pinned ancestor slices 0..3 remain completely intact!
++    try std.testing.expectEqualSlices(u8, &bufs[0], r0.hit.bytes);
++    try std.testing.expectEqualSlices(u8, &bufs[1], r1.hit.bytes);
++    try std.testing.expectEqualSlices(u8, &bufs[2], r2.hit.bytes);
++    try std.testing.expectEqualSlices(u8, &bufs[3], r3.hit.bytes);
++
++    // Unpin all 4 and verify 5th now caches cleanly.
++    c.unpin(r0.hit.slot.?);
++    c.unpin(r1.hit.slot.?);
++    c.unpin(r2.hit.slot.?);
++    c.unpin(r3.hit.slot.?);
++    const r4_cached = c.resolveVerified(&hashes[4], 2048, &bufs[4], Probe.hash);
++    try std.testing.expect(r4_cached == .hit and r4_cached.hit.slot != null);
++    c.unpin(r4_cached.hit.slot.?);
++    try expectValidOrders(c);
+ }
+--- a/src/evm.zig
++++ b/src/evm.zig
+@@ -6320,7 +6320,7 @@
+         /// marshalling, keeps cold Tier 0 `Baseline` out of the stack frame,
+         /// uses caller's workspace `InlineBacking`, and writes outputs directly
+         /// into `out_buf` (or `out_alloc`) in a single pass.
+-        pub fn executeEvmcHostedFrame(
++        pub inline fn executeEvmcHostedFrame(
+             self: *Self,
+             code: Code,
+             input: []const u8,
+@@ -6498,11 +6498,13 @@
+
+             if (comptime config.enable_jit) {
+                 if (!skipped_jit) {
+-                    const burned: u64 = gas -| @as(u64, @intCast(@max(frame.gas_remaining, 0)));
+-                    self.activeBridge().recordGas(code.bytes, code.hash, burned);
+                     const halted = if (status) |st| !(st == error.Stop or st == error.Return or st == error.SelfDestruct or st == error.REVERT) else false;
+                     const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
+-                    self.finishJitWork(&jit_work, code.hash, code.bytes.len, gas -| gleft);
++                    const burned: u64 = gas -| gleft;
++                    if (comptime config.tier_policy.gas_weight_shift != 0) {
++                        self.activeBridge().recordGas(code.bytes, code.hash, burned);
++                    }
++                    self.finishJitWork(&jit_work, code.hash, code.bytes.len, burned);
+                 }
+             }
+
+--- a/src/jit/jit_cache.zig
++++ b/src/jit/jit_cache.zig
+@@ -278,6 +278,10 @@
+         /// 64-entry direct-mapped fast-hit table indexed by `hash[0] & 63` to
+         /// bypass open-addressed probing on repeated and ping-ponging calls.
+         recent: [64]RecentSlot = @splat(.{}),
++        /// 64-entry direct-mapped fast-reject table for uncompiled `.self_gas`
++        /// contracts below compile threshold when no clone family is active.
++        cold_recent: [64]u64 = @splat(0),
++        cold_fast_ok: bool = true,
+         /// Temporary buffers of one compilation. Reset, with its memory kept,
+         /// after each one, so later compilations allocate nothing.
+         scratch: std.heap.ArenaAllocator,
+@@ -653,7 +657,17 @@
+                     if (slot.ineligible) return;
+                     slot.calls +|= 1;
+                     slot.hits +|= work_delta;
+-                    if (self.config.admission == .ski_rental_ticks and self.ticks_per_byte_q8 == 0 and self_gas >= 500_000) {
++                    if (self.config.admission == .self_gas) {
++                        const min_prior_calls: u32 = self.config.hot_threshold -| 1;
++                        if (slot.calls >= min_prior_calls) {
++                            const eff_len: u64 = @max(code_len, self.config.compile_floor_bytes);
++                            const full_req: u64 = (self.config.gas_min + self.config.gas_per_byte * eff_len) >> 3;
++                            const req_work: u32 = @intCast(@min(@max(full_req, 1), std.math.maxInt(u32)));
++                            if (slot.hits >= req_work) {
++                                self.cold_recent[hash[0] & 63] = 0;
++                            }
++                        }
++                    } else if (self.config.admission == .ski_rental_ticks and self.ticks_per_byte_q8 == 0 and self_gas >= 500_000) {
+                         slot.calls = @max(slot.calls, 64);
+                     }
+                     return;
+@@ -674,6 +688,7 @@
+             else
+                 1;
+             set[victim_way] = .{ .tag = htag, .hits = work_delta, .calls = init_calls, .ineligible = false };
++            if (self.cold_recent[hash[0] & 63] == htag) self.cold_recent[hash[0] & 63] = 0;
+         }
+
+         fn updateCompileCalibration(self: *Self, code_len: usize, compile_ticks: u64) void {
+@@ -1032,33 +1047,47 @@
+                 }
+             }
+             const tag = makeTag(hash, options_bits);
+-            if (self.findCompiled(tag, hash, options_bits)) |number| {
+-                @branchHint(.likely);
+-                self.promote(number, tag);
+-                const entry = &self.entries[number];
+-                entry.hits +|= entry.work_per_hit;
+-                if (!self.sameCode(entry, code)) return null;
+-                if (comptime tiered) {
+-                    if (self.tier3) |service| {
+-                        entry.runs +|= 1;
+-                        if (entry.tier3 == .cold and !entry.is_template and entry.runs >= service.config.threshold) {
+-                            @branchHint(.cold);
+-                            self.considerTier3(entry, code, options);
++            const rslot = hash[0] & 63;
++            if (self.compiled_count != 0) {
++                if (self.findCompiled(tag, hash, options_bits)) |number| {
++                    @branchHint(.likely);
++                    self.promote(number, tag);
++                    const entry = &self.entries[number];
++                    entry.hits +|= entry.work_per_hit;
++                    if (!self.sameCode(entry, code)) return null;
++                    if (comptime tiered) {
++                        if (self.tier3) |service| {
++                            entry.runs +|= 1;
++                            if (entry.tier3 == .cold and !entry.is_template and entry.runs >= service.config.threshold) {
++                                @branchHint(.cold);
++                                self.considerTier3(entry, code, options);
++                            }
+                         }
+                     }
++                    return &entry.program;
+                 }
+-                return &entry.program;
++                if (self.findCompiledAlias(tag, hash, options_bits, code.len)) |hit| {
++                    @branchHint(.likely);
++                    self.promoteRecencyOnly(hit.entry_idx);
++                    const rec = &self.recent[rslot];
++                    if (!rec.is_alias or rec.idx != hit.alias_idx or rec.tag != tag) {
++                        rec.* = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
++                    }
++                    const entry = &self.entries[hit.entry_idx];
++                    entry.hits +|= entry.work_per_hit;
++                    return &entry.program;
++                }
+             }
+-            if (self.findCompiledAlias(tag, hash, options_bits, code.len)) |hit| {
+-                @branchHint(.likely);
+-                self.promoteRecencyOnly(hit.entry_idx);
+-                const rec = &self.recent[hash[0] & 63];
+-                if (!rec.is_alias or rec.idx != hit.alias_idx or rec.tag != tag) {
+-                    rec.* = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
++            if (self.config.admission == .self_gas and self.cold_fast_ok and self.async_pool == null and
++                options_bits == self.default_options_bits)
++            {
++                const no_tier3 = if (comptime tiered) self.tier3 == null else true;
++                if (no_tier3) {
++                    const htag = makeHotTag(hash, options_bits);
++                    if (htag != 0 and self.cold_recent[rslot] == htag) {
++                        return null;
++                    }
+                 }
+-                const entry = &self.entries[hit.entry_idx];
+-                entry.hits +|= entry.work_per_hit;
+-                return &entry.program;
+             }
+             return self.lookupMiss(tag, hash, code, options, options_bits);
+         }
+@@ -1445,6 +1474,7 @@
+             self.linkNewest(idx);
+             if (!is_template) {
+                 self.recent[hash[0] & 63] = .{ .tag = tag, .idx = idx, .is_alias = false };
++                self.cold_recent[hash[0] & 63] = 0;
+             }
+             self.compiled_count += 1;
+             self.compiles += 1;
+@@ -1769,11 +1799,14 @@
+             if (comptime Backend == NativeBackend) {
+                 if (!tier3_standalone and self.templates != null) {
+                     if (try self.tryTemplateMiss(tag, htag, hash, code, options, options_bits)) |prog| {
++                        if (self.templates.?.family_count != 0) self.cold_fast_ok = false;
+                         return prog;
+                     }
++                    if (self.templates.?.family_count != 0) self.cold_fast_ok = false;
+                 }
+             }
+             const is_async = !tier3_standalone and self.async_pool != null;
++            const can_cold_cache = self.cold_fast_ok and !is_async and !tier3_standalone and options_bits == self.default_options_bits and htag != 0;
+             const hot_slot: *HotSlot = switch (self.config.admission) {
+                 .call_count => blk: {
+                     const slot = self.touchHot(htag);
+@@ -1788,14 +1821,23 @@
+                 },
+                 .self_gas => blk: {
+                     const slot = self.findHot(htag) orelse return null;
+-                    if (slot.ineligible or slot.queued) return null;
++                    if (slot.ineligible or slot.queued) {
++                        if (can_cold_cache and slot.ineligible) self.cold_recent[hash[0] & 63] = htag;
++                        return null;
++                    }
+                     const min_prior_calls: u32 = self.config.hot_threshold -| 1;
+-                    if (slot.calls < min_prior_calls) return null;
++                    if (slot.calls < min_prior_calls) {
++                        if (can_cold_cache) self.cold_recent[hash[0] & 63] = htag;
++                        return null;
++                    }
+                     const eff_len: u64 = @max(code.len, self.config.compile_floor_bytes);
+                     const full_req: u64 = (self.config.gas_min + self.config.gas_per_byte * eff_len) >> 3;
+                     const req_work_u64: u64 = if (is_async) full_req >> 2 else full_req;
+                     const req_work: u32 = @intCast(@min(@max(req_work_u64, 1), std.math.maxInt(u32)));
+-                    if (slot.hits < req_work) return null;
++                    if (slot.hits < req_work) {
++                        if (can_cold_cache) self.cold_recent[hash[0] & 63] = htag;
++                        return null;
++                    }
+                     break :blk slot;
+                 },
+                 .ski_rental_ticks => blk: {

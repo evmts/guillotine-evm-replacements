@@ -151,6 +151,21 @@ typedef struct evmc_result (*guillotine_execute_into_v1)(
     uint8_t *out_buf,
     size_t out_cap);
 
+/* Optional entry point for nonempty hosted runtime code only. With a hash, it verifies keccak256(code)==*code_hash on miss,
+ * caches engine-owned copy, and serves O(1) pinned execution on hit (allowing code==NULL). */
+typedef struct evmc_result (*guillotine_execute_into_hashed_v1)(
+    struct evmc_vm *vm,
+    const struct evmc_host_interface *host,
+    struct evmc_host_context *context,
+    enum evmc_revision rev,
+    const struct evmc_message *msg,
+    const uint8_t *code,
+    size_t code_size,
+    const evmc_bytes32 *code_hash,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint8_t *code_miss);
+
 /* Optional additive fused warm + EIP-7702 + gas-split + nested call callback. */
 typedef struct guillotine_fast_call_req_v1 {
     enum evmc_call_kind kind;

@@ -52,6 +52,7 @@ fi
         cp "$here/tests/lifecycle_test.go" execution/vm/stateful/lifecycle_test.go
         cp "$here/tests/guillotine_host_test.go" execution/vm/runtime/guillotine_host_test.go
         cp "$here/tests/deep_runtime_test.go" execution/vm/runtime/deep_runtime_test.go
+        cp "$here/tests/guillotine_largecode_test.go" execution/vm/runtime/
         cp "$here/tests/parity_test.go" execution/vm/runtime/guillotine_parity_test.go
     fi
 )

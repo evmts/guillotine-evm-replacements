@@ -1,6 +1,7 @@
 package stateful
 
 /*
+#cgo guillotine_hash_audit CFLAGS: -DGUILLOTINE_HASH_AUDIT
 #cgo linux LDFLAGS: -ldl -pthread
 #include "host.h"
 */
@@ -350,6 +351,8 @@ type Message struct {
 	Revision              int
 	From, To, CodeAddress Address
 	Value, Salt           Word
+	CodeHash              Word
+	HasCodeHash           bool
 	Gas                   uint64
 	Static, Delegated     bool
 	BorrowOutput          bool
@@ -491,8 +494,12 @@ type DirectCallReq struct {
 type DirectCallPrep struct {
 	Mode              uint8 // 0=fallback to Host.Call, 1=ready to execute in C, 2=completed empty call
 	Static            bool
+	HasCodeHash       bool
+	AllowOmitCode     bool
 	Sender, Recipient Address
 	CodeAddress       Address
+	FetchCodeAddr     Address
+	CodeHash          Word
 	Value             Word
 	Code              []byte
 }
@@ -525,16 +532,19 @@ type FastCallPrep struct {
 	Delegated         bool
 	HasDelegate       bool
 	HintState         uint8
-	_                 [2]byte
+	HasCodeHash       bool
+	AllowOmitCode     bool
 	ExtraGas          uint64
 	ForwardedGas      uint64
 	HintLen           int
 	Sender, Recipient Address
 	CodeAddress       Address
+	FetchCodeAddr     Address
 	EffCodeAddr       Address
 	DelegateAddr      Address
 	HintCode23        [23]byte
 	_                 byte
+	CodeHash          Word
 	Value             Word
 }
 
@@ -948,12 +958,22 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 	}
 	if prep.Mode == 1 {
 		n := len(directCode)
+		if prep.HasCodeHash {
+			fc.direct_code_hash = w(prep.CodeHash)
+			fc.direct_fetch_addr = a(prep.FetchCodeAddr)
+			fc.direct_has_hash = 1
+		}
 		if n > 256 {
-			p := unsafe.SliceData(directCode)
-			stack.pinner.Pin(p)
-			stack.pinned = true
-			fc.code_dst = (*C.uint8_t)(unsafe.Pointer(p))
-			fc.code_pinned = 1
+			if fc.has_hashed_exec != 0 && prep.HasCodeHash && prep.AllowOmitCode {
+				fc.code_dst = nil
+				fc.code_pinned = 0
+			} else {
+				p := unsafe.SliceData(directCode)
+				stack.pinner.Pin(p)
+				stack.pinned = true
+				fc.code_dst = (*C.uint8_t)(unsafe.Pointer(p))
+				fc.code_pinned = 1
+			}
 		} else {
 			var dst *C.uint8_t
 			if n <= int(fc.code_cap) && fc.code_dst != nil {
@@ -1230,12 +1250,22 @@ func goState(id C.uintptr_t, q *C.Query) {
 				}
 				if prep.Mode == 1 {
 					n := len(prep.Code)
+					if prep.HasCodeHash {
+						q.direct_code_hash = w(prep.CodeHash)
+						q.direct_fetch_addr = a(prep.FetchCodeAddr)
+						q.direct_has_hash = 1
+					}
 					if n > 256 {
-						p := unsafe.SliceData(prep.Code)
-						stack.pinner.Pin(p)
-						stack.pinned = true
-						q.code_dst = (*C.uint8_t)(unsafe.Pointer(p))
-						q.code_pinned = 1
+						if q.has_hashed_exec != 0 && prep.HasCodeHash && prep.AllowOmitCode {
+							q.code_dst = nil
+							q.code_pinned = 0
+						} else {
+							p := unsafe.SliceData(prep.Code)
+							stack.pinner.Pin(p)
+							stack.pinned = true
+							q.code_dst = (*C.uint8_t)(unsafe.Pointer(p))
+							q.code_pinned = 1
+						}
 					} else {
 						var dst *C.uint8_t
 						if n <= int(q.code_cap) && q.code_dst != nil {
@@ -1558,6 +1588,12 @@ func executeNative(h Host, t *Tx, reuse bool, hashes []Word, m *Message, code []
 	stack.arg.log_data_len = 0
 	stack.arg.pre_commits = 0
 	stack.arg.pending_commits = 0
+	if m.HasCodeHash {
+		stack.arg.has_code_hash = 1
+		stack.arg.code_hash = w(m.CodeHash)
+	} else {
+		stack.arg.has_code_hash = 0
+	}
 	if fh != nil {
 		if fh.AllowsDirectCall() {
 			stack.arg.allow_direct = 1
