@@ -77,11 +77,18 @@ successful and reverting child frames across Prague and Osaka.
 ### Optional initialized frame reuse
 
 Pass `frame` to apply `frame.patch` after `workspace`. This experiment keeps
-up to eight initialized workspaces per saved cache, resets message state
+up to 32 initialized workspaces per saved cache, resets message state
 after writeback, and allocates the local database on first use. The native
 bridge uses direct hosted storage, balance and code queries. This mode
 does not change the default build. Compare it with `workspace` on the same
 revision, toolchain, real precompiles and optimization flags.
+
+After the hashed entry point is installed, `prebound.patch` lets hosted
+calls reuse the workspace’s root stack and bind the host directly. A nested
+call takes its own workspace. Switching entry points resets shared memory
+before the next message can read it. The digest cache stops using generation
+hints at saturation. The JIT skips repeated cold lookups only when the
+asynchronous compiler is inactive and the cache policy allows it.
 
 For hosted calls whose first opcode is STOP and whose code is below the
 JIT size threshold, the owning thread can return the full frame gas

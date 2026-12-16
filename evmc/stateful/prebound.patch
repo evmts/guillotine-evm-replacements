@@ -1,0 +1,2777 @@
+--- a/src/evm.zig
++++ b/src/evm.zig
+@@ -27,6 +27,7 @@
+ const access_list_mod = @import("storage/access_list.zig");
+ const slot_hash = @import("storage/slot_hash.zig");
+ const verified_ops = @import("core/verified_ops.zig");
++const memory_mod = @import("memory/memory.zig");
+ const Hardfork = @import("eips_and_hardforks/eips.zig").Hardfork;
+ const precompiles = @import("precompiles");
+ const kzg_setup = @import("crypto").kzg_setup;
+@@ -1178,6 +1179,62 @@
+             self.warm_slots_start_journal_ver = self.journal.version;
+             self.warm_slots_from_tls = false;
+             return ws;
++        }
++
++        noinline fn resetCallArenaSlow(self: *Self) void {
++            if (self.call_arena.current_capacity > 256 * 1024) {
++                _ = self.call_arena.reset(.free_all);
++            } else {
++                self.call_arena.resetRetainCapacity();
++            }
++        }
++
++        noinline fn clearReturnDataAndTrimSlow(self: *Self) void {
++            self.return_data = null;
++            if (self.return_buffer.len > 4096) {
++                self.allocator.free(self.return_buffer);
++                self.return_buffer = &.{};
++            }
++        }
++
++        /// Minimal dirty-checked reset for a prebound hosted EVMC workspace.
++        /// Preserves sticky `borrowed_dispatch` and skips fields that the
++        /// prebound hosted fast path never mutates unless their dirty bit is set.
++        pub inline fn resetEvmcHostedPrebound(self: *Self, tx_ctx_loaded: bool) void {
++            if (self.return_data != null) {
++                @branchHint(.unlikely);
++                self.clearReturnDataAndTrimSlow();
++            }
++            if (self.gas_refund_counter != 0) {
++                @branchHint(.unlikely);
++                self.gas_refund_counter = 0;
++            }
++            if (comptime config.eips.hardfork.isAtLeast(.AMSTERDAM)) {
++                self.state_gas_reservoir = 0;
++                self.state_gas_from_gas_left = 0;
++            }
++            if (self.host_failure != null) {
++                @branchHint(.cold);
++                self.host_failure = null;
++            }
++            if (self.evmc_native) {
++                self.evmc_native = false;
++            }
++            if (comptime config.enable_jit) {
++                if (self.jit_child_gas != 0) {
++                    @branchHint(.unlikely);
++                    self.jit_child_gas = 0;
++                }
++            }
++            if (tx_ctx_loaded and self.context.is_blob_transaction) {
++                @branchHint(.unlikely);
++                self.context.blob_versioned_hashes = &.{};
++                self.context.is_blob_transaction = false;
++            }
++            if (self.call_arena.used != 0) {
++                @branchHint(.unlikely);
++                self.resetCallArenaSlow();
++            }
+         }
+
+         /// Fast reset for a pooled EVMC workspace that ran in hosted `host_journal`
+@@ -6316,6 +6373,364 @@
+             return .{ .slice = duped, .owned = true };
+         }
+
++        const EvmcBaselineExitResult = union(enum) {
++            exit: handler_abi.ExitCode,
++            fault: anyerror,
++        };
++
++        noinline fn acquireEvmcDispatchWithHint(
++            dc: *DispatchCache,
++            code_hash: *const [32]u8,
++            code_bytes: []const u8,
++            dc_hint: ?*?*DispatchCache.Entry,
++            dc_hint_gen: ?*u64,
++        ) !?*DispatchCache.Entry {
++            const hash = code_hash.*;
++            const index = hash[0];
++            if (dc.hints_initialized) {
++                const hint = dc.hints[index];
++                if (hint != DispatchCache.no_hint) {
++                    if (dc.slots[hint]) |entry| {
++                        if (entry.code_len == code_bytes.len and std.mem.eql(u8, &entry.hash, &hash)) {
++                            entry.pins += 1;
++                            entry.referenced = true;
++                            dc.hits += 1;
++                            if (dc_hint) |h| {
++                                if (entry.slot != null) {
++                                    h.* = entry;
++                                    dc_hint_gen.?.* = dc.evictions;
++                                }
++                            }
++                            return entry;
++                        }
++                    }
++                }
++            }
++            const entry = try acquireEvmcDispatchMiss(dc, hash, code_bytes);
++            if (entry) |hit| {
++                if (dc_hint) |h| {
++                    if (hit.slot != null) {
++                        h.* = hit;
++                        dc_hint_gen.?.* = dc.evictions;
++                    }
++                }
++            }
++            return entry;
++        }
++
++        noinline fn executeEvmcColdTier0Exit(
++            self: *Self,
++            frame: *Frame,
++            code: Code,
++            address: primitives.Address,
++            cached: ?*DispatchCache.Entry,
++            fits_pc: bool,
++            arena_allocator: std.mem.Allocator,
++        ) EvmcBaselineExitResult {
++            if (cached) |entry| {
++                if (comptime DispatchCache.tier1_admit_calls > 0) {
++                    if (entry.blocks.ready == 0 and entry.tier0_calls < DispatchCache.tier1_admit_calls) {
++                        entry.tier0_calls += 1;
++                        return switch (Baseline.executeColdWithSchedule(
++                            frame,
++                            code.bytes,
++                            &entry.blocks,
++                            &self.block_scratch,
++                            arena_allocator,
++                            code.has_sentinel,
++                        )) {
++                            .exit => |exit| .{ .exit = exit },
++                            .fault => |err| .{ .fault = err },
++                        };
++                    }
++                }
++                return switch (Baseline.executeWithSentinel(frame, code.bytes, &entry.blocks, &self.block_scratch, arena_allocator, code.has_sentinel)) {
++                    .exit => |exit| .{ .exit = exit },
++                    .fault => |err| .{ .fault = err },
++                };
++            }
++            return switch (Baseline.executeCold(
++                frame,
++                code.bytes,
++                .{
++                    .address = address,
++                    .code_hash = code.hash,
++                    .allow_promote = fits_pc and !tracing_enabled,
++                    .has_sentinel = code.has_sentinel,
++                },
++                &self.block_scratch,
++                arena_allocator,
++            )) {
++                .exit => |exit| .{ .exit = exit },
++                .fault => |err| .{ .fault = err },
++            };
++        }
++
++        noinline fn executeEvmcResumeBaselineExit(
++            self: *Self,
++            frame: *Frame,
++            code: Code,
++            entry: *DispatchCache.Entry,
++            arena_allocator: std.mem.Allocator,
++            left: anytype,
++        ) EvmcBaselineExitResult {
++            return switch (Baseline.executeFromWithSentinel(
++                frame,
++                code.bytes,
++                &entry.blocks,
++                &self.block_scratch,
++                arena_allocator,
++                left,
++                code.has_sentinel,
++            )) {
++                .exit => |exit| .{ .exit = exit },
++                .fault => |err| .{ .fault = err },
++            };
++        }
++
++        noinline fn statusFromExitCodeCold(exit_code: handler_abi.ExitCode) Db.EvmcTypes.EvmcStatusCode {
++            return switch (exit_code) {
++                .out_of_gas => .out_of_gas,
++                .invalid_opcode => .invalid_instruction,
++                .undefined_opcode => .undefined_instruction,
++                .invalid_jump => .bad_jump_destination,
++                .stack_underflow => .stack_underflow,
++                .stack_overflow => .stack_overflow,
++                .write_protection => .static_mode_violation,
++                .out_of_bounds, .return_data_not_available => .invalid_memory_access,
++                .allocation_error => .out_of_memory,
++                else => .failure,
++            };
++        }
++
++        inline fn outcomeFromHostedExit(
++            frame: *const Frame,
++            exit_code: handler_abi.ExitCode,
++            out_buf: ?[]u8,
++            out_alloc: std.mem.Allocator,
++        ) EvmcHostedOutcome {
++            return switch (exit_code) {
++                .@"return" => blk: {
++                    const out = finalizeEvmcHostedOutput(frame.output_data, out_buf, out_alloc) catch {
++                        @branchHint(.cold);
++                        break :blk .{ .status = .out_of_memory, .gas_left = 0, .output = &.{}, .owned = false };
++                    };
++                    break :blk .{ .status = .success, .gas_left = @intCast(@max(frame.gas_remaining, 0)), .output = out.slice, .owned = out.owned };
++                },
++                .stop, .self_destruct => .{ .status = .success, .gas_left = @intCast(@max(frame.gas_remaining, 0)), .output = &.{}, .owned = false },
++                .revert => blk: {
++                    @branchHint(.unlikely);
++                    const out = finalizeEvmcHostedOutput(frame.output_data, out_buf, out_alloc) catch {
++                        @branchHint(.cold);
++                        break :blk .{ .status = .out_of_memory, .gas_left = 0, .output = &.{}, .owned = false };
++                    };
++                    break :blk .{ .status = .revert, .gas_left = @intCast(@max(frame.gas_remaining, 0)), .output = out.slice, .owned = out.owned };
++                },
++                else => .{ .status = statusFromExitCodeCold(exit_code), .gas_left = 0, .output = &.{}, .owned = false },
++            };
++        }
++
++        /// Ultra-lean hosted EVMC non-create runner operating on a prebound
++        /// workspace-embedded `Frame` and validated per-way `DispatchCache` /
++        /// `JitCache` hints. Preserves all gas, output, memory, JIT admission,
++        /// Tier 0 cold fallback, and reentrancy semantics.
++        pub inline fn executeEvmcHostedPrebound(
++            self: *Self,
++            frame: *Frame,
++            stack_base: [*]Frame.WordType,
++            inline_backing: *Frame.Memory.InlineBacking,
++            dc: *DispatchCache,
++            bridge: ?*JitBridge,
++            dc_hint: ?*?*DispatchCache.Entry,
++            dc_hint_gen: ?*u64,
++            jit_hint: ?*JitBridge.WayHint,
++            jit_did_slow: *bool,
++            code_bytes: []const u8,
++            code_hash: *const [32]u8,
++            input: []const u8,
++            gas: u64,
++            address: *const [20]u8,
++            caller: *const [20]u8,
++            value: u256,
++            value_nonzero: *bool,
++            is_static: bool,
++            initial_depth: u11,
++            out_buf: ?[]u8,
++            out_alloc: std.mem.Allocator,
++        ) EvmcHostedOutcome {
++            if (comptime !@hasDecl(Db, "evmc_access_account")) @compileError("executeEvmcHostedPrebound requires EvmcHostDb");
++            const gas_cast = std.math.cast(Frame.GasType, gas) orelse {
++                @branchHint(.cold);
++                return .{ .status = .out_of_gas, .gas_left = 0, .output = &.{}, .owned = false };
++            };
++            self.depth = initial_depth + 1;
++            defer self.depth = 0;
++
++            if (initial_depth < inline_call_stack_len) {
++                self.call_stack[initial_depth] = .{ .caller = .{ .bytes = caller.* }, .value = value, .is_static = is_static };
++            } else {
++                @branchHint(.cold);
++                self.setCallStackAt(initial_depth, .{ .caller = .{ .bytes = caller.* }, .value = value, .is_static = is_static }) catch |err| {
++                    self.noteHostFailure(err);
++                    return .{ .status = if (err == error.AllocationError) .out_of_memory else .call_depth_exceeded, .gas_left = 0, .output = &.{}, .owned = false };
++                };
++            }
++
++            // No pointers into a previous dispatch entry or call arena survive.
++            frame.blocks = null;
++            frame.jump_table = &Frame.Dispatch.JumpTable.empty;
++            frame.dispatch = .{ .cursor = undefined };
++            frame.output_data = &.{};
++            self.context.gas_limit = gas;
++            frame.stack.stack_ptr = stack_base;
++            frame.gas_remaining = gas_cast;
++            frame.contract_address.bytes = address.*;
++            frame.caller.bytes = caller.*;
++            if (value != 0 or value_nonzero.*) {
++                frame.value = value;
++                value_nonzero.* = (value != 0);
++            }
++            frame.calldata_slice = input;
++            frame.code = code_bytes;
++            if (comptime @sizeOf(@TypeOf(frame.instruction_counter)) > 0) {
++                frame.instruction_counter = Frame.config.createLoopSafetyCounter().init(Frame.config.loop_quota orelse 0);
++            }
++
++            defer {
++                if (frame.memory.inline_small) {
++                    if (frame.memory.flat.len != 0) {
++                        frame.memory.flat.len = 0;
++                        inline_backing.list.items.len = 0;
++                    }
++                } else {
++                    @branchHint(.cold);
++                    frame.resetUpgradedHostedMemory(inline_backing, self.getCallArenaAllocator());
++                }
++            }
++
++            var jit_track_work: bool = false;
++            var jit_fast_slot: ?*JitBridge.HotSlot = null;
++            if (comptime config.enable_jit) {
++                if (bridge) |b| {
++                    if (jit_hint) |jh| {
++                        switch (b.acquireHostedWithHint(self.allocator, code_bytes, code_hash, jh, jit_did_slow)) {
++                            .compiled => |prog| {
++                                defer b.unpin(prog);
++                                if (b.executeHostedPinned(self, prog, frame, code_bytes)) |jit_status| {
++                                    self.evmc_native = true;
++                                    return outcomeFromHostedExit(frame, handler_abi.exitFromError(Frame.Error, jit_status), out_buf, out_alloc);
++                                }
++                                jit_track_work = b.eligibleForWorkTracking(code_bytes.len);
++                            },
++                            .cold_fast => |slot| {
++                                jit_fast_slot = slot;
++                                jit_track_work = true;
++                            },
++                            .cold_slow => {
++                                jit_track_work = b.eligibleForWorkTracking(code_bytes.len);
++                            },
++                            .ineligible_len => {},
++                        }
++                    } else {
++                        jit_did_slow.* = true;
++                        if (b.tryExecute(self, frame, code_bytes, code_hash.*)) |jit_status| {
++                            self.evmc_native = true;
++                            return outcomeFromHostedExit(frame, handler_abi.exitFromError(Frame.Error, jit_status), out_buf, out_alloc);
++                        }
++                        jit_track_work = b.eligibleForWorkTracking(code_bytes.len);
++                    }
++                }
++            }
++
++            const cached: ?*DispatchCache.Entry = cached: {
++                if (dc_hint) |h| {
++                    if (h.*) |entry| {
++                        if (dc_hint_gen.?.* == dc.evictions) {
++                            @branchHint(.likely);
++                            entry.pins += 1;
++                            entry.referenced = true;
++                            dc.hits += 1;
++                            break :cached entry;
++                        }
++                    }
++                }
++                const fits_pc = verified_ops.codeFitsPc(code_bytes.len, std.math.maxInt(Frame.PcType));
++                if (comptime cold_tier0_enabled) {
++                    if (!fits_pc) break :cached null;
++                }
++                break :cached acquireEvmcDispatchWithHint(dc, code_hash, code_bytes, dc_hint, dc_hint_gen) catch |err| {
++                    @branchHint(.cold);
++                    self.noteHostFailure(err);
++                    return .{ .status = .out_of_memory, .gas_left = 0, .output = &.{}, .owned = false };
++                };
++            };
++
++            var resumed_baseline: bool = false;
++            const exit_code: handler_abi.ExitCode = blocks: {
++                if (cached) |entry| {
++                    if (entry.blocks.start) |head| {
++                        @branchHint(.likely);
++                        evmc_tier1_entries +%= 1;
++                        frame.blocks = @ptrCast(&entry.blocks);
++                        const code_exit = handler_abi.enterEmpty(Frame, frame, head);
++                        if (entry.blocks.takeExit()) |left| {
++                            @branchHint(.cold);
++                            resumed_baseline = true;
++                            switch (self.executeEvmcResumeBaselineExit(frame, .{ .bytes = code_bytes, .hash = code_hash.* }, entry, self.getCallArenaAllocator(), left)) {
++                                .exit => |e| break :blocks e,
++                                .fault => |err| {
++                                    dc.release(entry);
++                                    self.noteHostFailure(err);
++                                    return .{ .status = .out_of_memory, .gas_left = 0, .output = &.{}, .owned = false };
++                                },
++                            }
++                        }
++                        break :blocks code_exit;
++                    }
++                }
++                resumed_baseline = true;
++                const fits_pc = verified_ops.codeFitsPc(code_bytes.len, std.math.maxInt(Frame.PcType));
++                switch (self.executeEvmcColdTier0Exit(frame, .{ .bytes = code_bytes, .hash = code_hash.* }, .{ .bytes = address.* }, cached, fits_pc, self.getCallArenaAllocator())) {
++                    .exit => |e| break :blocks e,
++                    .fault => |err| {
++                        @branchHint(.cold);
++                        if (cached) |entry| dc.release(entry);
++                        self.noteHostFailure(err);
++                        return .{ .status = .out_of_memory, .gas_left = 0, .output = &.{}, .owned = false };
++                    },
++                }
++            };
++
++            if (cached) |entry| {
++                if (!resumed_baseline and entry.pins == 1 and entry.slot != null) {
++                    entry.pins = 0;
++                } else {
++                    @branchHint(.cold);
++                    dc.release(entry);
++                }
++            }
++
++            if (comptime config.enable_jit) {
++                if (jit_track_work) {
++                    const halted = !(exit_code == .stop or exit_code == .@"return" or exit_code == .self_destruct or exit_code == .revert);
++                    const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
++                    const total_gas: u64 = gas -| gleft;
++                    if (comptime config.tier_policy.gas_weight_shift != 0) {
++                        bridge.?.recordGas(code_bytes, code_hash.*, total_gas);
++                    }
++                    const self_gas: u64 = total_gas -| self.jit_child_gas;
++                    if (self.jit_child_gas != 0) self.jit_child_gas = 0;
++                    if (jit_hint) |jh| {
++                        bridge.?.recordHostedWorkWithHint(self.allocator, code_hash, code_bytes.len, self_gas, jh, jit_fast_slot);
++                    } else {
++                        bridge.?.recordInterpretedWork(self.allocator, code_hash.*, code_bytes.len, self_gas, 0);
++                    }
++                }
++            }
++
++            return outcomeFromHostedExit(frame, exit_code, out_buf, out_alloc);
++        }
++
+         /// Lean hosted EVMC non-create frame runner: avoids `CallResult` (200B)
+         /// marshalling, keeps cold Tier 0 `Baseline` out of the stack frame,
+         /// uses caller's workspace `InlineBacking`, and writes outputs directly
+@@ -7618,20 +8033,20 @@
+             if (comptime !@hasField(Db, "tx_context_loaded")) return;
+             self.database.tx_context_loaded = true;
+             const tc = self.database.evmc_get_tx_context() orelse return;
+-            self.gas_price = std.mem.readInt(u256, &tc.tx_gas_price.bytes, .big);
++            self.gas_price = memory_mod.loadWordBigEndian(&tc.tx_gas_price.bytes);
+             self.origin = .{ .bytes = tc.tx_origin.bytes };
+             self.block_info.coinbase = .{ .bytes = tc.block_coinbase.bytes };
+             self.block_info.number = if (tc.block_number > 0) @intCast(tc.block_number) else 0;
+             self.block_info.timestamp = if (tc.block_timestamp > 0) @intCast(tc.block_timestamp) else 0;
+             self.block_info.gas_limit = if (tc.block_gas_limit >= 0) @intCast(tc.block_gas_limit) else 0;
+-            self.block_info.difficulty = std.mem.readInt(u256, &tc.block_prev_randao.bytes, .big);
++            self.block_info.difficulty = memory_mod.loadWordBigEndian(&tc.block_prev_randao.bytes);
+             self.block_info.prev_randao = tc.block_prev_randao.bytes;
+-            const chain_id_word = std.mem.readInt(u256, &tc.chain_id.bytes, .big);
++            const chain_id_word = memory_mod.loadWordBigEndian(&tc.chain_id.bytes);
+             self.database.chain_id_word = chain_id_word;
+             const chain_id_u64: u64 = @truncate(chain_id_word);
+             self.block_info.chain_id = chain_id_u64;
+-            self.block_info.base_fee = @truncate(std.mem.readInt(u256, &tc.block_base_fee.bytes, .big));
+-            self.block_info.blob_base_fee = @truncate(std.mem.readInt(u256, &tc.blob_base_fee.bytes, .big));
++            self.block_info.base_fee = std.mem.readInt(u64, tc.block_base_fee.bytes[24..32], .big);
++            self.block_info.blob_base_fee = std.mem.readInt(u64, tc.blob_base_fee.bytes[24..32], .big);
+             var blob_hashes: []const [32]u8 = &.{};
+             if (tc.blob_hashes) |bh_ptr| {
+                 if (tc.blob_hashes_count > 0) {
+--- a/src/evmc_c_api.zig
++++ b/src/evmc_c_api.zig
+@@ -73,13 +73,13 @@
+     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm);
+     const T = MessageVm(.PRAGUE, true);
+     const K = T.KeccakCache;
+-    if (@atomicLoad(bool, &inst.eager, .monotonic)) return 0;
++    if (@atomicLoad(bool, &inst.hot.eager, .monotonic)) return 0;
+     dest.* = .{
+         .kc_entries = K.num_entries,
+         .kc_entry_bytes = K.profile_entry_bytes,
+         .kc_input_limit = K.max_input_len,
+         .kc_enabled = @intFromBool(T.Frame.config.enable_keccak_cache and guillotine_evmc_keccak_cache_state() >= 0),
+-        .jit_enabled = @intFromBool(supported and @atomicLoad(bool, &inst.enable_jit, .monotonic)),
++        .jit_enabled = @intFromBool(supported and @atomicLoad(bool, &inst.hot.enable_jit, .monotonic)),
+         .call_count = @intFromBool(node_policy.admission == .call_count),
+         .threshold = node_policy.call_threshold,
+         .min_code_bytes = node_policy.min_code_bytes,
+@@ -87,7 +87,7 @@
+         .gas_min = node_policy.gas_min,
+         .gas_per_byte = node_policy.gas_per_byte,
+         .compile_floor_bytes = node_policy.compile_floor_bytes,
+-        .fusion = @intFromBool(@atomicLoad(bool, &inst.enable_fusion, .monotonic)),
++        .fusion = @intFromBool(@atomicLoad(bool, &inst.hot.enable_fusion, .monotonic)),
+         .cold_tier0 = @intFromBool(cold_tier0),
+         .bg_workers = switch (node_policy.compile) {
+             .sync => 0,
+@@ -98,12 +98,8 @@
+     return 1;
+ }
+ const supported = MessageVm(.PRAGUE, true).JitBridge.supported;
+-const TlsState = struct {
+-    owner: ?*GuillotineEvmcInstance = null,
+-    owned_slot: ?*CounterSlot = null,
+-    creator_tag: u8 = 0,
+-};
+-threadlocal var tls: TlsState = .{};
++const TlsState = EvmcHostDb.EvmcTls;
++var next_instance_id: std.atomic.Value(u64) = .init(1);
+ const Stats = extern struct {
+     jit_supported: u64 = @intFromBool(supported),
+     jit_enabled: u64 = std.math.maxInt(u64),
+@@ -133,7 +129,7 @@
+         if (@cmpxchgWeak(usize, &assigned, n, n + 1, .monotonic, .monotonic)) |actual| {
+             n = actual;
+         } else {
+-            slots[n].creator = @intFromPtr(&tls.creator_tag);
++            slots[n].creator = @intFromPtr(&EvmcHostDb.getEvmcTls().creator_tag);
+             return &slots[n];
+         }
+     }
+@@ -187,8 +183,8 @@
+     out.keccak_cache = @intFromBool(guillotine_evmc_keccak_cache_state() >= 0);
+     out.call_threshold = 0;
+     if (inst) |v| {
+-        out.jit_enabled = @intFromBool(@atomicLoad(bool, &v.enable_jit, .monotonic));
+-        out.call_threshold = if (@atomicLoad(bool, &v.eager, .monotonic)) 1 else node_policy.call_threshold;
++        out.jit_enabled = @intFromBool(@atomicLoad(bool, &v.hot.enable_jit, .monotonic));
++        out.call_threshold = if (@atomicLoad(bool, &v.hot.eager, .monotonic)) 1 else node_policy.call_threshold;
+     }
+     inline for (.{ "native_frames", "compiled", "interpreted_frames", "compile_failures", "unhashed_frames", "contention_frames" }) |name| {
+         @field(out, name) = @atomicLoad(u64, &@field(counters, name), .monotonic) +% sumSingle(inst, name);
+@@ -201,9 +197,9 @@
+ pub export fn guillotine_evmc_writeback_v1(vm: ?*EvmcVm, load: ?wb.Load, apply: ?wb.Apply) callconv(.c) c_int {
+     const ptr = vm orelse return 0;
+     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", ptr);
+-    if (!inst.lock.tryLock()) return 0;
+-    defer inst.lock.unlock();
+-    if (@atomicLoad(bool, &inst.started, .acquire) or inst.writeback != null or !@atomicLoad(bool, &inst.host_journal, .monotonic)) return 0;
++    if (!inst.hot.lock.tryLock()) return 0;
++    defer inst.hot.lock.unlock();
++    if (@atomicLoad(bool, &inst.hot.started, .acquire) or inst.writeback != null or !@atomicLoad(bool, &inst.hot.host_journal, .monotonic)) return 0;
+     const first = load orelse return 0;
+     inst.writeback = .{ .load = first, .apply = apply };
+     return 1;
+@@ -211,9 +207,9 @@
+ pub export fn guillotine_evmc_fast_call_v1(vm: ?*EvmcVm, fn_ptr: ?types.EvmcFastCallFnV1) callconv(.c) c_int {
+     const ptr = vm orelse return 0;
+     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", ptr);
+-    if (!inst.lock.tryLock()) return 0;
+-    defer inst.lock.unlock();
+-    if (@atomicLoad(bool, &inst.started, .acquire) or inst.fast_call != null or !@atomicLoad(bool, &inst.host_journal, .monotonic)) return 0;
++    if (!inst.hot.lock.tryLock()) return 0;
++    defer inst.hot.lock.unlock();
++    if (@atomicLoad(bool, &inst.hot.started, .acquire) or inst.fast_call != null or !@atomicLoad(bool, &inst.hot.host_journal, .monotonic)) return 0;
+     const cb = fn_ptr orelse return 0;
+     inst.fast_call = cb;
+     return 1;
+@@ -232,20 +228,42 @@
+     }
+     return 1;
+ }
++noinline fn finishWbSlotDirty(slot: *CounterSlot, db: *EvmcHostDb) void {
++    const s = &db.wb.stats;
++    if (s.misses != 0) updateSingle(&slot.storage.misses, s.misses, false);
++    if (s.hits != 0) updateSingle(&slot.storage.hits, s.hits, false);
++    if (s.stores != 0) updateSingle(&slot.storage.stores, s.stores, false);
++    if (s.batches != 0) updateSingle(&slot.storage.batches, s.batches, false);
++    if (s.published != 0) updateSingle(&slot.storage.published, s.published, false);
++    if (s.barriers != 0) updateSingle(&slot.storage.barriers, s.barriers, false);
++    if (db.wb.dirty != 0) updateSingle(&slot.storage.discarded, db.wb.dirty, false);
++    if (db.failure != null) updateSingle(&slot.storage.failures, 1, false);
++    if (s.peak_slots != 0) updateSingle(&slot.storage.peak_slots, s.peak_slots, true);
++}
++
+ inline fn finishWb(inst: *GuillotineEvmcInstance, slot_opt: ?*CounterSlot, db: *EvmcHostDb) void {
+     if (db.wb.config == null) return;
+     if (slot_opt) |slot| {
++        updateSingle(&slot.storage.frames, 1, false);
+         const s = &db.wb.stats;
++        if ((s.misses | s.barriers) != 0 or db.failure != null) {
++            @branchHint(.unlikely);
++            finishWbSlotDirty(slot, db);
++        }
++        return;
++    }
++    finishWbSlow(inst, db);
++}
++
++inline fn finishWbFast(inst: *GuillotineEvmcInstance, slot_opt: ?*CounterSlot, db: *EvmcHostDb) void {
++    if (inst.writeback == null) return;
++    if (slot_opt) |slot| {
+         updateSingle(&slot.storage.frames, 1, false);
+-        if (s.misses != 0) updateSingle(&slot.storage.misses, s.misses, false);
+-        if (s.hits != 0) updateSingle(&slot.storage.hits, s.hits, false);
+-        if (s.stores != 0) updateSingle(&slot.storage.stores, s.stores, false);
+-        if (s.batches != 0) updateSingle(&slot.storage.batches, s.batches, false);
+-        if (s.published != 0) updateSingle(&slot.storage.published, s.published, false);
+-        if (s.barriers != 0) updateSingle(&slot.storage.barriers, s.barriers, false);
+-        if (db.wb.dirty != 0) updateSingle(&slot.storage.discarded, db.wb.dirty, false);
+-        if (db.failure != null) updateSingle(&slot.storage.failures, 1, false);
+-        if (s.peak_slots != 0) updateSingle(&slot.storage.peak_slots, s.peak_slots, true);
++        const s = &db.wb.stats;
++        if ((s.misses | s.barriers) != 0 or db.failure != null) {
++            @branchHint(.unlikely);
++            finishWbSlotDirty(slot, db);
++        }
+         return;
+     }
+     finishWbSlow(inst, db);
+@@ -270,16 +288,31 @@
+ fn Workspace(comptime Vm: type) type {
+     return struct {
+         const Self = @This();
+-        db: EvmcHostDb,
+-        vm: Vm,
+-        hosted_fast: bool = false,
+-        inline_backing: Vm.Frame.Memory.InlineBacking = undefined,
++        const Flags = struct {
++            hosted_fast: bool = false,
++            frame_value_nonzero: bool = false,
++        };
++        // Hot per-message fields first (matching align(64) so Zig preserves
++        // declaration order and keeps `frame`, `flags`, `db`, and `inline_backing`
++        // at small positive offsets before `vm` and the 65.6 KiB `roots`).
++        frame: Vm.Frame align(64),
++        flags: Flags align(64) = .{},
++        db: EvmcHostDb align(64),
++        inline_backing: Vm.Frame.Memory.InlineBacking align(64),
++        vm: Vm align(64),
+         roots: [2]struct { words: [Vm.Frame.Stack.buffer_len]Vm.Frame.WordType align(64) },
++
++        comptime {
++            std.debug.assert(@offsetOf(Self, "frame") == 0);
++            std.debug.assert(@offsetOf(Self, "flags") < 1024);
++            std.debug.assert(@offsetOf(Self, "db") < 2048);
++            std.debug.assert(@offsetOf(Self, "roots") > @offsetOf(Self, "vm"));
++        }
+
+         pub noinline fn create(allocator: std.mem.Allocator) !*Self {
+             const self = try allocator.create(Self);
+             errdefer allocator.destroy(self);
+-            self.hosted_fast = false;
++            self.flags = .{};
+             self.db.initInPlace(allocator, null, null);
+             errdefer self.db.deinit();
+             const default_block = evm.BlockInfo.init();
+@@ -290,17 +323,37 @@
+             };
+             try self.vm.initInPlace(allocator, &self.db, default_block, default_tx, 0, primitives.ZERO_ADDRESS);
+             self.vm.frame_stacks.roots = .{ &self.roots[0].words, &self.roots[1].words };
++            self.frame.initPersistentHosted(&self.roots[0].words, &self.inline_backing, @ptrCast(&self.vm));
+             return self;
+         }
+
+         pub inline fn reset(self: *Self) void {
+-            if (self.hosted_fast and !self.db.local_dirty and self.vm.call_stack_overflow == null) {
++            if (self.flags.hosted_fast and !self.db.local_dirty and self.vm.call_stack_overflow == null) {
+                 self.vm.resetForEvmcHostedFast();
+             } else {
+                 @branchHint(.cold);
+                 self.vm.resetForEvmcMessage();
+             }
+-            self.hosted_fast = false;
++            self.flags.hosted_fast = false;
++            self.db.resetAfterMessage();
++        }
++
++        pub inline fn resetPrebound(self: *Self) void {
++            const tx_loaded = self.db.tx_context_loaded;
++            if (self.vm.call_stack_overflow == null and !self.db.local_dirty) {
++                @branchHint(.likely);
++                self.vm.resetEvmcHostedPrebound(tx_loaded);
++                self.db.resetHostedFast();
++            } else {
++                @branchHint(.cold);
++                self.resetPreboundSlow();
++            }
++        }
++
++        noinline fn resetPreboundSlow(self: *Self) void {
++            const saved_dc = self.vm.borrowed_dispatch;
++            self.vm.resetForEvmcMessage();
++            self.vm.borrowed_dispatch = saved_dc;
+             self.db.resetAfterMessage();
+         }
+
+@@ -316,20 +369,61 @@
+     return @import("evmc_workspace.zig").WorkspacePool(Workspace(Vm), 32);
+ }
+
++fn WayHint(comptime Vm: type) type {
++    return struct {
++        digest_gen: u32 = 0,
++        dc_evictions: u64 = std.math.maxInt(u64),
++        dc_entry: ?*Vm.DispatchCache.Entry = null,
++        jit: Vm.JitBridge.WayHint = .{},
++    };
++}
++
++fn SavedFor(comptime Vm: type) type {
++    return struct {
++        dispatch: Vm.DispatchCache,
++        bridge: Vm.JitBridge,
++        pool: WorkspacePool(Vm),
++        way_hints: [CodeDigests.total_ways]WayHint(Vm),
++        reported_compiles: u64 = 0,
++        reported_failures: u64 = 0,
++        digests: CodeDigests,
++    };
++}
++
+ const GuillotineEvmcInstance = struct {
++    const HotFlags = struct {
++        lock: std.atomic.Mutex = .unlocked,
++        cache_fork: evm.Hardfork = .FRONTIER,
++        cache_fusion: bool = false,
++        started: bool = false,
++        enable_fusion: bool = true,
++        host_journal: bool = false,
++        enable_jit: bool = supported,
++        eager: bool = false,
++    };
++
++    // Hot fields packed into the first 128 bytes; `vm` at offset 0 makes
++    // `@fieldParentPtr("vm", vm_ptr)` a zero-offset identity cast, and
++    // `hot` has align(8) so Zig keeps all 8 hot flags in cache line 0
++    // ahead of the cold `cache`/`wb_stats`/`stats` structs.
++    vm: EvmcVm,
++    id: u64 = 0,
+     counters: ?*CounterSlot = null,
+-    started: bool = false,
++    cache_saved: ?*anyopaque = null,
++    hot: HotFlags align(8) = .{},
++    fast_call: ?types.EvmcFastCallFnV1 = null,
+     writeback: ?wb.Config = null,
+-    fast_call: ?types.EvmcFastCallFnV1 = null,
++    // Cold fields (destroy, stats, non-fast lookup paths).
++    cache: ?Cache = null,
+     wb_stats: wb.Stats = .{},
+-    vm: EvmcVm,
+-    enable_fusion: bool = true,
+-    host_journal: bool = false,
+-    enable_jit: bool = supported,
+-    eager: bool = false,
+     stats: Stats = .{},
+-    lock: std.atomic.Mutex = .unlocked,
+-    cache: ?Cache = null,
++
++    comptime {
++        std.debug.assert(@sizeOf(HotFlags) == 8);
++        std.debug.assert(@offsetOf(GuillotineEvmcInstance, "vm") == 0);
++        std.debug.assert(@offsetOf(GuillotineEvmcInstance, "hot") + @sizeOf(HotFlags) <= 128);
++        std.debug.assert(@offsetOf(GuillotineEvmcInstance, "writeback") + @sizeOf(?wb.Config) <= 128);
++    }
+
+     const Cache = struct {
+         fork: evm.Hardfork,
+@@ -350,13 +444,20 @@
+         if (self.cache) |cached| {
+             cached.destroy(cached.data);
+             self.cache = null;
+-        }
+-        const Saved = struct { dispatch: Vm.DispatchCache, bridge: Vm.JitBridge, digests: CodeDigests, pool: WorkspacePool(Vm) };
++            self.cache_saved = null;
++        }
++        const Saved = SavedFor(Vm);
+         const saved = try c_alloc.create(Saved);
+         saved.digests.reset();
+         saved.pool = .{};
+         saved.dispatch.initInPlace(c_alloc);
+-        saved.bridge = .{ .evmc_eager = @atomicLoad(bool, &self.eager, .monotonic) };
++        saved.bridge = .{ .evmc_eager = @atomicLoad(bool, &self.hot.eager, .monotonic) };
++        saved.way_hints = @splat(.{});
++        saved.reported_compiles = 0;
++        saved.reported_failures = 0;
++        self.cache_saved = @ptrCast(saved);
++        self.hot.cache_fork = fork;
++        self.hot.cache_fusion = fusion;
+         self.cache = .{ .fork = fork, .fusion = fusion, .data = &saved.dispatch, .bridge = &saved.bridge, .digests = &saved.digests, .pool = &saved.pool, .destroy = struct {
+             fn destroy(data: *anyopaque) void {
+                 const cache: *Vm.DispatchCache = @ptrCast(@alignCast(data));
+@@ -376,8 +477,8 @@
+         comptime fork: evm.Hardfork,
+         comptime fusion: bool,
+     ) !*Vm.DispatchCache {
+-        if (self.cache) |cached| {
+-            if (cached.fork == fork and cached.fusion == fusion) return @ptrCast(@alignCast(cached.data));
++        if (self.cache_saved != null and self.hot.cache_fork == fork and self.hot.cache_fusion == fusion) {
++            return &@as(*SavedFor(Vm), @ptrCast(@alignCast(self.cache_saved.?))).dispatch;
+         }
+         return self.acquireCold(Vm, fork, fusion);
+     }
+@@ -539,8 +640,53 @@
+
+ noinline fn failResult(status: EvmcStatusCode) EvmcResult {
+     @branchHint(.cold);
+-    if (EvmcHostDb.calling_parent) |db| db.failure = error.DatabaseCorrupted;
++    if (EvmcHostDb.getEvmcTls().calling_parent) |db| db.failure = error.DatabaseCorrupted;
+     return emptyResult(status, 0);
++}
++
++inline fn readMsgValue(v: *const types.EvmcBytes32) u256 {
++    const w0 = std.mem.readInt(u64, v.bytes[0..8], .little);
++    const w1 = std.mem.readInt(u64, v.bytes[8..16], .little);
++    const w2 = std.mem.readInt(u64, v.bytes[16..24], .little);
++    const w3 = std.mem.readInt(u64, v.bytes[24..32], .little);
++    if ((w0 | w1 | w2 | w3) == 0) {
++        @branchHint(.likely);
++        return 0;
++    }
++    return (@as(u256, @byteSwap(w0)) << 192) |
++        (@as(u256, @byteSwap(w1)) << 128) |
++        (@as(u256, @byteSwap(w2)) << 64) |
++        @as(u256, @byteSwap(w3));
++}
++
++noinline fn ensureStartedAndCacheSlot(inst: *GuillotineEvmcInstance, tls_state: *TlsState) void {
++    if (!@atomicLoad(bool, &inst.hot.started, .acquire)) {
++        @atomicStore(bool, &inst.hot.started, true, .release);
++    }
++    const slot = ownedCounters(inst, tls_state);
++    tls_state.last_id = inst.id;
++    tls_state.last_slot = if (slot) |s| @ptrCast(s) else null;
++}
++
++noinline fn flushBridgeStats(
++    comptime EvmType: type,
++    inst: *GuillotineEvmcInstance,
++    owned_slot: ?*CounterSlot,
++    saved: *SavedFor(EvmType),
++) void {
++    const b = &saved.bridge;
++    if (b.cache) |*c| {
++        const d = c.compiles -% saved.reported_compiles;
++        if (d != 0) {
++            saved.reported_compiles = c.compiles;
++            addWithSlot(inst, owned_slot, "compiled", d);
++        }
++    }
++    const fd = b.stats.compile_failures -% saved.reported_failures;
++    if (fd != 0) {
++        saved.reported_failures = b.stats.compile_failures;
++        addWithSlot(inst, owned_slot, "compile_failures", fd);
++    }
+ }
+
+ noinline fn executeForForkSlow(
+@@ -593,7 +739,7 @@
+         is_static,
+         @intCast(msg.depth),
+     );
+-    if (EvmType.KeccakCache.status() < 0) {
++    if (EvmType.KeccakCache.isDisabledFast()) {
+         @branchHint(.cold);
+         db.rollbackAllHostWrites();
+         return failResult(.internal_error);
+@@ -695,22 +841,26 @@
+     // Acquire before the first host callback. Only the owning thread
+     // can borrow pooled workspaces and caches, including during synchronous
+     // reentry. Another fork, fusion mode or contending thread gets private memory.
++    const inst_opaque: *anyopaque = @ptrCast(inst);
+     const prior_owner = tls_state.owner;
+     const prior_slot = tls_state.owned_slot;
+-    const already_owned = prior_owner == inst;
+-    const locked = if (already_owned) false else inst.lock.tryLock();
+-    defer if (locked) inst.lock.unlock();
+-    const owned_slot = if (already_owned) prior_slot else ownedCounters(inst, tls_state);
++    const already_owned = prior_owner == inst_opaque;
++    const locked = if (already_owned) false else inst.hot.lock.tryLock();
++    defer if (locked) inst.hot.lock.unlock();
++    const owned_slot: ?*CounterSlot = if (already_owned)
++        @ptrCast(@alignCast(prior_slot))
++    else
++        @ptrCast(@alignCast(tls_state.last_slot));
+     if (locked) {
+         _ = inst.acquire(EvmType, hardfork, enable_fusion) catch return failResult(.out_of_memory);
+-        tls_state.owner = inst;
+-        tls_state.owned_slot = owned_slot;
++        tls_state.owner = inst_opaque;
++        tls_state.owned_slot = if (owned_slot) |s| @ptrCast(s) else null;
+     }
+     defer if (locked) {
+         tls_state.owner = prior_owner;
+         tls_state.owned_slot = prior_slot;
+     };
+-    const reusable = (already_owned or locked) and inst.cache != null and inst.cache.?.fork == hardfork and inst.cache.?.fusion == enable_fusion;
++    const reusable = (already_owned or locked) and inst.cache_saved != null and inst.hot.cache_fork == hardfork and inst.hot.cache_fusion == enable_fusion;
+
+     var code_slice: []const u8 = if (code_ptr) |p| p[0..code_size] else &.{};
+     var code_hash: ?[32]u8 = null;
+@@ -760,8 +910,8 @@
+     // regular path. The host has already performed call setup and transfers.
+     if (code_size != 0 and code_size < node_policy.min_code_bytes and code_slice[0] == 0 and
+         reusable and host != null and msg.kind != .create and msg.kind != .create2 and
+-        @atomicLoad(bool, &inst.host_journal, .monotonic) and !@atomicLoad(bool, &inst.eager, .monotonic) and
+-        std.math.cast(EvmType.Frame.GasType, msg.gas) != null and EvmType.KeccakCache.status() >= 0)
++        @atomicLoad(bool, &inst.hot.host_journal, .monotonic) and !@atomicLoad(bool, &inst.hot.eager, .monotonic) and
++        std.math.cast(EvmType.Frame.GasType, msg.gas) != null and !EvmType.KeccakCache.isDisabledFast())
+     {
+         if (owned_slot) |slot| {
+             addWithSlot(inst, slot, "interpreted_frames", 1);
+@@ -778,28 +928,23 @@
+     defer if (pool) |p| p.put(c_alloc, ws) else ws.destroy(c_alloc);
+     const db = &ws.db;
+     const vm = &ws.vm;
+-    const host_journal = host != null and @atomicLoad(bool, &inst.host_journal, .monotonic);
+-    ws.hosted_fast = host_journal and reusable;
++    const host_journal = host != null and @atomicLoad(bool, &inst.hot.host_journal, .monotonic);
++    ws.flags.hosted_fast = host_journal and reusable;
+     db.prepareForMessage(host, ctx, inst.writeback, host_journal, inst.fast_call);
+     defer finishWb(inst, owned_slot, db);
+
+     const input_slice: []const u8 = if (msg.input_data) |p| p[0..msg.input_size] else &.{};
+
+     if (reusable) vm.borrowed_dispatch = @ptrCast(@alignCast(inst.cache.?.data));
+-    const enabled = @atomicLoad(bool, &inst.enable_jit, .monotonic);
+-    const eager = @atomicLoad(bool, &inst.eager, .monotonic);
++    const enabled = @atomicLoad(bool, &inst.hot.enable_jit, .monotonic);
++    const eager = @atomicLoad(bool, &inst.hot.eager, .monotonic);
+     const jit_len_ok = eager or code_slice.len >= node_policy.min_code_bytes;
+     const use_native = enabled and reusable and jit_len_ok;
+     vm.skip_next_jit_lookup = !use_native;
+     if (use_native) vm.evmc_bridge = @ptrCast(@alignCast(inst.cache.?.bridge));
+-    const bridge: ?*EvmType.JitBridge = if (locked) @ptrCast(@alignCast(inst.cache.?.bridge)) else null;
+-    const compiles = if (bridge) |b| (if (b.cache) |*c| c.compiles else 0) else 0;
+-    const failures = if (bridge) |b| b.stats.compile_failures else 0;
++    const saved_opt: ?*SavedFor(EvmType) = if (locked) @ptrCast(@alignCast(inst.cache_saved.?)) else null;
+     defer {
+-        if (bridge) |b| {
+-            if (b.cache) |*c| addWithSlot(inst, owned_slot, "compiled", c.compiles -% compiles);
+-            addWithSlot(inst, owned_slot, "compile_failures", b.stats.compile_failures -% failures);
+-        }
++        if (saved_opt) |s| flushBridgeStats(EvmType, inst, owned_slot, s);
+         if (vm.evmc_native) addWithSlot(inst, owned_slot, "native_frames", 1) else addWithSlot(inst, owned_slot, "interpreted_frames", 1);
+         if (code_hash == null) addWithSlot(inst, owned_slot, "unhashed_frames", 1);
+         if (enabled and !reusable) addWithSlot(inst, owned_slot, "contention_frames", 1);
+@@ -813,9 +958,7 @@
+     vm.context.gas_limit = @intCast(msg.gas);
+     db.tx_context_loaded = false;
+     const out_slice_opt: ?[]u8 = if (out_buf != null and out_cap > 0) out_buf.?[0..out_cap] else null;
+-    const v_lo = @as(u128, @bitCast(msg.value.bytes[0..16].*));
+-    const v_hi = @as(u128, @bitCast(msg.value.bytes[16..32].*));
+-    const msg_value: u256 = if ((v_lo | v_hi) == 0) 0 else bytes32ToU256(msg.value);
++    const msg_value: u256 = readMsgValue(&msg.value);
+     const outcome = vm.executeEvmcHostedFrame(
+         .{ .bytes = code_slice, .hash = code_hash },
+         input_slice,
+@@ -830,7 +973,7 @@
+         c_alloc,
+     );
+
+-    if (EvmType.KeccakCache.status() < 0) {
++    if (EvmType.KeccakCache.isDisabledFast()) {
+         @branchHint(.cold);
+         if (outcome.owned) c_alloc.free(outcome.output);
+         db.rollbackAllHostWrites();
+@@ -940,12 +1083,13 @@
+
+ fn evmcDestroy(vm_ptr: *EvmcVm) callconv(.c) void {
+     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
+-    while (!inst.lock.tryLock()) std.atomic.spinLoopHint();
++    while (!inst.hot.lock.tryLock()) std.atomic.spinLoopHint();
+     if (inst.cache) |cache| {
+         cache.destroy(cache.data);
+         inst.cache = null;
+-    }
+-    inst.lock.unlock();
++        inst.cache_saved = null;
++    }
++    inst.hot.lock.unlock();
+     c_alloc.destroy(inst);
+ }
+
+@@ -970,12 +1114,12 @@
+     if (std.mem.eql(u8, name, "writeback_batch")) return fixedSwitch(value, inst.writeback != null and inst.writeback.?.apply != null);
+     if (std.mem.eql(u8, name, "host_journal")) {
+         if (inst.writeback != null or inst.fast_call != null) return fixedSwitch(value, true);
+-        @atomicStore(bool, &inst.host_journal, parseSwitch(value) orelse return .invalid_value, .monotonic);
++        @atomicStore(bool, &inst.hot.host_journal, parseSwitch(value) orelse return .invalid_value, .monotonic);
+         return .success;
+     }
+     if (std.mem.eql(u8, name, "writeback_empty")) return fixedSwitch(value, false);
+     if (std.mem.eql(u8, name, "fusion")) {
+-        @atomicStore(bool, &inst.enable_fusion, parseSwitch(value) orelse return .invalid_value, .monotonic);
++        @atomicStore(bool, &inst.hot.enable_fusion, parseSwitch(value) orelse return .invalid_value, .monotonic);
+         return .success;
+     }
+     // The fixed tiers accept the value they have, so a host can assert its setup.
+@@ -983,16 +1127,16 @@
+     if (std.mem.eql(u8, name, "jit")) {
+         const on = parseSwitch(value) orelse return .invalid_value;
+         if (on and !supported) return .invalid_value;
+-        @atomicStore(bool, &inst.enable_jit, on, .monotonic);
++        @atomicStore(bool, &inst.hot.enable_jit, on, .monotonic);
+         return .success;
+     }
+     if (std.mem.eql(u8, name, "jit_eager")) {
+         if (parseSwitch(value) orelse return .invalid_value) return .invalid_value;
+         const on = parseSwitch(value) orelse return .invalid_value;
+-        if (!inst.lock.tryLock()) return .invalid_value;
+-        defer inst.lock.unlock();
+-        if (inst.cache != null and @atomicLoad(bool, &inst.eager, .monotonic) != on) return .invalid_value;
+-        @atomicStore(bool, &inst.eager, on, .monotonic);
++        if (!inst.hot.lock.tryLock()) return .invalid_value;
++        defer inst.hot.lock.unlock();
++        if (inst.cache != null and @atomicLoad(bool, &inst.hot.eager, .monotonic) != on) return .invalid_value;
++        @atomicStore(bool, &inst.hot.eager, on, .monotonic);
+         return .success;
+     }
+     return .invalid_name;
+@@ -1040,6 +1184,298 @@
+ ) callconv(.c) EvmcResult {
+     return executeChecked(vm_ptr, host, ctx, rev, msg, code, code_size, out_buf, out_cap, null);
+ }
++
++noinline fn executeHashedSlow(
++    vm_ptr: *EvmcVm,
++    host: ?*const EvmcHostInterface,
++    ctx: ?*EvmcHostContext,
++    rev: EvmcRevision,
++    msg: *const EvmcMessage,
++    code: ?[*]const u8,
++    code_size: usize,
++    code_hash: ?*const types.EvmcBytes32,
++    out_buf: ?[*]u8,
++    out_cap: usize,
++    code_miss: ?*u8,
++) callconv(.c) EvmcResult {
++    if (code_miss) |m| m.* = 0;
++    var hr: HashedExec = undefined;
++    const hashed_ptr: ?*const HashedExec = if (code_hash) |ch| blk: {
++        hr = .{ .code_hash = ch, .code_miss = code_miss };
++        break :blk &hr;
++    } else null;
++    return executeChecked(vm_ptr, host, ctx, rev, msg, code, code_size, out_buf, out_cap, hashed_ptr);
++}
++
++fn ExecuteHashedForkFn(comptime hardfork: evm.Hardfork, comptime enable_fusion: bool) type {
++    return struct {
++        noinline fn run(
++            vm_ptr: *EvmcVm,
++            host: ?*const EvmcHostInterface,
++            ctx: ?*EvmcHostContext,
++            rev: EvmcRevision,
++            msg: *const EvmcMessage,
++            code: ?[*]const u8,
++            code_size: usize,
++            code_hash: ?*const types.EvmcBytes32,
++            out_buf: ?[*]u8,
++            out_cap: usize,
++            code_miss: ?*u8,
++        ) callconv(.c) EvmcResult {
++            if (code_miss) |m| m.* = 0;
++            const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
++
++            // Fast combined validation for hot hosted hashed calls. Any edge
++            // case (missing hash, invalid args, CREATE, non-host_journal, eager)
++            // routes to `executeHashedSlow` preserving exact error precedence.
++            const bad_args = code_hash == null or
++                host == null or
++                code_size == 0 or
++                msg.gas < 0 or
++                @as(u32, @bitCast(msg.depth)) > 1024 or
++                @as(u32, @bitCast(@intFromEnum(msg.kind))) > 2 or
++                (msg.input_data == null and msg.input_size > 0) or
++                (out_buf == null and out_cap > 0) or
++                !@atomicLoad(bool, &inst.hot.host_journal, .monotonic) or
++                @atomicLoad(bool, &inst.hot.eager, .monotonic);
++            if (bad_args) {
++                @branchHint(.cold);
++                return executeHashedSlow(vm_ptr, host, ctx, rev, msg, code, code_size, code_hash, out_buf, out_cap, code_miss);
++            }
++
++            const EvmType = MessageVm(hardfork, enable_fusion);
++            if (comptime !EvmType.Frame.config.enable_keccak_cache)
++                @compileError("Stateful EVMC requires Keccak caching on every fork");
++
++            const tls_state = EvmcHostDb.getEvmcTls();
++            const inst_opaque: *anyopaque = @ptrCast(inst);
++            const prior_owner = tls_state.owner;
++            const prior_slot = tls_state.owned_slot;
++            const already_owned = prior_owner == inst_opaque;
++            var locked = false;
++            var owned_slot: ?*CounterSlot = undefined;
++            if (already_owned) {
++                owned_slot = @ptrCast(@alignCast(prior_slot));
++            } else {
++                if (tls_state.last_id != inst.id) {
++                    @branchHint(.cold);
++                    ensureStartedAndCacheSlot(inst, tls_state);
++                }
++                locked = inst.hot.lock.tryLock();
++                if (!locked) {
++                    @branchHint(.cold);
++                    return executeHashedSlow(vm_ptr, host, ctx, rev, msg, code, code_size, code_hash, out_buf, out_cap, code_miss);
++                }
++                owned_slot = @ptrCast(@alignCast(tls_state.last_slot));
++                tls_state.owner = inst_opaque;
++                tls_state.owned_slot = tls_state.last_slot;
++            }
++            defer if (locked) {
++                tls_state.owner = prior_owner;
++                tls_state.owned_slot = prior_slot;
++                inst.hot.lock.unlock();
++            };
++
++            const saved: *SavedFor(EvmType) = saved_blk: {
++                if (inst.cache_saved) |ptr| {
++                    if (inst.hot.cache_fork == hardfork and inst.hot.cache_fusion == enable_fusion) {
++                        @branchHint(.likely);
++                        break :saved_blk @ptrCast(@alignCast(ptr));
++                    }
++                }
++                if (locked) {
++                    @branchHint(.cold);
++                    _ = inst.acquireCold(EvmType, hardfork, enable_fusion) catch return failResult(.out_of_memory);
++                    break :saved_blk @ptrCast(@alignCast(inst.cache_saved.?));
++                } else {
++                    @branchHint(.cold);
++                    return executeHashedSlow(vm_ptr, host, ctx, rev, msg, code, code_size, code_hash, out_buf, out_cap, code_miss);
++                }
++            };
++
++            // Any host callback can reenter, including the final storage flush.
++            defer if (locked) flushBridgeStats(EvmType, inst, owned_slot, saved);
++            const ch = code_hash.?;
++            const code_opt: ?[]const u8 = if (code) |p| p[0..code_size] else null;
++            const hit = switch (saved.digests.resolveVerifiedFast(&ch.bytes, code_size, code_opt, fullDigest)) {
++                .hit => |h| h,
++                .need_code => {
++                    @branchHint(.cold);
++                    if (code_miss) |m| {
++                        m.* = 1;
++                        return emptyResult(.rejected, 0);
++                    }
++                    return failResult(.rejected);
++                },
++                .mismatch => {
++                    @branchHint(.cold);
++                    return failResult(.rejected);
++                },
++            };
++            defer if (hit.raw != CodeDigests.no_pin) saved.digests.unpinRaw(hit.raw);
++
++            // STOP fast path using cached `first_byte` (never touches `digests.bytes`).
++            if (code_size < node_policy.min_code_bytes and hit.first_byte == 0 and
++                std.math.cast(EvmType.Frame.GasType, msg.gas) != null and !EvmType.KeccakCache.isDisabledFast())
++            {
++                if (owned_slot) |slot| {
++                    addWithSlot(inst, slot, "interpreted_frames", 1);
++                    if (inst.writeback != null) updateSingle(&slot.storage.frames, 1, false);
++                    return emptyResult(.success, msg.gas);
++                }
++            }
++
++            const ws = saved.pool.take(c_alloc) catch |err| {
++                @branchHint(.cold);
++                return failResult(if (err == error.OutOfMemory) .out_of_memory else .internal_error);
++            };
++            defer {
++                finishWbFast(inst, owned_slot, &ws.db);
++                saved.pool.putPrebound(c_alloc, ws);
++            }
++
++            const db = &ws.db;
++            const vm = &ws.vm;
++            db.host = host.?;
++            db.ctx = ctx;
++            if (!db.hosted_bound) {
++                @branchHint(.cold);
++                // A regular call may have resized or filled the shared backing.
++                // Restore the persistent frame before exposing memory to a new call.
++                ws.frame.initPersistentHosted(&ws.roots[0].words, &ws.inline_backing, @ptrCast(vm));
++                ws.flags.frame_value_nonzero = false;
++                db.bindHostedCold(&inst.writeback, inst.fast_call);
++                vm.borrowed_dispatch = &saved.dispatch;
++            }
++
++            var dc_hint_ptr: ?*?*EvmType.DispatchCache.Entry = null;
++            var dc_gen_ptr: ?*u64 = null;
++            var jit_hint_ptr: ?*EvmType.JitBridge.WayHint = null;
++            if (hit.raw != CodeDigests.no_pin and hit.way_gen != std.math.maxInt(u32)) {
++                const wh = &saved.way_hints[hit.raw];
++                if (wh.digest_gen != hit.way_gen) {
++                    @branchHint(.cold);
++                    wh.* = .{ .digest_gen = hit.way_gen };
++                }
++                dc_hint_ptr = &wh.dc_entry;
++                dc_gen_ptr = &wh.dc_evictions;
++                jit_hint_ptr = &wh.jit;
++            }
++
++            const enabled = @atomicLoad(bool, &inst.hot.enable_jit, .monotonic);
++            const use_native = enabled and code_size >= node_policy.min_code_bytes;
++            const bridge_opt: ?*EvmType.JitBridge = if (use_native) &saved.bridge else null;
++            var jit_did_slow: bool = false;
++
++            const input_slice: []const u8 = if (msg.input_data) |p| p[0..msg.input_size] else &.{};
++            const out_slice_opt: ?[]u8 = if (out_buf != null and out_cap > 0) out_buf.?[0..out_cap] else null;
++            const msg_value = readMsgValue(&msg.value);
++            const is_static = (msg.flags & EVMC_STATIC) != 0;
++
++            const outcome = vm.executeEvmcHostedPrebound(
++                &ws.frame,
++                @as([*]EvmType.Frame.WordType, &ws.roots[0].words) + EvmType.Frame.Stack.stack_capacity,
++                &ws.inline_backing,
++                &saved.dispatch,
++                bridge_opt,
++                dc_hint_ptr,
++                dc_gen_ptr,
++                jit_hint_ptr,
++                &jit_did_slow,
++                hit.bytes,
++                &ch.bytes,
++                input_slice,
++                @intCast(msg.gas),
++                &msg.recipient.bytes,
++                &msg.sender.bytes,
++                msg_value,
++                &ws.flags.frame_value_nonzero,
++                is_static,
++                @intCast(msg.depth),
++                out_slice_opt,
++                c_alloc,
++            );
++
++            if (vm.evmc_native) addWithSlot(inst, owned_slot, "native_frames", 1) else addWithSlot(inst, owned_slot, "interpreted_frames", 1);
++
++            if (EvmType.KeccakCache.isDisabledFast()) {
++                @branchHint(.cold);
++                if (outcome.owned) c_alloc.free(outcome.output);
++                db.rollbackAllHostWrites();
++                return failResult(.internal_error);
++            }
++            if (vm.host_failure != null or db.failure != null) {
++                @branchHint(.cold);
++                if (outcome.owned) c_alloc.free(outcome.output);
++                db.rollbackAllHostWrites();
++                const vm_oom = if (vm.host_failure) |err| err == error.OutOfMemory else false;
++                const db_oom = if (db.failure) |err| err == error.OutOfMemory else false;
++                return failResult(if (vm_oom or db_oom) .out_of_memory else .internal_error);
++            }
++            if (@backingInt(outcome.status) < 0) {
++                @branchHint(.cold);
++                if (outcome.owned) c_alloc.free(outcome.output);
++                db.rollbackAllHostWrites();
++                return failResult(outcome.status);
++            }
++
++            if (outcome.status == .success) {
++                if (db.wb.stats.misses != 0) {
++                    @branchHint(.unlikely);
++                    if (!db.syncStorage(false)) {
++                        if (outcome.owned) c_alloc.free(outcome.output);
++                        if (db.local_dirty) db.rollbackAllHostWrites();
++                        return failResult(.internal_error);
++                    }
++                }
++                if (db.local_dirty) {
++                    @branchHint(.cold);
++                    db.flushToHost();
++                }
++                const total_refund: i64 = db.host_refund +| @as(i64, @intCast(vm.gas_refund_counter));
++                const has_out = outcome.output.len > 0;
++                return EvmcResult{
++                    .status_code = .success,
++                    .gas_left = @intCast(outcome.gas_left),
++                    .gas_refund = total_refund,
++                    .output_data = if (has_out) outcome.output.ptr else null,
++                    .output_size = outcome.output.len,
++                    .release = if (outcome.owned and has_out) releaseOutput else null,
++                    .create_address = .{ .bytes = @splat(0) },
++                };
++            }
++
++            if (db.local_dirty) {
++                @branchHint(.cold);
++                db.rollbackAllHostWrites();
++            }
++            const has_out = outcome.output.len > 0;
++            return EvmcResult{
++                .status_code = outcome.status,
++                .gas_left = @intCast(outcome.gas_left),
++                .gas_refund = 0,
++                .output_data = if (has_out) outcome.output.ptr else null,
++                .output_size = outcome.output.len,
++                .release = if (outcome.owned and has_out) releaseOutput else null,
++                .create_address = .{ .bytes = @splat(0) },
++            };
++        }
++    };
++}
++
++const HashedExecFn = *const fn (
++    vm_ptr: *EvmcVm,
++    host: ?*const EvmcHostInterface,
++    ctx: ?*EvmcHostContext,
++    rev: EvmcRevision,
++    msg: *const EvmcMessage,
++    code: ?[*]const u8,
++    code_size: usize,
++    code_hash: ?*const types.EvmcBytes32,
++    out_buf: ?[*]u8,
++    out_cap: usize,
++    code_miss: ?*u8,
++) callconv(.c) EvmcResult;
+
+ /// Additive optional EVMC execution entry point for content-addressed hosts
+ /// holding immutable (code, code_hash) pairs. On cache miss the engine verifies
+@@ -1060,13 +1496,14 @@
+     out_cap: usize,
+     code_miss: ?*u8,
+ ) callconv(.c) EvmcResult {
+-    if (code_miss) |m| m.* = 0;
+-    var hr: HashedExec = undefined;
+-    const hashed_ptr: ?*const HashedExec = if (code_hash) |ch| blk: {
+-        hr = .{ .code_hash = ch, .code_miss = code_miss };
+-        break :blk &hr;
+-    } else null;
+-    return executeChecked(vm_ptr, host, ctx, rev, msg, code, code_size, out_buf, out_cap, hashed_ptr);
++    const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
++    const target: HashedExecFn = if (@atomicLoad(bool, &inst.hot.enable_fusion, .monotonic)) switch (rev) {
++        .osaka => &ExecuteHashedForkFn(.OSAKA, true).run,
++        .prague => &ExecuteHashedForkFn(.PRAGUE, true).run,
++        .cancun => &ExecuteHashedForkFn(.CANCUN, true).run,
++        else => &executeHashedSlow,
++    } else &executeHashedSlow;
++    return target(vm_ptr, host, ctx, rev, msg, code, code_size, code_hash, out_buf, out_cap, code_miss);
+ }
+
+ inline fn executeChecked(
+@@ -1082,13 +1519,14 @@
+     hashed: ?*const HashedExec,
+ ) EvmcResult {
+     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
+-    const tls_state = &tls;
+-    if (tls_state.owner != inst and !@atomicLoad(bool, &inst.started, .acquire)) {
+-        @atomicStore(bool, &inst.started, true, .release);
+-    }
+-    if (inst.writeback != null and (host == null or !@atomicLoad(bool, &inst.host_journal, .monotonic) or @backingInt(rev) < 8 or @backingInt(rev) > 14)) return failResult(.rejected);
+-    if (inst.fast_call != null and (host == null or !@atomicLoad(bool, &inst.host_journal, .monotonic))) return failResult(.rejected);
+-    if (@atomicLoad(bool, &inst.enable_fusion, .monotonic)) {
++    const tls_state = EvmcHostDb.getEvmcTls();
++    if (tls_state.owner != @as(?*anyopaque, @ptrCast(inst)) and tls_state.last_id != inst.id) {
++        @branchHint(.cold);
++        ensureStartedAndCacheSlot(inst, tls_state);
++    }
++    if (inst.writeback != null and (host == null or !@atomicLoad(bool, &inst.hot.host_journal, .monotonic) or @backingInt(rev) < 8 or @backingInt(rev) > 14)) return failResult(.rejected);
++    if (inst.fast_call != null and (host == null or !@atomicLoad(bool, &inst.hot.host_journal, .monotonic))) return failResult(.rejected);
++    if (@atomicLoad(bool, &inst.hot.enable_fusion, .monotonic)) {
+         return dispatchRevision(true, inst, tls_state, host, ctx, rev, msg, code, code_size, out_buf, out_cap, hashed);
+     }
+     return dispatchRevision(false, inst, tls_state, host, ctx, rev, msg, code, code_size, out_buf, out_cap, hashed);
+@@ -1104,6 +1542,7 @@
+     if (guillotine_evmc_keccak_cache_state() < 0) return null;
+     const inst = c_alloc.create(GuillotineEvmcInstance) catch return null;
+     inst.* = .{
++        .id = next_instance_id.fetchAdd(1, .monotonic),
+         .counters = reserveCounters(),
+         .vm = .{
+             .abi_version = EVMC_ABI_VERSION,
+@@ -1114,7 +1553,7 @@
+             .get_capabilities = evmcGetCapabilities,
+             .set_option = evmcSetOption,
+         },
+-        .enable_fusion = true,
++        .hot = .{ .enable_fusion = true },
+     };
+     return &inst.vm;
+ }
+@@ -1125,11 +1564,11 @@
+     const set = vm.set_option orelse return error.MissingSetOption;
+     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm);
+
+-    try std.testing.expect(inst.enable_fusion);
++    try std.testing.expect(inst.hot.enable_fusion);
+     try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "fusion", "false"));
+-    try std.testing.expect(!inst.enable_fusion);
++    try std.testing.expect(!inst.hot.enable_fusion);
+     try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "fusion", "1"));
+-    try std.testing.expect(inst.enable_fusion);
++    try std.testing.expect(inst.hot.enable_fusion);
+     // Tier 0 is always on and the JIT always off: only those values are accepted.
+     try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "cold_tier0", "1"));
+     try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "cold_tier0", "true"));
+@@ -1224,8 +1663,8 @@
+     try std.testing.expectEqual(@as(u64, 1), cached.hits);
+     // A host callback can execute another revision while its caller owns the cache.
+     {
+-        try std.testing.expect(inst.lock.tryLock());
+-        defer inst.lock.unlock();
++        try std.testing.expect(inst.hot.lock.tryLock());
++        defer inst.hot.lock.unlock();
+         const nested = vm.execute(vm, null, null, .london, &msg, &code, code.len);
+         defer if (nested.release) |release| release(&nested);
+         try std.testing.expectEqual(EvmcStatusCode.success, nested.status_code);
+@@ -1768,6 +2207,7 @@
+         child_bytes: []const u8,
+         child_hash: types.EvmcBytes32,
+         corrupt_retry: bool = false,
++        parent_visible: bool = false,
+         misses: usize = 0,
+         calls: usize = 0,
+         child_out: [64]u8 = undefined,
+@@ -1792,6 +2232,7 @@
+         fn fastCall(ctx_ptr: ?*EvmcHostContext, req: *types.EvmcFastCallReqV1) callconv(.c) EvmcResult {
+             const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+             self.calls += 1;
++            self.parent_visible = EvmcHostDb.getEvmcTls().calling_parent != null;
+             req.extra_gas = 0;
+             const max_fwd = req.available_gas - req.available_gas / 64;
+             req.forwarded_gas = @min(req.requested_gas, max_fwd);
+@@ -1856,9 +2297,245 @@
+     try std.testing.expectEqual(@as(usize, 1), nh.misses);
+     try std.testing.expectEqual(@as(u8, 0x42), out[31]);
+
+-    // Third call with uncached hash + corrupt retry: fails closed and poisons parent!
++    // Transfer the idle VM to another thread and switch to the unkeyed API.
++    // The nested callback must observe the parent on the current thread.
++    if (!@import("builtin").single_threaded) {
++        const Worker = struct {
++            fn run(host: *NestedHost, message: *const EvmcMessage, code: []const u8, status: *EvmcStatusCode) void {
++                var buf: [64]u8 = undefined;
++                const result = guillotine_evmc_execute_into_v1(host.vm_ptr, &NestedHost.iface, @ptrCast(host), .osaka, message, code.ptr, code.len, &buf, buf.len);
++                status.* = result.status_code;
++            }
++        };
++        nh.parent_visible = false;
++        var status: EvmcStatusCode = .failure;
++        const thread = try std.Thread.spawn(.{}, Worker.run, .{ &nh, &pmsg, &parent_code, &status });
++        thread.join();
++        try std.testing.expectEqual(EvmcStatusCode.success, status);
++        try std.testing.expect(nh.parent_visible);
++        try std.testing.expect(EvmcHostDb.getEvmcTls().calling_parent == null);
++    }
++
++    // An uncached hash + corrupt retry fails closed and poisons the parent.
+     nh.child_hash.bytes[1] ^= 0x11;
+     nh.corrupt_retry = true;
+     const r3 = guillotine_evmc_execute_into_hashed_v1(vm, &NestedHost.iface, @ptrCast(&nh), .osaka, &pmsg, null, parent_code.len, &parent_hash, &out, out.len, &miss);
+     try std.testing.expectEqual(EvmcStatusCode.internal_error, r3.status_code);
+ }
++
++test "guillotine_evmc_execute_into_hashed_v1 persistent frame isolation, way_gen eviction, mixed JIT admission, and contention" {
++    const vm = evmc_create_guillotine().?;
++    defer vm.destroy(vm);
++    try std.testing.expectEqual(EvmcSetOptionResult.success, vm.set_option.?(vm, "host_journal", "1"));
++    try std.testing.expectEqual(EvmcSetOptionResult.success, vm.set_option.?(vm, "fusion", "1"));
++
++    const TestHost = struct {
++        block_num: i64 = 100,
++        tx_ctx_calls: usize = 0,
++        fn from(ctx: ?*EvmcHostContext) *@This() {
++            return @ptrCast(@alignCast(ctx.?));
++        }
++        fn ex(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) bool { return true; }
++        fn get(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn set(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32, _: *const types.EvmcBytes32) callconv(.c) EvmcStorageStatus { return .assigned; }
++        fn bal(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn sz(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) usize { return 0; }
++        fn hash(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn copy(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: usize, _: [*]u8, _: usize) callconv(.c) usize { return 0; }
++        fn dest(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcAddress) callconv(.c) bool { return false; }
++        fn call(_: ?*EvmcHostContext, _: *const EvmcMessage) callconv(.c) EvmcResult { return emptyResult(.failure, 0); }
++        fn ctxFn(ctx: ?*EvmcHostContext) callconv(.c) EvmcTxContext {
++            const self = from(ctx);
++            self.tx_ctx_calls += 1;
++            var tc = std.mem.zeroes(EvmcTxContext);
++            tc.block_number = self.block_num;
++            tc.chain_id.bytes[31] = 1;
++            return tc;
++        }
++        fn bh(_: ?*EvmcHostContext, _: i64) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn emit(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: ?[*]const u8, _: usize, _: ?[*]const types.EvmcBytes32, _: usize) callconv(.c) void {}
++        fn warm(_: ?*EvmcHostContext, _: *const types.EvmcAddress) callconv(.c) EvmcAccessStatus { return .warm; }
++        fn slot(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32) callconv(.c) EvmcAccessStatus { return .warm; }
++        fn tl(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32) callconv(.c) types.EvmcBytes32 { return .{ .bytes = @splat(0) }; }
++        fn ts(_: ?*EvmcHostContext, _: *const types.EvmcAddress, _: *const types.EvmcBytes32, _: *const types.EvmcBytes32) callconv(.c) void {}
++
++        const iface = EvmcHostInterface{
++            .account_exists = ex, .get_storage = get, .set_storage = set, .get_balance = bal,
++            .get_code_size = sz, .get_code_hash = hash, .copy_code = copy, .selfdestruct = dest,
++            .call = call, .get_tx_context = ctxFn, .get_block_hash = bh, .emit_log = emit,
++            .access_account = warm, .access_storage = slot, .get_transient_storage = tl, .set_transient_storage = ts,
++        };
++    };
++
++    var host_state = TestHost{};
++    var msg = std.mem.zeroes(EvmcMessage);
++    msg.kind = .call;
++    msg.gas = 500_000;
++    msg.recipient.bytes[19] = 0x42;
++    msg.code_address = msg.recipient;
++    var out: [64]u8 = undefined;
++    var miss: u8 = 0;
++
++    // 1. Nonzero msg.value -> zero msg.value isolation on the same pooled workspace frame.
++    // CALLVALUE, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN
++    const val_code = [_]u8{ 0x34, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
++    const val_hash = types.EvmcBytes32{ .bytes = fullDigest(&val_code) };
++    for ([_]?[*]const u8{ &val_code, null }) |bytes| {
++        var invalid = msg;
++        invalid.kind = @enumFromInt(-1);
++        miss = 1;
++        const bad = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &invalid, bytes, val_code.len, &val_hash, &out, out.len, &miss);
++        try std.testing.expectEqual(EvmcStatusCode.rejected, bad.status_code);
++        try std.testing.expectEqual(@as(u8, 0), miss);
++    }
++    msg.value.bytes[31] = 0x77;
++    const rv1 = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, &val_code, val_code.len, &val_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.success, rv1.status_code);
++    try std.testing.expectEqual(@as(usize, 32), rv1.output_size);
++    try std.testing.expectEqual(@as(u8, 0x77), out[31]);
++
++    msg.value.bytes[31] = 0;
++    @memset(&out, 0xff);
++    const rv2 = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, null, val_code.len, &val_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.success, rv2.status_code);
++    try std.testing.expectEqual(@as(u8, 0), out[31]);
++    try std.testing.expectEqual(@as(usize, 0), host_state.tx_ctx_calls);
++
++    // 2. RETURN(0, 0) immediately after non-empty RETURN(0, 32) must not leak stale output_data.
++    const empty_ret = [_]u8{ 0x5f, 0x5f, 0xf3 };
++    const empty_hash = types.EvmcBytes32{ .bytes = fullDigest(&empty_ret) };
++    const re = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, &empty_ret, empty_ret.len, &empty_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.success, re.status_code);
++    try std.testing.expectEqual(@as(usize, 0), re.output_size);
++    try std.testing.expect(re.output_data == null);
++
++    // 3. >4KiB memory upgrade (heap output fallback) followed by zero-memory MLOAD check.
++    // PUSH1 0xAA, PUSH2 0x1800, MSTORE, PUSH2 0x1820, PUSH0, RETURN
++    const big_mem = [_]u8{ 0x60, 0xAA, 0x61, 0x18, 0x00, 0x52, 0x61, 0x18, 0x20, 0x5f, 0xf3 };
++    const big_hash = types.EvmcBytes32{ .bytes = fullDigest(&big_mem) };
++    const rb = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, &big_mem, big_mem.len, &big_hash, &out, out.len, &miss);
++    defer if (rb.release) |rel| rel(&rb);
++    try std.testing.expectEqual(EvmcStatusCode.success, rb.status_code);
++    try std.testing.expectEqual(@as(usize, 0x1820), rb.output_size);
++    try std.testing.expect(rb.release != null);
++    try std.testing.expectEqual(@as(u8, 0xAA), rb.output_data.?[0x181f]);
++
++    // Read offset 0x00 and 0x1800 in a fresh frame -> both must be zero!
++    const chk_zero = [_]u8{ 0x5f, 0x51, 0x61, 0x18, 0x00, 0x51, 0x17, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
++    const chk_hash = types.EvmcBytes32{ .bytes = fullDigest(&chk_zero) };
++    const rz = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, &chk_zero, chk_zero.len, &chk_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.success, rz.status_code);
++    try std.testing.expectEqual(@as(u8, 0), out[31]);
++
++    // Switch entry points after ordinary inline and expanded memory writes.
++    const read_empty = [_]u8{ 0x60, 0x20, 0x5f, 0xf3 };
++    const read_hash = types.EvmcBytes32{ .bytes = fullDigest(&read_empty) };
++    const small_write = [_]u8{ 0x60, 0xaa, 0x5f, 0x52, 0x00 };
++    const expanded_write = [_]u8{ 0x60, 0xaa, 0x5f, 0x52, 0x60, 0xbb, 0x61, 0x18, 0x00, 0x52, 0x00 };
++    for ([_][]const u8{ &small_write, &expanded_write, &small_write }) |store| {
++        const wrote = guillotine_evmc_execute_into_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, store.ptr, store.len, &out, out.len);
++        try std.testing.expectEqual(EvmcStatusCode.success, wrote.status_code);
++        @memset(&out, 0xff);
++        const read = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, &read_empty, read_empty.len, &read_hash, &out, out.len, &miss);
++        try std.testing.expectEqual(EvmcStatusCode.success, read.status_code);
++        try std.testing.expectEqual(@as(usize, 32), read.output_size);
++        try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), out[0..32]);
++    }
++
++    // 4. Lazy tx_context reloads fresh block_number across consecutive calls.
++    const num_code = [_]u8{ 0x43, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
++    const num_hash = types.EvmcBytes32{ .bytes = fullDigest(&num_code) };
++    host_state.block_num = 123;
++    const rn1 = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, &num_code, num_code.len, &num_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.success, rn1.status_code);
++    try std.testing.expectEqual(@as(u8, 123), out[31]);
++    host_state.block_num = 211;
++    const rn2 = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, null, num_code.len, &num_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.success, rn2.status_code);
++    try std.testing.expectEqual(@as(u8, 211), out[31]);
++    try std.testing.expectEqual(@as(usize, 2), host_state.tx_ctx_calls);
++
++    // 5. Evict >256 distinct contracts across CodeDigests & DispatchCache to verify way_gen + dc_evictions invalidation.
++    for (0..280) |i| {
++        var cbuf: [64]u8 = @splat(0x5b);
++        cbuf[0] = 0x61; // PUSH2 (i + 1)
++        cbuf[1] = @intCast(((i + 1) >> 8) & 0xff);
++        cbuf[2] = @intCast((i + 1) & 0xff);
++        cbuf[3] = 0x5f; // PUSH0
++        cbuf[4] = 0x52; // MSTORE
++        cbuf[5] = 0x60; // PUSH1 32
++        cbuf[6] = 0x20;
++        cbuf[7] = 0x5f; // PUSH0
++        cbuf[8] = 0xf3; // RETURN
++        const ch = types.EvmcBytes32{ .bytes = fullDigest(&cbuf) };
++        const ri = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, &cbuf, cbuf.len, &ch, &out, out.len, &miss);
++        try std.testing.expectEqual(EvmcStatusCode.success, ri.status_code);
++        try std.testing.expectEqual(@as(u16, @intCast(i + 1)), std.mem.readInt(u16, out[30..32], .big));
++    }
++
++    // 6. Contention path (inst.hot.lock held): executes cleanly on private workspace and records contention_frames.
++    const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm);
++    var st_before: Stats = undefined;
++    try std.testing.expect(guillotine_evmc_get_stats(vm, &st_before));
++    {
++        try std.testing.expect(inst.hot.lock.tryLock());
++        defer inst.hot.lock.unlock();
++        const rc = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, &val_code, val_code.len, &val_hash, &out, out.len, &miss);
++        try std.testing.expectEqual(EvmcStatusCode.success, rc.status_code);
++        try std.testing.expectEqual(@as(u8, 0), out[31]);
++    }
++    var st_after: Stats = undefined;
++    try std.testing.expect(guillotine_evmc_get_stats(vm, &st_after));
++    if (supported) {
++        try std.testing.expectEqual(st_before.contention_frames + 1, st_after.contention_frames);
++    }
++
++    // 7. Parity across fast revisions (Cancun/Prague/Osaka), legacy revisions (London/Shanghai), and fusion=0.
++    // PUSH1 7, PUSH1 9, ADD, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN (uses no PUSH0 so works on London too).
++    const rev_code = [_]u8{ 0x60, 0x07, 0x60, 0x09, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
++    const rev_hash = types.EvmcBytes32{ .bytes = fullDigest(&rev_code) };
++    for ([_]EvmcRevision{ .london, .shanghai, .cancun, .prague, .osaka }) |rev| {
++        var o1: [64]u8 = @splat(0);
++        var o2: [64]u8 = @splat(0);
++        const rh = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), rev, &msg, &rev_code, rev_code.len, &rev_hash, &o1, o1.len, &miss);
++        const ru = guillotine_evmc_execute_into_v1(vm, &TestHost.iface, @ptrCast(&host_state), rev, &msg, &rev_code, rev_code.len, &o2, o2.len);
++        try std.testing.expectEqual(ru.status_code, rh.status_code);
++        try std.testing.expectEqual(ru.gas_left, rh.gas_left);
++        try std.testing.expectEqual(ru.output_size, rh.output_size);
++        try std.testing.expectEqualSlices(u8, o2[0..ru.output_size], o1[0..rh.output_size]);
++        try std.testing.expectEqual(@as(u8, 16), o1[31]);
++    }
++    try std.testing.expectEqual(EvmcSetOptionResult.success, vm.set_option.?(vm, "fusion", "0"));
++    const rf0 = guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, &rev_code, rev_code.len, &rev_hash, &out, out.len, &miss);
++    try std.testing.expectEqual(EvmcStatusCode.success, rf0.status_code);
++    try std.testing.expectEqual(@as(u8, 16), out[31]);
++    try std.testing.expectEqual(EvmcSetOptionResult.success, vm.set_option.?(vm, "fusion", "1"));
++
++    // 8. Interleaved hashed + unhashed calls on a >=256B contract preserve exact JIT admission and output parity.
++    var jit_code: [256]u8 = @splat(0x5b);
++    const jit_prog = [_]u8{
++        0x61, 0x01, 0x00, // PUSH2 256 (~6415 gas/call -> crosses 762,144 self_gas threshold at call ~119)
++        0x5b, // JUMPDEST (pc=3)
++        0x60, 0x01, 0x90, 0x03, // PUSH1 1, SWAP1, SUB
++        0x80, 0x60, 0x03, 0x57, // DUP1, PUSH1 3, JUMPI
++        0x60, 0x55, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3, // MSTORE(0, 0x55), RETURN(0, 32)
++    };
++    @memcpy(jit_code[0..jit_prog.len], &jit_prog);
++    const jit_hash = types.EvmcBytes32{ .bytes = fullDigest(&jit_code) };
++    var ref_gas: i64 = 0;
++    for (0..140) |iter| {
++        const res = if ((iter & 1) == 0)
++            guillotine_evmc_execute_into_hashed_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, if (iter == 0) &jit_code else null, jit_code.len, &jit_hash, &out, out.len, &miss)
++        else
++            guillotine_evmc_execute_into_v1(vm, &TestHost.iface, @ptrCast(&host_state), .osaka, &msg, &jit_code, jit_code.len, &out, out.len);
++        try std.testing.expectEqual(EvmcStatusCode.success, res.status_code);
++        try std.testing.expectEqual(@as(u8, 0x55), out[31]);
++        if (iter == 0) ref_gas = res.gas_left else try std.testing.expectEqual(ref_gas, res.gas_left);
++    }
++    if (supported) {
++        var st_jit: Stats = undefined;
++        try std.testing.expect(guillotine_evmc_get_stats(vm, &st_jit));
++        try std.testing.expectEqual(@as(u64, 1), st_jit.compiled);
++        try std.testing.expect(st_jit.native_frames >= 15);
++    }
++}
+--- a/src/evmc_digest.zig
++++ b/src/evmc_digest.zig
+@@ -8,6 +8,7 @@
+ const max_code = 24576;
+ const sets = 64;
+ const ways = 4;
++pub const total_ways: usize = sets * ways;
+
+ const has_arm_aes = builtin.cpu.arch == .aarch64 and
+     std.Target.aarch64.featureSetHas(builtin.cpu.features, .aes);
+@@ -17,19 +18,30 @@
+ const has_x86_avx2 = (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .x86) and
+     std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+
+-// Keep hot probe metadata (28B) and digests (128B) together per set (160B) so
+-// hits stay in 1-2 contiguous cache lines without a second directory lookup.
+-// Maintain align(2) on Self so embedding inside Saved preserves the original
+-// 128-byte-aligned placement of `digests` and `bytes` after align-8 fields.
++// Keep hot probe metadata (64B: order, len, pins, first_byte, way_gen, tag)
++// and digests (128B) together per set (192B) so MRU hits and pin/unpin stay in
++// 1-2 contiguous cache lines without touching a separate pins array or `bytes`.
++// Maintain align(2) on Self so embedding inside Saved preserves 128-byte-aligned
++// placement of `meta` (+128) and `bytes` (+12416).
+ const Set = struct {
+     // Packed LRU order: byte 0 is MRU, byte 3 is LRU.
+     order: u32 align(2) = 0x03_02_01_00,
+     len: [ways]u16 = @splat(0),
+-    _pad: u32 align(2) = 0,
++    pins: [ways]u16 = @splat(0),
++    first_byte: [ways]u8 = @splat(0),
++    _pad: [8]u8 = @splat(0),
++    // Monotonic generation bumped on every overwrite/clear (never 0) so
++    // per-way DispatchCache / JitCache hints in Saved invalidate on eviction.
++    way_gen: [ways]u32 align(2) = @splat(1),
+     // Bit 0 distinguishes fast-selector entries (0) from full-hash entries (1).
+     // Bits 1..31 hold 31 bits of selector hash (37 bits total with set index).
+     tag: [ways]u32 align(2) = @splat(0),
+     hashes: [ways][32]u8 = undefined,
++
++    inline fn bumpGen(self: *Set, w: usize) void {
++        // Saturated ways retain verified code but bypass dispatch and JIT hints.
++        self.way_gen[w] +|= 1;
++    }
+
+     inline fn wayAt(self: *const Set, comptime pos: usize) usize {
+         return @intCast((self.order >> @intCast(pos * 8)) & 0xff);
+@@ -74,25 +86,24 @@
+ };
+
+ // Bitmask of sets promoted to full-buffer selector hashing after observing a
+-// fast-selector blind spot. Padding plus `pins` (512B) places `meta` at +640
+-// and `bytes` at +10880 (0x2A80: 128-byte aligned relative to Self so every
++// fast-selector blind spot. Padding places `meta` at +128 (128B aligned) and
++// `bytes` at +12416 (0x3080: 128-byte aligned relative to Self so every
+ // 128-byte comparison block stays inside a single 128-byte Apple Silicon or
+ // two 64-byte x86 cache lines).
+ full_sets: u64 align(2),
+-_pad_head: [120]u8,
+-pins: [sets][ways]u16 align(2),
++_pad_head: [60]u16,
+ meta: [sets]Set,
+ bytes: [sets][ways][max_code]u8,
+
+ comptime {
+-    std.debug.assert(@sizeOf(Set) == 160);
++    std.debug.assert(@sizeOf(Set) == 192);
++    std.debug.assert(@offsetOf(Self, "meta") % 128 == 0);
+     std.debug.assert(@offsetOf(Self, "bytes") % 128 == 0);
+     std.debug.assert(@alignOf(Self) == 2);
+ }
+
+ pub fn reset(self: *Self) void {
+     self.full_sets = 0;
+-    self.pins = @splat(@splat(0));
+     for (&self.meta) |*s| s.* = .{};
+ }
+
+@@ -112,14 +123,27 @@
+     mismatch,
+ };
+
++pub const FastVerifiedHit = struct {
++    bytes: []const u8,
++    raw: u16,
++    first_byte: u8,
++    way_gen: u32,
++};
++
++pub const FastVerifiedCode = union(enum) {
++    hit: FastVerifiedHit,
++    need_code,
++    mismatch,
++};
++
+ pub const no_pin: u16 = 0xffff;
+
+ pub inline fn unpin(self: *Self, slot: PinnedSlot) void {
+-    self.pins[slot.set][slot.way] -= 1;
++    self.meta[slot.set].pins[slot.way] -= 1;
+ }
+
+ pub inline fn unpinRaw(self: *Self, raw: u16) void {
+-    self.pins[raw >> 2][raw & 3] -= 1;
++    self.meta[raw >> 2].pins[raw & 3] -= 1;
+ }
+
+ inline fn hashEq32(a: *const [32]u8, b: *const [32]u8) bool {
+@@ -139,11 +163,13 @@
+     inline for (0..ways) |k| {
+         const pos = ways - 1 - k;
+         const w = s.wayAt(pos);
+-        if (self.pins[set][w] == 0) {
++        if (s.pins[w] == 0) {
+             @memcpy(self.bytes[set][w][0..code.len], code);
+             s.hashes[w] = digest;
+             s.tag[w] = tag;
+             s.len[w] = @intCast(code.len);
++            s.first_byte[w] = if (code.len > 0) code[0] else 0;
++            s.bumpGen(w);
+             s.promote(pos);
+             return w;
+         }
+@@ -436,7 +462,7 @@
+     var emptied = false;
+     inline for (0..ways) |w| {
+         const entry_len = src.len[w];
+-        if (entry_len != 0 and (src.tag[w] & 1) == 0 and self.pins[src_set][w] == 0) {
++        if (entry_len != 0 and (src.tag[w] & 1) == 0 and src.pins[w] == 0) {
+             const stored = self.bytes[src_set][w][0..entry_len];
+             const fs = fullSig(stored);
+             if (fs.set == src_set) {
+@@ -445,6 +471,7 @@
+                 if (self.insertUnpinned(fs.set, stored, src.hashes[w], fs.tag) != null) {
+                     src.len[w] = 0;
+                     src.tag[w] = 0;
++                    src.bumpGen(w);
+                     emptied = true;
+                 }
+             }
+@@ -508,23 +535,37 @@
+     return digest;
+ }
+
+-noinline fn resolveVerifiedSlow(
++noinline fn resolveVerifiedFastSlow(
+     self: *Self,
+     code_hash: *const [32]u8,
+     code_len: usize,
+     code_opt: ?[]const u8,
+     comptime hash: fn ([]const u8) [32]u8,
+-) VerifiedCode {
++) FastVerifiedCode {
++    if (code_len == 0 or code_len > max_code) {
++        const code = code_opt orelse return .need_code;
++        if (code.len != code_len) return .mismatch;
++        const actual = hash(code);
++        if (!hashEq32(&actual, code_hash)) return .mismatch;
++        return .{ .hit = .{
++            .bytes = code,
++            .raw = no_pin,
++            .first_byte = if (code.len > 0) code[0] else 0,
++            .way_gen = 0,
++        } };
++    }
+     const set: usize = @intCast(code_hash[0] & (sets - 1));
+     const s = &self.meta[set];
+-    inline for (1..ways) |pos| {
++    inline for (2..ways) |pos| {
+         const idx = s.wayAt(pos);
+         if (s.len[idx] == code_len and hashEq32(&s.hashes[idx], code_hash)) {
+             s.promote(pos);
+-            self.pins[set][idx] += 1;
++            s.pins[idx] += 1;
+             return .{ .hit = .{
+                 .bytes = self.bytes[set][idx][0..code_len],
+-                .slot = .{ .set = @intCast(set), .way = @intCast(idx) },
++                .raw = @intCast((set << 2) | idx),
++                .first_byte = s.first_byte[idx],
++                .way_gen = s.way_gen[idx],
+             } };
+         }
+     }
+@@ -535,13 +576,60 @@
+     const is_full = (self.full_sets & (@as(u64, 1) << @intCast(set))) != 0;
+     const tag = if (is_full) fullSig(code).tag else fastSig(code).tag;
+     if (self.insertUnpinned(set, code, actual, tag)) |w| {
+-        self.pins[set][w] += 1;
++        s.pins[w] += 1;
+         return .{ .hit = .{
+             .bytes = self.bytes[set][w][0..code_len],
+-            .slot = .{ .set = @intCast(set), .way = @intCast(w) },
++            .raw = @intCast((set << 2) | w),
++            .first_byte = s.first_byte[w],
++            .way_gen = s.way_gen[w],
+         } };
+     }
+-    return .{ .hit = .{ .bytes = code, .slot = null } };
++    return .{ .hit = .{
++        .bytes = code,
++        .raw = no_pin,
++        .first_byte = code[0],
++        .way_gen = 0,
++    } };
++}
++
++/// Inline MRU/2-way fast path for content-addressed code lookup. Returns the
++/// pinned way index, cached first byte (avoiding touching `bytes`), and
++/// `way_gen` so callers can validate per-way DispatchCache / JitCache hints.
++pub inline fn resolveVerifiedFast(
++    self: *Self,
++    code_hash: *const [32]u8,
++    code_len: usize,
++    code_opt: ?[]const u8,
++    comptime hash: fn ([]const u8) [32]u8,
++) FastVerifiedCode {
++    if (code_len > 0 and code_len <= max_code) {
++        @branchHint(.likely);
++        const set: usize = @intCast(code_hash[0] & (sets - 1));
++        const s = &self.meta[set];
++        const idx0 = s.wayAt(0);
++        if (s.len[idx0] == code_len and hashEq32(&s.hashes[idx0], code_hash)) {
++            @branchHint(.likely);
++            s.pins[idx0] += 1;
++            return .{ .hit = .{
++                .bytes = self.bytes[set][idx0][0..code_len],
++                .raw = @intCast((set << 2) | idx0),
++                .first_byte = s.first_byte[idx0],
++                .way_gen = s.way_gen[idx0],
++            } };
++        }
++        const idx1 = s.wayAt(1);
++        if (s.len[idx1] == code_len and hashEq32(&s.hashes[idx1], code_hash)) {
++            s.promote(1);
++            s.pins[idx1] += 1;
++            return .{ .hit = .{
++                .bytes = self.bytes[set][idx1][0..code_len],
++                .raw = @intCast((set << 2) | idx1),
++                .first_byte = s.first_byte[idx1],
++                .way_gen = s.way_gen[idx1],
++            } };
++        }
++    }
++    return self.resolveVerifiedFastSlow(code_hash, code_len, code_opt, hash);
+ }
+
+ /// Content-addressed code lookup verified by Keccak-256 on every cache miss.
+@@ -554,24 +642,14 @@
+     code_opt: ?[]const u8,
+     comptime hash: fn ([]const u8) [32]u8,
+ ) VerifiedCode {
+-    if (code_len == 0 or code_len > max_code) {
+-        const code = code_opt orelse return .need_code;
+-        if (code.len != code_len) return .mismatch;
+-        const actual = hash(code);
+-        if (!hashEq32(&actual, code_hash)) return .mismatch;
+-        return .{ .hit = .{ .bytes = code, .slot = null } };
+-    }
+-    const set: usize = @intCast(code_hash[0] & (sets - 1));
+-    const s = &self.meta[set];
+-    const idx = s.wayAt(0);
+-    if (s.len[idx] == code_len and hashEq32(&s.hashes[idx], code_hash)) {
+-        self.pins[set][idx] += 1;
+-        return .{ .hit = .{
+-            .bytes = self.bytes[set][idx][0..code_len],
+-            .slot = .{ .set = @intCast(set), .way = @intCast(idx) },
+-        } };
+-    }
+-    return self.resolveVerifiedSlow(code_hash, code_len, code_opt, hash);
++    return switch (self.resolveVerifiedFast(code_hash, code_len, code_opt, hash)) {
++        .hit => |h| .{ .hit = .{
++            .bytes = h.bytes,
++            .slot = if (h.raw == no_pin) null else .{ .set = @intCast(h.raw >> 2), .way = @intCast(h.raw & 3) },
++        } },
++        .need_code => .need_code,
++        .mismatch => .mismatch,
++    };
+ }
+
+ pub fn resolve(self: *Self, code: []const u8, comptime hash: fn ([]const u8) [32]u8) [32]u8 {
+@@ -686,9 +764,9 @@
+     c.reset();
+     var a: [max_code + 1]u8 = @splat(0x42);
+     const lens = [_]usize{
+-        0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65,
+-        95, 96, 97, 127, 128, 129, 135, 136, 137, 255, 256, 257,
+-        383, 384, 385, 511, 512, 1024, 4095, 16384, 16385, max_code, max_code + 1,
++        0,   1,    2,    3,     4,     7,        8,            15,  16,  17,  31,  32,  33,  63,  64,  65,
++        95,  96,   97,   127,   128,   129,      135,          136, 137, 255, 256, 257, 383, 384, 385, 511,
++        512, 1024, 4095, 16384, 16385, max_code, max_code + 1,
+     };
+     for (lens) |n| {
+         Probe.count = 0;
+@@ -715,7 +793,7 @@
+     for (&a, 0..) |*v, i| v.* = @truncate(i);
+     var b: [max_code + 3]u8 = undefined;
+     const lens = [_]usize{
+-        0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65,
++        0,   1,   2,   3,   4,   7,   8,   15,  16,  17,  31,  32,  33,   63,    64,       65,
+         127, 128, 129, 255, 256, 257, 383, 384, 385, 511, 512, 513, 4095, 16385, max_code,
+     };
+     for (lens) |n| {
+@@ -855,7 +933,7 @@
+     // Maintain a pool of 24 mutable buffers of varied sizes plus 1 reused scratch buffer.
+     var pool: [24][]u8 = undefined;
+     const pool_sizes = [_]usize{
+-        1, 7, 16, 31, 45, 64, 65, 96, 127, 128, 129, 255,
++        1,   7,   16,  31,  45,   64,   65,   96,   127,   128,   129,   255,
+         256, 257, 384, 512, 1024, 2048, 4096, 8192, 12288, 16384, 20000, max_code,
+     };
+     for (0..pool.len) |i| {
+@@ -1057,3 +1135,87 @@
+     c.unpin(r4_cached.hit.slot.?);
+     try expectValidOrders(c);
+ }
++
++test "resolveVerifiedFast promotes way-1 inline, caches first_byte, and bumps way_gen on eviction" {
++    const c = try std.testing.allocator.create(Self);
++    defer std.testing.allocator.destroy(c);
++    c.reset();
++    Probe.count = 0;
++
++    // Generate 5 distinct contracts that all map to set 7 with distinct first bytes.
++    var bufs: [5][128]u8 = undefined;
++    var hashes: [5][32]u8 = undefined;
++    var found: usize = 0;
++    var nonce: u64 = 1;
++    while (found < 5) : (nonce += 1) {
++        var tmp: [128]u8 = @splat(0x5b);
++        tmp[0] = @intCast(found); // 0x00, 0x01, 0x02, 0x03, 0x04
++        std.mem.writeInt(u64, tmp[1..9], nonce, .little);
++        const h = Probe.direct(&tmp);
++        if ((h[0] & (sets - 1)) == 7) {
++            bufs[found] = tmp;
++            hashes[found] = h;
++            found += 1;
++        }
++    }
++
++    // Insert 4 ways into set 7.
++    var raws: [4]u16 = undefined;
++    var gens: [4]u32 = undefined;
++    for (0..4) |i| {
++        const res = c.resolveVerifiedFast(&hashes[i], 128, &bufs[i], Probe.hash);
++        try std.testing.expect(res == .hit);
++        try std.testing.expect(res.hit.raw != no_pin);
++        try std.testing.expectEqual(@as(u8, @intCast(i)), res.hit.first_byte);
++        try std.testing.expect(res.hit.way_gen != 0);
++        raws[i] = res.hit.raw;
++        gens[i] = res.hit.way_gen;
++        c.unpinRaw(res.hit.raw);
++    }
++    try std.testing.expectEqual(@as(usize, 4), Probe.count);
++
++    // LRU order is now [3, 2, 1, 0]. Look up way-1 (hashes[2]) with code=null -> inline way-1 hit!
++    const w1 = c.resolveVerifiedFast(&hashes[2], 128, null, Probe.hash);
++    try std.testing.expect(w1 == .hit);
++    try std.testing.expectEqual(raws[2], w1.hit.raw);
++    try std.testing.expectEqual(gens[2], w1.hit.way_gen);
++    try std.testing.expectEqual(@as(u8, 2), w1.hit.first_byte);
++    try std.testing.expectEqual(@as(usize, 4), Probe.count);
++    c.unpinRaw(w1.hit.raw);
++
++    // Now hashes[2] is MRU (way 0); lookup again hits way-0 fast path.
++    const w0 = c.resolveVerifiedFast(&hashes[2], 128, null, Probe.hash);
++    try std.testing.expect(w0 == .hit);
++    try std.testing.expectEqual(raws[2], w0.hit.raw);
++    try std.testing.expectEqual(gens[2], w0.hit.way_gen);
++    c.unpinRaw(w0.hit.raw);
++
++    // Look up LRU (hashes[0], pos 3) -> slow path promotes it to MRU; now hashes[1] is LRU!
++    const w3 = c.resolveVerifiedFast(&hashes[0], 128, null, Probe.hash);
++    try std.testing.expect(w3 == .hit);
++    try std.testing.expectEqual(raws[0], w3.hit.raw);
++    c.unpinRaw(w3.hit.raw);
++
++    // Insert 5th contract: must evict LRU (hashes[1]) and bump way_gen on that raw slot!
++    const ev = c.resolveVerifiedFast(&hashes[4], 128, &bufs[4], Probe.hash);
++    try std.testing.expect(ev == .hit);
++    try std.testing.expectEqual(raws[1], ev.hit.raw);
++    try std.testing.expect(ev.hit.way_gen != gens[1]);
++    try std.testing.expect(ev.hit.way_gen != 0);
++    try std.testing.expectEqual(@as(u8, 4), ev.hit.first_byte);
++    c.unpinRaw(ev.hit.raw);
++
++    // Evicted hashes[1] now misses when code == null.
++    try std.testing.expect(c.resolveVerifiedFast(&hashes[1], 128, null, Probe.hash) == .need_code);
++    try expectValidOrders(c);
++}
++
++test "exhausted digest generations never recycle a dispatch hint" {
++    var bucket = Set{};
++    bucket.way_gen[1] = std.math.maxInt(u32) - 1;
++    for (0..3) |_| {
++        bucket.bumpGen(1);
++        try std.testing.expectEqual(std.math.maxInt(u32), bucket.way_gen[1]);
++    }
++    try std.testing.expectEqual(@as(u32, 1), bucket.way_gen[0]);
++}
+--- a/src/evmc_host_db.zig
++++ b/src/evmc_host_db.zig
+@@ -25,6 +25,27 @@
+ pub const EvmcHostDb = struct {
+     pub const Error = evm.Database.Error;
+     pub const EvmcTypes = types;
++
++    pub const EvmcTls = struct {
++        owner: ?*anyopaque = null,
++        owned_slot: ?*anyopaque = null,
++        last_id: u64 = 0,
++        last_slot: ?*anyopaque = null,
++        calling_parent: ?*EvmcHostDb = null,
++        creator_tag: u8 = 0,
++    };
++
++    pub threadlocal var evmc_tls: EvmcTls = .{};
++
++    /// Single TLS address acquisition barrier: prevents LLVM from rematerializing
++    /// repeated `__tlv_get_addr` calls across function boundaries or calls.
++    pub inline fn getEvmcTls() *EvmcTls {
++        var p: *EvmcTls = &evmc_tls;
++        asm volatile (""
++            : [p] "+r" (p),
++        );
++        return p;
++    }
+
+     allocator: std.mem.Allocator,
+     host: ?*const EvmcHostInterface,
+@@ -44,6 +65,7 @@
+     /// True once any local map/log or `inner` has been touched since last reset.
+     local_dirty: bool = false,
+     tx_context_loaded: bool = true,
++    hosted_bound: bool = false,
+     fast_snap_len: u8 = 0,
+     next_snap_id: u64 = 1,
+     wb: @import("writeback.zig").Segment = .{},
+@@ -64,8 +86,6 @@
+     host_storage_undo: std.ArrayList(HostStorageUndo) = .empty,
+     host_transient_undo: std.ArrayList(HostStorageUndo) = .empty,
+     snap_marks: std.ArrayList(SnapMark) = .empty,
+-
+-    pub threadlocal var calling_parent: ?*EvmcHostDb = null;
+
+     pub inline fn syncStorage(self: *EvmcHostDb, comptime barrier: bool) bool {
+         if (self.wb.config == null) return true;
+@@ -147,6 +167,7 @@
+         self.wb.multi_addr = false;
+         self.chain_id_word = null;
+         self.tx_context_loaded = true;
++        self.hosted_bound = false;
+         self.evmc_delegate = null;
+         self.failure = null;
+     }
+@@ -160,6 +181,7 @@
+         host_journal: bool,
+         fast_call: ?types.EvmcFastCallFnV1,
+     ) void {
++        self.hosted_bound = false;
+         self.host = host;
+         self.ctx = ctx;
+         self.host_journal = host_journal;
+@@ -167,9 +189,78 @@
+         self.fast_call = if (host != null and host_journal) fast_call else null;
+     }
+
++    /// One-time sticky bind for pooled workspaces on the hosted `host_journal`
++    /// fast path. `writeback` and `fast_call` are immutable on a started
++    /// `GuillotineEvmcInstance`, so warm messages only update `host` and `ctx`.
++    pub noinline fn bindHostedCold(
++        self: *EvmcHostDb,
++        writeback: *const ?@import("writeback.zig").Config,
++        fast_call: ?types.EvmcFastCallFnV1,
++    ) void {
++        self.host_journal = true;
++        self.tx_context_loaded = false;
++        self.wb.config = writeback.*;
++        self.fast_call = fast_call;
++        self.hosted_bound = true;
++    }
++
++    noinline fn resetWbKeepConfigSlow(self: *EvmcHostDb) void {
++        if (self.wb.spill != null) {
++            self.wb.deinit(self.allocator);
++            self.wb.spill = null;
++        }
++        self.wb.stats = .{};
++        self.wb.dirty = 0;
++        self.wb.dirty_inline = 0;
++        self.wb.len = 0;
++        self.wb.last_plus_one = 0;
++        self.wb.multi_addr = false;
++    }
++
++    /// Minimal dirty-checked reset for pooled workspaces that ran on the hosted
++    /// `host_journal` fast path, preserving sticky `wb.config`, `fast_call`,
++    /// `host_journal`, and `tx_context_loaded = false`.
++    pub inline fn resetHostedFast(self: *EvmcHostDb) void {
++        if ((self.wb.stats.misses | self.wb.stats.barriers) != 0) {
++            @branchHint(.unlikely);
++            self.resetWbKeepConfigSlow();
++        }
++        if (self.tx_context_loaded) {
++            @branchHint(.unlikely);
++            self.tx_context_loaded = false;
++            self.chain_id_word = null;
++        }
++        if (self.host_called) {
++            @branchHint(.unlikely);
++            self.host_called = false;
++        }
++        if (self.host_refund != 0) {
++            @branchHint(.unlikely);
++            self.host_refund = 0;
++        }
++        if (self.failure != null) {
++            @branchHint(.cold);
++            self.failure = null;
++        }
++        if (self.evmc_delegate != null) {
++            @branchHint(.cold);
++            self.evmc_delegate = null;
++        }
++        if (self.fast_snap_len != 0 or self.next_snap_id != 1) {
++            @branchHint(.cold);
++            self.fast_snap_len = 0;
++            self.next_snap_id = 1;
++        }
++        if (self.local_dirty) {
++            @branchHint(.cold);
++            self.resetLocalSlow();
++        }
++    }
++
+     /// Reset per-message state so a pooled workspace retains its allocation without
+     /// leaking any host pointer, storage segment, refund, or local database state.
+     pub fn resetAfterMessage(self: *EvmcHostDb) void {
++        self.hosted_bound = false;
+         if (self.wb.spill != null) {
+             @branchHint(.unlikely);
+             self.wb.deinit(self.allocator);
+@@ -591,7 +682,7 @@
+             r.status_code = .internal_error;
+             return r;
+         }
+-        const cp_ptr = if (self.wb.config != null) &calling_parent else null;
++        const cp_ptr = if (self.wb.config != null) &getEvmcTls().calling_parent else null;
+         const prev = if (cp_ptr) |p| p.* else null;
+         if (cp_ptr) |p| p.* = self;
+         defer if (cp_ptr) |p| {
+@@ -616,7 +707,7 @@
+             r.status_code = .internal_error;
+             return r;
+         }
+-        const cp_ptr = if (self.wb.config != null) &calling_parent else null;
++        const cp_ptr = if (self.wb.config != null) &getEvmcTls().calling_parent else null;
+         const prev = if (cp_ptr) |p| p.* else null;
+         if (cp_ptr) |p| p.* = self;
+         defer if (cp_ptr) |p| {
+--- a/src/evmc_workspace.zig
++++ b/src/evmc_workspace.zig
+@@ -49,6 +49,16 @@
+         pub inline fn put(self: *Self, allocator: std.mem.Allocator, item: *T) void {
+             if (self.len == limit) return item.destroy(allocator);
+             item.reset();
++            self.idle[self.len] = item;
++            self.len += 1;
++        }
++
++        pub inline fn putPrebound(self: *Self, allocator: std.mem.Allocator, item: *T) void {
++            if (self.len == limit) {
++                @branchHint(.cold);
++                return item.destroy(allocator);
++            }
++            item.resetPrebound();
+             self.idle[self.len] = item;
+             self.len += 1;
+         }
+--- a/src/frame/frame.zig
++++ b/src/frame/frame.zig
+@@ -431,6 +431,55 @@
+             releaseMemory(self.getEvm(), &self.memory, allocator);
+         }
+
++        /// One-time initialization of a persistent workspace-embedded frame used
++        /// by hosted EVMC messages. Leaves invariant pointers (`stack.buf_ptr`,
++        /// `evm_ptr`, `database`, `memory`, `inline_backing`, `jump_table`) set so
++        /// warm messages only update per-call fields.
++        pub fn initPersistentHosted(
++            self: *Self,
++            stack_buffer: StackBuffer,
++            inline_backing: *Memory.InlineBacking,
++            evm_ptr: *anyopaque,
++        ) void {
++            const evm = @as(*EvmType, @ptrCast(@alignCast(evm_ptr)));
++            self.stack = Stack.initBorrowed(stack_buffer);
++            self.gas_remaining = 0;
++            self.evm_ptr = evm_ptr;
++            self.database = @as(*anyopaque, @ptrCast(evm.database));
++            self.memory = if (comptime pooled_memory)
++                Memory.init_inline_pooled(inline_backing, @ptrCast(&evm.frame_memory), &frame_pool_ops)
++            else
++                Memory.init_inline(inline_backing);
++            self.contract_address = Address.ZERO_ADDRESS;
++            self.caller = Address.ZERO_ADDRESS;
++            self.value = 0;
++            self.calldata_slice = &.{};
++            self.code = &.{};
++            self.jump_table = &Dispatch.JumpTable.empty;
++            self.dispatch = Dispatch{ .cursor = undefined };
++            self.instruction_counter = config.createLoopSafetyCounter().init(config.loop_quota orelse 0);
++            self.output_data = &.{};
++            self.blocks = null;
++        }
++
++        /// Cold reset path for a persistent hosted frame whose memory upgraded
++        /// past the 4 KiB inline backing. Releases/trims the upgraded buffer and
++        /// rebinds `self.memory` to `inline_backing`.
++        pub noinline fn resetUpgradedHostedMemory(
++            self: *Self,
++            inline_backing: *Memory.InlineBacking,
++            allocator: std.mem.Allocator,
++        ) void {
++            self.deinitBorrowedInPlace(inline_backing, allocator);
++            const evm = self.getEvm();
++            if (comptime pooled_memory) {
++                if (evm.frame_memory.buffers.items.len != 0) evm.frame_memory.trim();
++                self.memory = Memory.init_inline_pooled(inline_backing, @ptrCast(&evm.frame_memory), &frame_pool_ops);
++            } else {
++                self.memory = Memory.init_inline(inline_backing);
++            }
++        }
++
+         /// Clean up a frame made by `initBorrowedInPlace`: adopts any upgraded
+         /// reservation from `inline_backing` into the pool, or returns pooled memory.
+         pub fn deinitBorrowedInPlace(
+--- a/src/instructions/keccak_cache.zig
++++ b/src/instructions/keccak_cache.zig
+@@ -59,15 +59,31 @@
+     disabled = 2,
+ };
+
+-threadlocal var cache_state: CacheState = .uninitialized;
+-threadlocal var cache_table: ?[*]Entry = null;
+-threadlocal var saw_hit: bool = false;
++const TlsCache = struct {
++    state: CacheState = .uninitialized,
++    saw_hit: bool = false,
++    table: ?[*]Entry = null,
++};
++
++threadlocal var tls_cache: TlsCache = .{};
++var any_disabled: std.atomic.Value(bool) = .init(false);
++
++/// Fast check for the EVMC hot path: avoids any TLS lookup when no thread in
++/// the process has ever disabled its Keccak cache.
++pub inline fn isDisabledFast() bool {
++    if (any_disabled.load(.monotonic)) {
++        @branchHint(.cold);
++        return tls_cache.state == .disabled;
++    }
++    return false;
++}
+
+ /// Non-allocating observation of this thread only. No input or digest is exposed.
+ pub fn status() c_int {
+-    return switch (cache_state) {
++    const tc = &tls_cache;
++    return switch (tc.state) {
+         .uninitialized => 0,
+-        .active => if (saw_hit) 2 else 1,
++        .active => if (tc.saw_hit) 2 else 1,
+         .disabled => -1,
+     };
+ }
+@@ -79,9 +95,10 @@
+ fn destroyThreadTable(raw: ?*anyopaque) callconv(.c) void {
+     const ptr = raw orelse return;
+     const entries: [*]Entry = @ptrCast(@alignCast(ptr));
+-    if (cache_table == entries) {
+-        cache_table = null;
+-        cache_state = .uninitialized;
++    const tc = &tls_cache;
++    if (tc.table == entries) {
++        tc.table = null;
++        tc.state = .uninitialized;
+     }
+     tableAllocator().free(entries[0..num_entries]);
+ }
+@@ -108,9 +125,10 @@
+ /// Release the calling thread's cached Keccak table, if allocated.
+ /// On POSIX platforms with libc this also runs automatically on thread exit.
+ pub fn deinitThread() void {
+-    const ptr = cache_table orelse return;
+-    cache_table = null;
+-    cache_state = .uninitialized;
++    const tc = &tls_cache;
++    const ptr = tc.table orelse return;
++    tc.table = null;
++    tc.state = .uninitialized;
+     if (comptime use_pthread_cleanup) {
+         if (cleanup_key_state.load(.acquire) == 2) {
+             _ = pthread_setspecific(cleanup_key, null);
+@@ -120,15 +138,18 @@
+ }
+
+ noinline fn initTable() ?[*]Entry {
++    const tc = &tls_cache;
+     if (comptime builtin.link_libc and builtin.target.os.tag != .freestanding) {
+         if (std.c.getenv("GUILLOTINE_NO_KECCAK_CACHE") != null) {
+-            cache_state = .disabled;
++            any_disabled.store(true, .monotonic);
++            tc.state = .disabled;
+             return null;
+         }
+     }
+     const alloc = tableAllocator();
+     const slice = alloc.alloc(Entry, num_entries) catch {
+-        cache_state = .disabled;
++        any_disabled.store(true, .monotonic);
++        tc.state = .disabled;
+         return null;
+     };
+     // POSIX anonymous mmap pages from page_allocator are kernel-zeroed on first
+@@ -139,15 +160,23 @@
+             _ = pthread_setspecific(key, slice.ptr);
+         }
+     }
+-    saw_hit = false;
+-    cache_table = slice.ptr;
+-    cache_state = .active;
++    tc.saw_hit = false;
++    tc.table = slice.ptr;
++    tc.state = .active;
+     return slice.ptr;
+ }
+
+-inline fn getTable() ?[*]Entry {
+-    return switch (cache_state) {
+-        .active => cache_table,
++inline fn getTlsCache() *TlsCache {
++    var p: *TlsCache = &tls_cache;
++    asm volatile (""
++        : [p] "+r" (p),
++    );
++    return p;
++}
++
++inline fn getTable(tc: *TlsCache) ?[*]Entry {
++    return switch (tc.state) {
++        .active => tc.table,
+         .disabled => null,
+         .uninitialized => initTable(),
+     };
+@@ -199,13 +228,14 @@
+         @branchHint(.unlikely);
+         return keccak_fast.keccak256Word(input);
+     }
+-    const table = getTable() orelse return keccak_fast.keccak256Word(input);
++    const tc = getTlsCache();
++    const table = getTable(tc) orelse return keccak_fast.keccak256Word(input);
+     if (len == 64) {
+         const h = hashKey64(input.ptr);
+         const entry = &table[@as(usize, @truncate(h)) & index_mask];
+         if (entry.len == 64 and entry.hash == h and eql64(&entry.data, input.ptr)) {
+             @branchHint(.likely);
+-            saw_hit = true;
++            if (!tc.saw_hit) tc.saw_hit = true;
+             return entry.digest;
+         }
+         return fillMiss(entry, h, input);
+@@ -215,12 +245,12 @@
+         const entry = &table[@as(usize, @truncate(h)) & index_mask];
+         if (entry.len == 32 and entry.hash == h and eql32(&entry.data, input.ptr)) {
+             @branchHint(.likely);
+-            saw_hit = true;
++            if (!tc.saw_hit) tc.saw_hit = true;
+             return entry.digest;
+         }
+         return fillMiss(entry, h, input);
+     }
+-    return lookupGeneral(table, input);
++    return lookupGeneral(tc, table, input);
+ }
+
+ noinline fn fillMiss(entry: *Entry, h: u64, input: []const u8) u256 {
+@@ -232,12 +262,12 @@
+     return digest;
+ }
+
+-noinline fn lookupGeneral(table: [*]Entry, input: []const u8) u256 {
++noinline fn lookupGeneral(tc: *TlsCache, table: [*]Entry, input: []const u8) u256 {
+     const len = input.len;
+     const h = std.hash.Wyhash.hash(len, input);
+     const entry = &table[@as(usize, @truncate(h)) & index_mask];
+     if (entry.len == @as(u8, @intCast(len)) and entry.hash == h and std.mem.eql(u8, entry.data[0..len], input)) {
+-        saw_hit = true;
++        if (!tc.saw_hit) tc.saw_hit = true;
+         return entry.digest;
+     }
+     return fillMiss(entry, h, input);
+--- a/src/jit/evm_bridge.zig
++++ b/src/jit/evm_bridge.zig
+@@ -2524,6 +2524,134 @@
+             cache.recordGas(&hash, code, gas_burned);
+         }
+
++        pub const WayHint = root.JitCache.WayHint;
++        pub const HotSlot = root.jit_cache.HotSlot;
++
++        pub const HostedLookupResult = union(enum) {
++            compiled: *const root.Program,
++            cold_fast: *HotSlot,
++            cold_slow,
++            ineligible_len,
++        };
++
++        /// Inline hosted lookup using a per-way `WayHint` (from `Saved.way_hints`).
++        /// Pins any returned compiled program; caller must pair with `unpin`.
++        pub inline fn acquireHostedWithHint(
++            self: *Self,
++            allocator: std.mem.Allocator,
++            code: []const u8,
++            code_hash: *const [32]u8,
++            hint: *WayHint,
++            did_slow: *bool,
++        ) HostedLookupResult {
++            if (comptime !supported) return .ineligible_len;
++            if (code.len == 0 or code.len > root.compiler.max_code_size) return .ineligible_len;
++            if (self.cache) |*cache| {
++                const limit = cache.config.max_compile_code_bytes;
++                if (code.len < cache.config.min_code_bytes or (limit != 0 and code.len > limit)) {
++                    self.stats.interpreted_frames += 1;
++                    return .ineligible_len;
++                }
++                const out = cache.lookupWithWayHint(code_hash, code, hint, did_slow) catch |err| {
++                    @branchHint(.cold);
++                    did_slow.* = true;
++                    self.stats.compile_failures += 1;
++                    log.warn("JIT compilation failed ({s}); interpreting", .{@errorName(err)});
++                    self.stats.interpreted_frames += 1;
++                    return .cold_slow;
++                };
++                switch (out) {
++                    .compiled => |prog| {
++                        cache.pin(prog);
++                        return .{ .compiled = prog };
++                    },
++                    .cold_fast => |slot| {
++                        self.stats.interpreted_frames += 1;
++                        return .{ .cold_fast = slot };
++                    },
++                    .cold_slow => {
++                        did_slow.* = true;
++                        self.stats.interpreted_frames += 1;
++                        return .cold_slow;
++                    },
++                }
++            }
++            return self.acquireHostedColdInit(allocator, code, code_hash, hint, did_slow);
++        }
++
++        noinline fn acquireHostedColdInit(
++            self: *Self,
++            allocator: std.mem.Allocator,
++            code: []const u8,
++            code_hash: *const [32]u8,
++            hint: *WayHint,
++            did_slow: *bool,
++        ) HostedLookupResult {
++            did_slow.* = true;
++            if (!self.evmc_eager and !policy.admitsCodeLen(code.len)) {
++                self.stats.interpreted_frames += 1;
++                return .ineligible_len;
++            }
++            const cache = self.ensureCache(allocator) orelse {
++                self.stats.interpreted_frames += 1;
++                return .cold_slow;
++            };
++            const out = cache.lookupWithWayHint(code_hash, code, hint, did_slow) catch |err| {
++                self.stats.compile_failures += 1;
++                log.warn("JIT compilation failed ({s}); interpreting", .{@errorName(err)});
++                self.stats.interpreted_frames += 1;
++                return .cold_slow;
++            };
++            return switch (out) {
++                .compiled => |prog| blk: {
++                    cache.pin(prog);
++                    break :blk .{ .compiled = prog };
++                },
++                .cold_fast => |slot| blk: {
++                    self.stats.interpreted_frames += 1;
++                    break :blk .{ .cold_fast = slot };
++                },
++                .cold_slow => blk: {
++                    self.stats.interpreted_frames += 1;
++                    break :blk .cold_slow;
++                },
++            };
++        }
++
++        /// Fast work-recording companion to `acquireHostedWithHint`.
++        pub inline fn recordHostedWorkWithHint(
++            self: *Self,
++            allocator: std.mem.Allocator,
++            code_hash: *const [32]u8,
++            code_len: usize,
++            self_gas: u64,
++            hint: *WayHint,
++            fast_slot: ?*HotSlot,
++        ) void {
++            if (comptime !supported) return;
++            if (self.cache) |*cache| {
++                cache.recordWorkWithWayHint(code_hash, code_len, self_gas, hint, fast_slot);
++                return;
++            }
++            self.recordInterpretedWork(allocator, code_hash.*, code_len, self_gas, 0);
++        }
++
++        /// Executes an already-pinned compiled program on `frame`, checking the
++        /// EVMC >u64 chainid guard. Returns null only when chainid exceeds u64.
++        pub inline fn executeHostedPinned(
++            self: *Self,
++            evm: *EvmType,
++            compiled: *const root.Program,
++            frame: *Frame,
++            code: []const u8,
++        ) ?Frame.Error {
++            if (comptime @hasField(EvmType.Db, "chain_id_word")) {
++                if (compiled.env_mask.chainid and evm.get_chain_id() > std.math.maxInt(u64)) return null;
++            }
++            self.stats.native_frames += 1;
++            return run(compiled, frame, code);
++        }
++
+         /// Executes an already-pinned compiled program on `frame`.
+         pub fn executePinned(
+             self: *Self,
+@@ -2629,7 +2757,6 @@
+             var state = State{ .frame = frame };
+             const buffer: [*]align(32) u256 = frame.stack.buf_ptr;
+             const init_len = frame.memory.flat.len;
+-            const init_words: u64 = init_len >> 5;
+             var ctx: JitContext = undefined;
+             ctx.stack_ptr = @ptrCast(@alignCast(frame.stack.stack_ptr));
+             ctx.stack_base = buffer + root.stack_capacity;
+@@ -2638,7 +2765,10 @@
+             ctx.memory_ptr = frame.memory.flat.data;
+             ctx.memory_len = init_len;
+             ctx.memory_cap = if (frame.memory.checkpoint == 0) frame.memory.buffer_ptr.capacity else init_len;
+-            ctx.memory_cost = 3 * init_words + ((init_words * init_words) >> 9);
++            ctx.memory_cost = if (init_len == 0) 0 else blk: {
++                const init_words: u64 = init_len >> 5;
++                break :blk 3 * init_words + ((init_words * init_words) >> 9);
++            };
+             ctx.calldata_ptr = frame.calldata_slice.ptr;
+             ctx.calldata_len = frame.calldata_slice.len;
+             ctx.output_offset = 0;
+--- a/src/jit/jit_cache.zig
++++ b/src/jit/jit_cache.zig
+@@ -229,7 +229,7 @@
+ const RecentSlot = struct { tag: u64 = 0, idx: u32 = none, is_alias: bool = false };
+ /// 4 ways × 16 bytes = one 64-byte cache line per hotness set.
+ const hot_ways = 4;
+-const HotSlot = struct {
++pub const HotSlot = struct {
+     tag: u64 = 0,
+     /// In `.call_count`: invocation count.
+     /// In `.self_gas`: decayed exclusive self-gas >> 3.
+@@ -985,6 +985,133 @@
+                 return null;
+             }
+             return hit;
++        }
++
++        pub const WayHint = struct {
++            htag: u64 = 0,
++            gen: u64 = std.math.maxInt(u64),
++            cold_slot: ?*HotSlot = null,
++            compiled_idx: u32 = none,
++            req_work: u32 = 0,
++            cold_ready: bool = false,
++        };
++
++        pub const LookupHintOutcome = union(enum) {
++            compiled: *const Backend.Program,
++            cold_fast: *HotSlot,
++            cold_slow,
++        };
++
++        /// Fast lookup validated by a caller-held per-code-way `WayHint`.
++        /// Preserves exact TinyLFU aging (`maybeDecay`), LRU recency, hit
++        /// accounting, and `.self_gas` admission thresholds while bypassing
++        /// open-addressed probing and double `makeHotTag` hashing on warm calls.
++        pub inline fn lookupWithWayHint(
++            self: *Self,
++            hash: *const [32]u8,
++            code: []const u8,
++            hint: *WayHint,
++            did_slow: *bool,
++        ) Backend.Error!LookupHintOutcome {
++            if (comptime !Backend.available) return .cold_slow;
++            if (comptime !tiered) {
++                const cidx = hint.compiled_idx;
++                if (cidx != none and hint.gen == (self.compiles +% self.evictions)) {
++                    @branchHint(.likely);
++                    self.maybeDecay();
++                    self.promoteRecencyOnly(cidx);
++                    const entry = &self.entries[cidx];
++                    entry.hits +|= entry.work_per_hit;
++                    return .{ .compiled = &entry.program };
++                }
++                if (hint.cold_ready and hint.gen == self.compiles and self.cold_fast_ok) {
++                    const slot = hint.cold_slot.?;
++                    if (slot.tag == hint.htag and (slot.ineligible or slot.hits < hint.req_work or slot.calls < (self.config.hot_threshold -| 1))) {
++                        @branchHint(.likely);
++                        self.maybeDecay();
++                        return .{ .cold_fast = slot };
++                    }
++                }
++            }
++            did_slow.* = true;
++            return self.lookupWithWayHintSlow(hash, code, hint);
++        }
++
++        noinline fn lookupWithWayHintSlow(
++            self: *Self,
++            hash: *const [32]u8,
++            code: []const u8,
++            hint: *WayHint,
++        ) Backend.Error!LookupHintOutcome {
++            if (try self.lookup(hash, code)) |prog| {
++                if (comptime !tiered) {
++                    if (self.config.content_addressed) {
++                        const entry: *const Entry = @fieldParentPtr("program", prog);
++                        const idx: u32 = @intCast((@intFromPtr(entry) - @intFromPtr(self.entries.ptr)) / @sizeOf(Entry));
++                        hint.compiled_idx = idx;
++                        hint.cold_ready = false;
++                        hint.cold_slot = null;
++                        hint.gen = self.compiles +% self.evictions;
++                    }
++                }
++                return .{ .compiled = prog };
++            }
++            hint.compiled_idx = none;
++            hint.cold_ready = false;
++            hint.cold_slot = null;
++            if (comptime !tiered) {
++                if (self.config.admission == .self_gas and self.cold_fast_ok and
++                    self.async_pool == null and self.templates == null and
++                    code.len >= self.config.min_code_bytes and code.len > 0 and
++                    code.len <= compiler.max_code_size and !self.aboveCompileLimit(code.len))
++                {
++                    const htag = if (hint.htag != 0) hint.htag else makeHotTag(hash, self.default_options_bits);
++                    hint.htag = htag;
++                    if (self.findHotSlot(htag)) |slot| {
++                        const min_prior_calls: u32 = self.config.hot_threshold -| 1;
++                        const eff_len: u64 = @max(code.len, self.config.compile_floor_bytes);
++                        const full_req: u64 = (self.config.gas_min + self.config.gas_per_byte * eff_len) >> 3;
++                        const req_work: u32 = @intCast(@min(@max(full_req, 1), std.math.maxInt(u32)));
++                        if (slot.ineligible or (!slot.queued and (slot.calls < min_prior_calls or slot.hits < req_work))) {
++                            hint.cold_slot = slot;
++                            hint.req_work = req_work;
++                            hint.gen = self.compiles;
++                            hint.cold_ready = true;
++                            return .{ .cold_fast = slot };
++                        }
++                    }
++                }
++            }
++            return .cold_slow;
++        }
++
++        /// Fast exclusive `.self_gas` work recording paired with `lookupWithWayHint`.
++        pub inline fn recordWorkWithWayHint(
++            self: *Self,
++            hash: *const [32]u8,
++            code_len: usize,
++            self_gas: u64,
++            hint: *WayHint,
++            fast_slot: ?*HotSlot,
++        ) void {
++            if (fast_slot) |slot| {
++                if (slot.tag == hint.htag) {
++                    @branchHint(.likely);
++                    if (slot.ineligible) return;
++                    const work_u64: u64 = @max(self_gas >> 3, @intFromBool(self_gas > 0));
++                    const work_delta: u32 = @intCast(@min(work_u64, std.math.maxInt(u32)));
++                    slot.calls +|= 1;
++                    slot.hits +|= work_delta;
++                    if (slot.calls >= (self.config.hot_threshold -| 1) and slot.hits >= hint.req_work) {
++                        @branchHint(.cold);
++                        hint.cold_ready = false;
++                        self.cold_recent[hash[0] & 63] = 0;
++                    }
++                    return;
++                }
++                hint.cold_ready = false;
++            }
++            self.recordWork(hash, code_len, self.config.options, self_gas, 0);
+         }
+
+         /// `lookupWith` under the cache's configured options using precomputed `default_options_bits`.
+--- a/src/preprocessor/handler_abi.zig
++++ b/src/preprocessor/handler_abi.zig
+@@ -433,6 +433,18 @@
+     );
+ }
+
++/// Enter the handler chain on a freshly initialized empty stack: avoids the
++/// 32-byte sentinel load from `sp[0]` since the initial top-of-stack register
++/// is never read on an empty stack.
++pub inline fn enterEmpty(comptime FrameType: type, frame: *FrameType, cursor: [*]const FrameType.Dispatch.Item) ExitCode {
++    const sp = frame.stack.stack_ptr;
++    return @call(
++        .never_inline,
++        cursor[0].opcode_handler,
++        .{ frame, cursor, sp, frame.gas_remaining, 0, 0, 0, 0 },
++    );
++}
++
+ test {
+     // `src/root.zig` runs this file's tests, and with them the tests of every file
+     // imported here. Only files whose whole import closure has passing tests can be

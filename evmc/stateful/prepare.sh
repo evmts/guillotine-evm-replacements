@@ -39,6 +39,8 @@ fi
         grep -q 'resetForEvmcMessage' src/evmc_c_api.zig
         git apply --no-index --whitespace=error "$here/hashed.patch"
         grep -q guillotine_evmc_execute_into_hashed_v1 src/evmc_c_api.zig
+        git apply --no-index --whitespace=error "$here/prebound.patch"
+        grep -q executeEvmcHostedPrebound src/evmc_c_api.zig
         found=frame
     fi
     test "$found" = "$mode"
