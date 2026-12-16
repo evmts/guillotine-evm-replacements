@@ -1,5 +1,9 @@
 import json
 import unittest
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from copy import deepcopy
 
 import replay
@@ -116,6 +120,17 @@ class ParityTests(unittest.TestCase):
         b[0]["children"] = "0xff"
         with self.assertRaisesRegex(ValueError, "children"):
             replay.verify_nested(a, b)
+
+    def test_timing_uses_rpc_from_live_node(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(out=Path(tmp))
+            with patch.object(replay, "node") as node, patch.object(replay, "replay_block") as block:
+                block.return_value = dict(phase="testing", payload_ns=20, fc_ns=4)
+                totals = replay.run(args, [("ref", "payload", "choice")], "stock", 0)
+                node.assert_called_once_with(args, "stock", Path(tmp) / "0-stock", False)
+                block.assert_called_once_with(node.return_value.__enter__.return_value,
+                                              "ref", "payload", "choice")
+                self.assertEqual(totals["combined"], 24)
 
     def test_wrong_receipt_digest(self):
         ref = dict(block="hash", case=1, phase="setup", state="s", root="r", gas=5,

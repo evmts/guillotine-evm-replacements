@@ -86,3 +86,35 @@ The driver writes `results.json` only after all checks pass. It records counters
 totals. Its median ratio
 uses stock time divided by replacement time in each pair. Values above one
 favor Guillotine.
+
+## Untimed prewarming diagnostic
+
+Reth can execute transactions speculatively. Two nodes can import identical
+blocks while recording different numbers of EVM frames. Run this check
+separately from timing and training. It uses five synthetic Prague blocks
+with 4, 5, 32, 128 and 384 independent signed transactions. The contract
+increments one storage slot per sender. Geth supplies the block commitments.
+The RPC receipt digests in `prewarm/receipts.json` come from stock Reth.
+
+From this directory, point `GETH` at a pristine go-ethereum checkout at
+`8f1cb1550562e2066276b9b815af025758e03926`. Use a fresh directory for the
+generated chain. The generator uses deterministic test keys only.
+
+```bash
+fixtures=$(mktemp -d)
+generator="$PWD/prewarm/generate.go"
+(cd "$GETH" && go build -mod=readonly -o "$fixtures/generate" "$generator")
+(cd "$fixtures" && ./generate)
+python3 -m unittest test_replay test_prewarming
+python3 prewarming.py "$RETH" "$LIB" "$fixtures" "$fixtures/results"
+```
+
+The driver alternates launch order over eight fresh nodes. With
+`--engine.disable-prewarming` each engine must emit 553 user frames and
+20 system frames in canonical order. Each pair must agree on gas, status,
+return data and child accounting. With default settings the driver checks
+engine selection and system calls and reports the number of frames above
+573. The default trace alone cannot identify which transaction executions
+were speculative. Both settings require the pinned genesis, block hashes,
+state roots, receipt roots, RPC receipt digests and gas. No elapsed times
+from this diagnostic enter the rankings.

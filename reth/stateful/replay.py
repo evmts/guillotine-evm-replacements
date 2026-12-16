@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -86,7 +87,7 @@ def replay_block(call, ref, payload, choice):
     return dict(actual, case=ref["case"], phase=ref["phase"], payload_ns=times[0], fc_ns=times[1])
 
 
-def verify_stats(log, frames=45):
+def verify_stats(log, frames=45, *, require_discard=True):
     def record(tag):
         row, = [line for line in log.splitlines() if line.startswith(tag + " ")]
         return json.loads(row.split(" ", 1)[1])
@@ -102,17 +103,17 @@ def verify_stats(log, frames=45):
     check(ev["unhashed"] == ev["failures"] == ev["contention"] == wb["failures"] == 0,
           "EVMC counters")
     check(ev["initial_state"] == 0 and ev["threshold"] == 2, "cold admission")
-    check(wb["stores"] > 0 and wb["published"] > 0 and wb["discarded"] > 0,
+    check(wb["stores"] > 0 and wb["published"] > 0 and (not require_discard or wb["discarded"] > 0),
           "writeback paths missing")
     return dict(evmc=ev, writeback=wb)
 
 
-def verify_group(events, destination):
-    # Two pre-block system calls, one transaction, then two request contracts.
+def verify_group(events, destination, transactions=1):
+    # Two pre-block system calls, transactions, then two request contracts.
     expected = [
         (True, "0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02"),
         (True, "0x0000F90827F1C53a10cb7A02335B175320002935"),
-        (False, destination),
+        *[(False, destination)] * transactions,
         (True, "0x00000961Ef480Eb55e80D19ad83579A64c007002"),
         (True, "0x0000BBdDc7CE488642fb579F8B00f3a590007251"),
     ]
@@ -194,8 +195,8 @@ def verify_nested(stock, candidate):
         check(b["system"] is False, "unexpected system invocation in nested probe")
 
 
-def run(args, rows, mode, tag, audit=False):
-    stem = args.out / f"{tag}-{mode}"
+@contextmanager
+def node(args, mode, stem, audit, genesis_hash=HEAD, disable_prewarming=False):
     env = dict(os.environ, RUST_MIN_STACK=str(STACK), BENCH_MODE=mode,
                GUILLOTINE_EVMC_LIB=str(args.library), GUILLOTINE_JIT="1",
                RETH_WB="1", FUSION="1", BENCH_FUSION="1")
@@ -218,6 +219,8 @@ def run(args, rows, mode, tag, audit=False):
                "--authrpc.addr", "127.0.0.1", "--authrpc.port", str(ports[1]),
                "--authrpc.jwtsecret", "jwt", "--log.file.directory", "logs",
                "--engine.cross-block-cache-size", str(args.cache_mib)]
+        if disable_prewarming:
+            cmd.append("--engine.disable-prewarming")
         proc = subprocess.Popen(cmd, cwd=tmp, env=env, stdout=log, stderr=log)
         try:
             def call(method, params):
@@ -233,20 +236,8 @@ def run(args, rows, mode, tag, audit=False):
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(0.1)
-            check(head["hash"] == HEAD, "unexpected genesis")
-            samples = []
-            for row in rows:
-                samples.append(replay_block(call, *row))
-                if audit:
-                    events = Path(env["COVERAGE"]).read_text().splitlines()
-                    check(len(events) == 5 * len(samples), "missing or excess block events")
-                    verify_group(list(map(json.loads, events[-5:])), row[0]["destination"])
-            if audit:
-                trace = Path(env["COVERAGE"])
-                blocks = list(map(json.loads, trace.read_text().splitlines()))
-                check(mode == "stock" or (sum(x["sstore"] for x in blocks) > 0 and
-                      sum(x["creates"] for x in blocks) > 0), "missing writeback or create")
-                nested = nested_checks(call, trace)
+            check(head["hash"] == genesis_hash, "unexpected genesis")
+            yield call
         finally:
             proc.terminate()
             try:
@@ -256,6 +247,24 @@ def run(args, rows, mode, tag, audit=False):
                 proc.wait()
                 raise
         check(proc.returncode == 0, stem)
+
+
+def run(args, rows, mode, tag, audit=False):
+    stem = args.out / f"{tag}-{mode}"
+    with node(args, mode, stem, audit) as call:
+        samples = []
+        for row in rows:
+            samples.append(replay_block(call, *row))
+            if audit:
+                events = stem.with_suffix(".coverage").read_text().splitlines()
+                check(len(events) == 5 * len(samples), "missing or excess block events")
+                verify_group(list(map(json.loads, events[-5:])), row[0]["destination"])
+        if audit:
+            trace = stem.with_suffix(".coverage")
+            blocks = list(map(json.loads, trace.read_text().splitlines()))
+            check(mode == "stock" or (sum(x["sstore"] for x in blocks) > 0 and
+                  sum(x["creates"] for x in blocks) > 0), "missing writeback or create")
+            nested = nested_checks(call, trace)
     if mode == "guillotine":
         stats = verify_stats(stem.with_suffix(".log").read_text(), 59 if audit else 45)
         stem.with_suffix(".stats.json").write_text(json.dumps(stats, indent=2) + "\n")
