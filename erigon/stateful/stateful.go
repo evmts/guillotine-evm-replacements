@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"unique"
 	"unsafe"
 
 	"github.com/erigontech/erigon/common"
@@ -40,11 +41,17 @@ const (
 
 var (
 	stdPrecompilePrefixOK bool
+	emptyCodeHash         accounts.CodeHash
+	zeroCodeHash          accounts.CodeHash
+	systemAddress         accounts.Address
 	resolveJumpTable      func(*chain.Rules, Config) *JumpTable
 )
 
 func init() {
 	resolveJumpTable = jumpTable
+	emptyCodeHash = accounts.EmptyCodeHash
+	zeroCodeHash = accounts.ZeroCodeHash
+	systemAddress = params.SystemAddress
 	for i := range stateHostPool {
 		h := &stateHostPool[i].host
 		h.stack = s.PooledHostStack(i)
@@ -57,7 +64,7 @@ func init() {
 	}
 	for i := range forkSets {
 		for addr := range forkSets[i].contracts {
-			if !isLowPrecompileRaw(addr.Value()) {
+			if addr == (accounts.Address{}) || !isLowPrecompileRaw(addr.Value()) {
 				return
 			}
 		}
@@ -127,8 +134,9 @@ type stateHost struct {
 	addrMarkedNonRev bool
 	txUndoActive     bool
 	overflow         bool
-	directLen        int32
-	directPeak       int32
+
+	directLen  int32
+	directPeak int32
 	// Call-scoped reversible undo log (active only when depth-0 EVM.Call owns
 	// the sole active snapshot in serial untraced non-RestoreState mode).
 	txUndo state.GuillotineTxUndo
@@ -152,8 +160,13 @@ var (
 	}
 )
 
+func (h *stateHost) needsRootCleanup() bool {
+	return h.directPeak > 0 || !h.txUndo.IsClean() || h.hasDelegate || h.frameRefund != 0 || !h.val.IsZero() || h.overflow
+}
+
 func (h *stateHost) activeUndo() *state.GuillotineTxUndo {
 	if h.txUndoActive {
+
 		return &h.txUndo
 	}
 	return nil
@@ -188,9 +201,10 @@ func (h *stateHost) releaseFramesAndRefs() {
 		h.txUndo.Clear()
 	}
 	h.txUndoActive = false
+
 	h.e = nil
-	h.caller = accounts.NilAddress
-	h.addr = accounts.NilAddress
+	h.caller = accounts.Address{}
+	h.addr = accounts.Address{}
 	h.curAcct = state.GuillotineAccount{}
 	h.hasDelegate = false
 	h.addrMarkedNonRev = false
@@ -363,6 +377,9 @@ func (h *stateHost) Call(m s.Message) (r s.Result) {
 	oldHasDelegate := h.hasDelegate
 	oldDelegateAddr := h.delegateAddr
 	oldTxUndo := h.txUndoActive
+	oldHost := e.host
+	e.host = h
+
 	// Fallback calls push native IBS snapshots (including CREATE post-Run code
 	// deposit failure reverts), so temporarily route mutations inside the
 	// fallback subtree to ibs.journal; our jLen watermark keeps exact LIFO order.
@@ -372,6 +389,7 @@ func (h *stateHost) Call(m s.Message) (r s.Result) {
 		h.delegateAddr = m.CodeAddress
 	}
 	defer func() {
+		e.host = oldHost
 		h.frameRefund = save
 		h.hasDelegate = oldHasDelegate
 		h.delegateAddr = oldDelegateAddr
@@ -438,44 +456,33 @@ func acquireOverflowStateHost(stack *s.HostStack) *stateHost {
 	h := stateHostOverflowPool.Get().(*stateHost)
 	h.stack = stack
 	h.overflow = true
+
 	if h.selfRoot == nil {
 		h.selfRoot = h
 	}
 	if !h.txUndo.IsClean() {
 		h.txUndo.Init()
 	}
+	stack.BindOverflowRootHost(h.selfRoot)
 	return h
 }
 
 //go:noinline
-func (e *EVM) abortRootGuillotine(h *stateHost, db *state.IntraBlockState, jLen, revLen int, prevRO bool) {
-	if h.stack != nil {
-		h.stack.AbortRoot()
-	}
-	db.GuillotineRevertUndo(&h.txUndo, jLen, revLen, 0, 0)
-	if h.stack != nil && h.stack.Cancelled && db.GuillotineIsVersioned() {
-		h.stack.DeactivateRootHandle()
-		h.releaseFramesAndRefs()
-	} else {
-		e.releaseHost()
-	}
-	e.depth = 0
-	e.readOnly = prevRO
-}
-
-//go:noinline
-func (e *EVM) finishRootError(h *stateHost, db *state.IntraBlockState, jLen, revLen, status int, left *mdgas.MdGas) error {
-	err := frameError(status)
-	db.GuillotineRevertUndo(&h.txUndo, jLen, revLen, 0, 0)
-	if err != ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		left.Execution = 0
-	}
-	return err
-}
-
-//go:noinline
-func (e *EVM) applyRootRefund(db *state.IntraBlockState, refund int64) {
-	checkState(db.GuillotineApplyRootRefund(refund))
+func (e *EVM) abortRootGuillotine(h *stateHost, db *state.IntraBlockState, jLen int) {
+	// Release the handle even if the state backend panics during rollback.
+	defer func() {
+		e.depth = 0
+		e.readOnly = false
+		e.host = h
+		if h.stack != nil && h.stack.Cancelled && db.GuillotineIsVersioned() {
+			h.stack.DeactivateRootHandle()
+			h.releaseFramesAndRefs()
+		} else {
+			e.releaseHost()
+		}
+	}()
+	h.stack.AbortRoot()
+	db.GuillotineRevertUndo(&h.txUndo, jLen, 1, 0, 0)
 }
 
 //go:noinline
@@ -493,6 +500,7 @@ func (h *stateHost) clearRootSlow() {
 	if !h.val.IsZero() {
 		h.val = uint256.Int{}
 	}
+
 	if h.overflow {
 		h.stack = nil
 		h.overflow = false
@@ -500,98 +508,187 @@ func (h *stateHost) clearRootSlow() {
 	}
 }
 
-// runRootGuillotine handles a resolved, serial zero-value contract call.
-// EVM.Call owns the snapshot, transfer callbacks and transaction gas accounting.
-func (e *EVM) runRootGuillotine(c Contract, gas mdgas.MdGas, input []byte, rootAcct state.GuillotineAccount, jLen, revLen int) (out []byte, left mdgas.MdGas, used mdgas.MdGasUsage, err error) {
-	db := e.intraBlockState
-	toRaw := s.Address(c.Address().Value())
-	txOut := e.txOutput
-	e.txOutput = nil
-	prevRO := e.readOnly
-	if e.returnData != nil {
-		e.returnData = nil
-	}
-	e.depth = 1
-
-	stack, slot := s.AcquireRootHostStack(uintptr(unsafe.Pointer(e)))
-	var h *stateHost
+//go:noinline
+func acquireRootHostSlow(e *EVM) (*s.HostStack, *stateHost) {
+	stack, slot := s.AcquireRootHostStackSlow(uintptr(unsafe.Pointer(e)))
 	if slot >= 0 {
-		h = &stateHostPool[slot].host
-	} else {
-		h = acquireOverflowStateHost(stack)
+		return stack, &stateHostPool[slot].host
 	}
-	e.host = h
-	h.e = e
-	h.caller = c.Caller()
-	h.addr = c.Address()
-	h.curAcct = rootAcct
-	h.addrRaw = toRaw
-	h.addrMarkedNonRev = true
-	h.txUndoActive = true
+	return stack, acquireOverflowStateHost(stack)
+}
 
-	done := false
-	defer func() {
-		if !done {
-			e.abortRootGuillotine(h, db, jLen, revLen, prevRO)
-		}
-	}()
-
+//go:noinline
+func (e *EVM) runRootFallback(stack *s.HostStack, rev int, gasExec uint64, c *Contract, input []byte, hasCodeHash bool, txOut *[]byte) ([]byte, uint64, int64, int, any) {
 	var hashes []s.Word
 	if len(e.BlobHashes) > 0 {
 		hashes = blobHashView(e.BlobHashes)
 	}
-	rev := 12
-	if e.chainRules.IsOsaka {
-		rev = 14
-	} else if e.chainRules.IsPrague {
-		rev = 13
+	return s.ExecuteRootFull(stack, rev, gasExec, input, c.Code, hasCodeHash, hashes, txOut)
+}
+
+//go:noinline
+func (e *EVM) finishRootGuillotineSlow(h *stateHost, stack *s.HostStack, db *state.IntraBlockState, jLen int, caller accounts.Address, gas mdgas.MdGas, out []byte, leftExec uint64, refund int64, status int, fault any, releaseState uint64) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+	if fault != nil {
+		panic(fault)
 	}
-	fromRaw := s.Address(c.Caller().Value())
-	var codeHashWord s.Word
-	hasCodeHash := len(c.Code) <= 24576 && !c.CodeHash.IsEmpty()
-	if hasCodeHash {
-		codeHashWord = c.CodeHash.Value()
-	}
-	var leftExec uint64
-	var refund int64
-	var status int
-	out, leftExec, refund, status = s.ExecuteRoot(stack, h.selfRoot, rev, &fromRaw, &toRaw, gas.Execution, prevRO, input, c.Code, &codeHashWord, hasCodeHash, hashes, txOut)
-	left = gas
+	left := gas
 	left.Execution = leftExec
+	var err error
 	if status != 0 {
-		err = e.finishRootError(h, db, jLen, revLen, status, &left)
+		err = frameError(status)
+		db.GuillotineRevertUndo(&h.txUndo, jLen, 1, 0, 0)
+		if err != ErrExecutionReverted {
+			left.Execution = 0
+		}
 	} else if refund != 0 {
-		e.applyRootRefund(db, refund)
+		checkState(db.GuillotineApplyRootRefund(refund))
 	} else if h.txUndo.HasEntries() {
 		db.GuillotineCommitTxUndo(true)
 	}
-	e.frameTrace.RecordFrame(0, false, isSystemCall(c.Caller()))
-
-	e.host = nil
+	isSys := caller == systemAddress
+	if isSys || !e.frameTrace.TryRecordRootGuillotine() {
+		e.frameTrace.RecordRootGuillotineSlow(isSys)
+	}
 	e.depth = 0
-	e.readOnly = prevRO
 	h.e = nil
-	h.caller = accounts.NilAddress
-	h.addr = accounts.NilAddress
+	h.caller = accounts.Address{}
+	h.addr = accounts.Address{}
 	h.curAcct = state.GuillotineAccount{}
 	h.txUndoActive = false
 	h.addrMarkedNonRev = false
-	if h.directPeak > 0 || !h.txUndo.IsClean() || h.hasDelegate || h.frameRefund != 0 || !h.val.IsZero() || h.overflow {
+	if h.needsRootCleanup() {
 		h.clearRootSlow()
 	}
-	s.ReleaseRootHostStack(stack)
-	done = true
-	return out, left, used, err
+	if releaseState != 0 {
+		s.ReleaseRootSlot0(releaseState)
+	} else {
+		s.ReleaseRootHostStack(stack)
+	}
+	return out, left, mdgas.MdGasUsage{}, err
 }
 
-func (e *EVM) runWithAcct(c Contract, gas mdgas.MdGas, input []byte, readOnly bool, rootAcct state.GuillotineAccount) (out []byte, left mdgas.MdGas, used mdgas.MdGasUsage, err error) {
+func (e *EVM) runWithAcct(c Contract, gas mdgas.MdGas, input []byte, readOnly bool, rootAcct state.GuillotineAccount) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
 	depth := e.depth
 	e.frameTrace.Dispatch(depth)
 	if !s.Replacement {
-		out, left, used, err = e.runStock(c, gas, input, readOnly)
+		out, left, used, err := e.runStock(c, gas, input, readOnly)
 		e.frameTrace.RecordFrame(depth, false, isSystemCall(c.Caller()))
-		return
+		return out, left, used, err
 	}
+	rules := e.chainRules
+	if depth == 0 && !readOnly && !e.readOnly && e.host == nil && rootAcct.Valid() && e.rootOwnsOnlySnapshot &&
+		e.config.Tracer == nil && !e.config.RestoreState && c.value.IsZero() &&
+		rules.IsCancun && !rules.IsAmsterdam && len(e.config.ExtraEips) == 0 && !e.config.NoRecursion &&
+		!dbg.TraceDynamicGas && !dbg.TraceInstructions {
+		db := e.intraBlockState
+		if db.GuillotineCanUseTxUndo() {
+			jLen, revLen := db.GuillotineJournalMark()
+			if revLen == 1 {
+				if gas.Execution > 1<<63-1 {
+					panic("unrepresentable message")
+				}
+				txOut := e.txOutput
+				if txOut != nil {
+					e.txOutput = nil
+				}
+				if e.returnData != nil {
+					e.returnData = nil
+				}
+				e.depth = 1
+
+				stack, releaseState := s.TryAcquireRootSlot0()
+				var h *stateHost
+				if releaseState != 0 {
+					h = &stateHostPool[0].host
+				} else {
+					stack, h = acquireRootHostSlow(e)
+				}
+				done := false
+				defer func() {
+					if !done {
+						e.abortRootGuillotine(h, db, jLen)
+					}
+				}()
+				e.host = h
+				caller := c.caller
+				addr := c.addr
+				h.e = e
+				h.caller = caller
+				h.addr = addr
+				h.curAcct = rootAcct
+				h.addrMarkedNonRev = true
+				h.txUndoActive = true
+
+				rcptPtr := stack.RootRecipientPtr()
+				if addr != (accounts.Address{}) {
+					raw := unique.Handle[common.Address](addr).Value()
+					*rcptPtr = raw
+					h.addrRaw = raw
+				} else {
+					*rcptPtr = s.Address{}
+					h.addrRaw = s.Address{}
+				}
+				if caller != (accounts.Address{}) {
+					*stack.RootSenderPtr() = unique.Handle[common.Address](caller).Value()
+				} else {
+					*stack.RootSenderPtr() = s.Address{}
+				}
+				hasCodeHash := false
+				if len(c.Code) <= 24576 {
+					if ch := c.CodeHash; ch != (accounts.CodeHash{}) && ch != emptyCodeHash && ch != zeroCodeHash {
+						*stack.RootCodeHashPtr() = unique.Handle[common.Hash](ch).Value()
+						hasCodeHash = true
+					}
+				}
+				rev := 12
+				if rules.IsOsaka {
+					rev = 14
+				} else if rules.IsPrague {
+					rev = 13
+				}
+
+				var (
+					out      []byte
+					leftExec uint64
+					refund   int64
+					status   int
+					fault    any
+				)
+				if hasCodeHash && len(e.BlobHashes) == 0 && !stack.NoHashed() {
+					out, leftExec, refund, status, fault = s.ExecuteRootFast(stack, rev, gas.Execution, len(c.Code), input, txOut)
+					if fault == nil && stack.RootNeedsCode() {
+						out, leftExec, refund, status, fault = s.ExecuteRootNeedCode(stack, gas.Execution, input, c.Code, txOut)
+					}
+				} else {
+					out, leftExec, refund, status, fault = e.runRootFallback(stack, rev, gas.Execution, &c, input, hasCodeHash, txOut)
+				}
+				e.host = nil
+				if fault == nil && status == 0 && refund == 0 && !h.needsRootCleanup() && releaseState != 0 &&
+					caller != systemAddress && e.frameTrace.TryRecordRootGuillotine() {
+					e.depth = 0
+					h.e = nil
+					h.caller = accounts.Address{}
+					h.addr = accounts.Address{}
+					h.curAcct = state.GuillotineAccount{}
+					h.txUndoActive = false
+					h.addrMarkedNonRev = false
+					s.ReleaseRootSlot0(releaseState)
+					done = true
+					gas.Execution = leftExec
+					return out, gas, mdgas.MdGasUsage{}, nil
+				}
+				out, left, used, err := e.finishRootGuillotineSlow(h, stack, db, jLen, caller, gas, out, leftExec, refund, status, fault, releaseState)
+				done = true
+				return out, left, used, err
+			}
+		}
+	}
+	return e.runSlow(&c, gas, input, readOnly, rootAcct)
+}
+
+//go:noinline
+func (e *EVM) runSlow(c *Contract, gas mdgas.MdGas, input []byte, readOnly bool, rootAcct state.GuillotineAccount) (out []byte, left mdgas.MdGas, used mdgas.MdGasUsage, err error) {
+	depth := e.depth
 	tr := e.config.Tracer
 	if depth == 0 {
 		if !e.chainRules.IsCancun || e.chainRules.IsAmsterdam || len(e.config.ExtraEips) != 0 || e.config.NoRecursion || dbg.TraceDynamicGas || dbg.TraceInstructions && e.intraBlockState.Trace() || tr != nil && (tr.HasOpcodeHook() || tr.HasGasChangeHook() || tr.HasFaultHook()) {
@@ -603,10 +700,6 @@ func (e *EVM) runWithAcct(c Contract, gas mdgas.MdGas, input []byte, readOnly bo
 	}
 	db := e.IntraBlockState()
 	jLen, revLen := db.GuillotineJournalMark()
-	if depth == 0 && e.host == nil && rootAcct.Valid() && e.rootOwnsOnlySnapshot && revLen == 1 &&
-		tr == nil && !readOnly && !e.config.RestoreState && c.value.IsZero() && db.GuillotineCanUseTxUndo() {
-		return e.runRootGuillotine(c, gas, input, rootAcct, jLen, revLen)
-	}
 	prev := e.readOnly
 	e.readOnly = prev || readOnly
 	e.returnData = nil
@@ -948,6 +1041,7 @@ func (h *stateHost) PrepareFastCall(req *s.FastCallReq, prep *s.FastCallPrep) []
 				f.prevReadOnly = e.readOnly
 				f.prevAddrMarkedNonRev = h.addrMarkedNonRev
 				h.directLen = n + 1
+
 				if n+1 > h.directPeak {
 					h.directPeak = n + 1
 				}
@@ -1331,6 +1425,7 @@ prepared:
 	f.prevReadOnly = e.readOnly
 	f.prevAddrMarkedNonRev = h.addrMarkedNonRev
 	h.directLen = n + 1
+
 	if n+1 > h.directPeak {
 		h.directPeak = n + 1
 	}
@@ -1518,6 +1613,7 @@ func (h *stateHost) PrepareDirectCreate(req s.DirectCreateReq) s.DirectCreatePre
 	f.prevReadOnly = e.readOnly
 	f.prevAddrMarkedNonRev = h.addrMarkedNonRev
 	h.directLen = fn + 1
+
 	if fn+1 > h.directPeak {
 		h.directPeak = fn + 1
 	}

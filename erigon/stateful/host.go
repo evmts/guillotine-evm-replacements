@@ -1,6 +1,7 @@
 package stateful
 
 /*
+#cgo CFLAGS: -O3
 #cgo guillotine_hash_audit CFLAGS: -DGUILLOTINE_HASH_AUDIT
 #cgo linux LDFLAGS: -ldl -pthread
 #include "host.h"
@@ -48,6 +49,7 @@ var (
 func init() {
 	for i := range hostStackPool {
 		st := &hostStackPool[i].stack
+		st.poolSlot = int32(i) + 1
 		st.active = st.inlineActive[:0]
 	}
 }
@@ -188,17 +190,19 @@ func (a *activeEntry) logs() logBatcher {
 // One handle spans the synchronous invocation tree. The caller is blocked
 // during each child, including when the deep worker runs on another thread.
 type HostStack struct {
-	id           uintptr
-	slotGen      uint64
-	poolSlot     int32
-	borrowDepth  uint16
-	borrowOwner  uint16
-	pinned       bool
-	boundRoot    bool
-	noHashed     bool
-	deep         bool
-	wbPhase      bool
-	Cancelled    bool
+	id          uintptr
+	slotGen     uint64
+	poolSlot    int32
+	borrowDepth uint16
+	borrowOwner uint16
+	pinned      bool
+	boundRoot   bool
+	noHashed    bool
+	deep        bool
+	wbPhase     bool
+	Cancelled   bool
+
+	boundRootFH  fullHost
 	active       []activeEntry
 	inlineActive [4]activeEntry
 	// The active native call is synchronous. No sibling can run concurrently.
@@ -241,8 +245,85 @@ func PooledHostStack(slot int) *HostStack {
 func BindPooledRootHost(slot int, fh RootHost) {
 	st := &hostStackPool[slot].stack
 	st.inlineActive[0] = activeEntry{fh: fh}
+	st.boundRootFH = fh
 	st.active = st.inlineActive[:0]
 	st.boundRoot = true
+
+}
+
+// BindOverflowRootHost binds a heap overflow HostStack to its RootHost for one call.
+func (st *HostStack) BindOverflowRootHost(fh RootHost) {
+	st.inlineActive[0] = activeEntry{fh: fh}
+	st.active = st.inlineActive[:0]
+
+}
+
+// RootSenderPtr returns a direct pointer to the sender address slot in ExecArg.
+func (st *HostStack) RootSenderPtr() *Address {
+	return (*Address)(unsafe.Pointer(&st.arg.sender))
+}
+
+// RootRecipientPtr returns a direct pointer to the recipient address slot in ExecArg.
+func (st *HostStack) RootRecipientPtr() *Address {
+	return (*Address)(unsafe.Pointer(&st.arg.recipient))
+}
+
+// RootCodeHashPtr returns a direct pointer to the code hash slot in ExecArg.
+func (st *HostStack) RootCodeHashPtr() *Word {
+	return (*Word)(unsafe.Pointer(&st.arg.code_hash))
+}
+
+// NoHashed reports whether the loaded EVMC library lacks hashed code execution.
+func (st *HostStack) NoHashed() bool {
+	return st.noHashed
+}
+
+// TryAcquireRootSlot0 claims static pool slot 0 and activates its handle in
+// one atomic CAS, returning (stack, releaseState) or (nil, 0) when contended
+// or on generation wraparound.
+func TryAcquireRootSlot0() (*HostStack, uint64) {
+	slot := &hostStackPool[0]
+	if old := atomic.LoadUint64(&slot.state); old&((1<<slotGenShift)-1) == 0 && old < handleGenMask<<slotGenShift {
+		next := old + (1 << slotGenShift)
+		if atomic.CompareAndSwapUint64(&slot.state, old, next|slotInUse|slotActive) {
+			st := &slot.stack
+			st.slotGen = next >> slotGenShift
+			st.id = uintptr(next << (handleBits - slotGenShift))
+			return st, next
+		}
+	}
+	return nil, 0
+}
+
+// AcquireRootHostStackSlow is the non-slot-0 / wraparound slow path for root acquisition.
+//
+//go:noinline
+func AcquireRootHostStackSlow(hint uintptr) (*HostStack, int) {
+	slot := &hostStackPool[0]
+	if old := atomic.LoadUint64(&slot.state); old&slotInUse == 0 {
+		nextGen := ((old >> slotGenShift) + 1) & handleGenMask
+		if nextGen == 0 {
+			nextGen = 1
+		}
+		if atomic.CompareAndSwapUint64(&slot.state, old, (nextGen<<slotGenShift)|slotInUse|slotActive) {
+			st := &slot.stack
+			st.slotGen = nextGen
+			st.id = uintptr(nextGen << handleBits)
+			return st, 0
+		}
+	}
+	return acquireRootHostStackSlow(hint)
+}
+
+// ReleaseRootSlot0 releases clean uncancelled static pool slot 0 in one store.
+func ReleaseRootSlot0(releaseState uint64) {
+	st := &hostStackPool[0].stack
+	if st.Cancelled || st.fault != nil {
+		releaseRootHostStackSlow(st)
+		return
+	}
+	st.id = 0
+	atomic.StoreUint64(&hostStackPool[0].state, releaseState)
 }
 
 // AcquireRootHostStack claims a HostStack slot and activates its handle in one
@@ -256,7 +337,6 @@ func AcquireRootHostStack(hint uintptr) (*HostStack, int) {
 		}
 		if atomic.CompareAndSwapUint64(&slot.state, old, (nextGen<<slotGenShift)|slotInUse|slotActive) {
 			st := &slot.stack
-			st.poolSlot = 1
 			st.slotGen = nextGen
 			st.id = uintptr(nextGen << handleBits)
 			return st, 0
@@ -279,7 +359,6 @@ func acquireRootHostStackSlow(hint uintptr) (*HostStack, int) {
 			}
 			if atomic.CompareAndSwapUint64(&slot.state, old, (nextGen<<slotGenShift)|slotInUse|slotActive) {
 				st := &slot.stack
-				st.poolSlot = int32(idx) + 1
 				st.slotGen = nextGen
 				st.id = uintptr((nextGen << handleBits) | idx)
 				return st, int(idx)
@@ -295,12 +374,10 @@ func acquireRootHostStackSlow(hint uintptr) (*HostStack, int) {
 // ReleaseRootHostStack deactivates the handle and returns the HostStack slot to
 // the pool in a single atomic store.
 func ReleaseRootHostStack(st *HostStack) {
-	if st != nil && st.poolSlot > 0 && !st.Cancelled && st.fault == nil {
-		idx := st.poolSlot - 1
+	if st != nil && st.poolSlot == 1 && !st.Cancelled && st.fault == nil {
 		gen := st.slotGen
 		st.id = 0
-		st.poolSlot = 0
-		atomic.StoreUint64(&hostStackPool[idx].state, gen<<slotGenShift)
+		atomic.StoreUint64(&hostStackPool[0].state, gen<<slotGenShift)
 		return
 	}
 	releaseRootHostStackSlow(st)
@@ -315,7 +392,6 @@ func releaseRootHostStackSlow(st *HostStack) {
 		idx := st.poolSlot - 1
 		gen := st.slotGen
 		st.id = 0
-		st.poolSlot = 0
 		if st.Cancelled {
 			st.Cancelled = false
 			st.turn = cancellation{}
@@ -362,7 +438,6 @@ func AcquireHostStackFor(hint uintptr) *HostStack {
 	old := atomic.LoadUint64(&slot.state)
 	if old&slotInUse == 0 && atomic.CompareAndSwapUint64(&slot.state, old, old|slotInUse) {
 		st := &slot.stack
-		st.poolSlot = 1
 		st.slotGen = old >> slotGenShift
 		return st
 	}
@@ -378,7 +453,6 @@ func acquireHostStackSlow(hint uintptr) *HostStack {
 		old := atomic.LoadUint64(&slot.state)
 		if old&slotInUse == 0 && atomic.CompareAndSwapUint64(&slot.state, old, old|slotInUse) {
 			st := &slot.stack
-			st.poolSlot = int32(idx) + 1
 			st.slotGen = old >> slotGenShift
 			return st
 		}
@@ -409,7 +483,6 @@ func ReleaseHostStack(st *HostStack) {
 	idx := st.poolSlot - 1
 	gen := st.slotGen
 	st.id = 0
-	st.poolSlot = 0
 	if st.Cancelled {
 		st.Cancelled = false
 		st.turn = cancellation{}
@@ -441,6 +514,7 @@ func (stack *HostStack) push(h Host) uintptr {
 		stack.active = stack.inlineActive[:0]
 		return stack.pushSlow(h)
 	}
+
 	prev := &stack.active[curLen-1]
 	if prev.fh != nil {
 		if fh, ok := h.(fullHost); ok && prev.fh == fh {
@@ -502,6 +576,10 @@ func (stack *HostStack) pop() {
 		}
 		stack.borrowDepth = 0
 		stack.borrowOwner = 0
+		if stack.boundRoot {
+			stack.inlineActive[0] = activeEntry{fh: stack.boundRootFH}
+
+		}
 		id := stack.id
 		stack.id = 0
 		releaseHandle(id)
@@ -1137,6 +1215,7 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 				p := unsafe.SliceData(directCode)
 				stack.pinner.Pin(p)
 				stack.pinned = true
+
 				fc.code_dst = (*C.uint8_t)(unsafe.Pointer(p))
 				fc.code_pinned = 1
 			}
@@ -1177,6 +1256,7 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 	canBorrowCall := req.kind == C.EVMC_CALL || req.kind == C.EVMC_DELEGATECALL || req.kind == C.EVMC_CALLCODE
 	if canBorrowCall && len(stack.active) <= 0xffff {
 		stack.borrowDepth = uint16(len(stack.active))
+
 	} else {
 		stack.borrowDepth = 0
 	}
@@ -1429,6 +1509,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 							p := unsafe.SliceData(prep.Code)
 							stack.pinner.Pin(p)
 							stack.pinned = true
+
 							q.code_dst = (*C.uint8_t)(unsafe.Pointer(p))
 							q.code_pinned = 1
 						}
@@ -1464,6 +1545,7 @@ func goState(id C.uintptr_t, q *C.Query) {
 		canBorrowCall := m.kind == C.EVMC_CALL || m.kind == C.EVMC_DELEGATECALL || m.kind == C.EVMC_CALLCODE
 		if canBorrowCall && len(stack.active) <= 0xffff {
 			stack.borrowDepth = uint16(len(stack.active))
+
 		} else {
 			stack.borrowDepth = 0
 		}
@@ -1677,6 +1759,10 @@ func (stack *HostStack) AbortRoot() {
 			stack.active = stack.active[:0]
 		}
 	}
+	if stack.boundRoot {
+		stack.inlineActive[0] = activeEntry{fh: stack.boundRootFH}
+
+	}
 	if stack.pinned {
 		stack.pinner.Unpin()
 		stack.pinned = false
@@ -1712,6 +1798,10 @@ func (stack *HostStack) cleanupRootSlow() {
 		}
 		stack.active = stack.active[:0]
 	}
+	if stack.boundRoot {
+		stack.inlineActive[0] = activeEntry{fh: stack.boundRootFH}
+
+	}
 	if stack.pinned {
 		stack.pinner.Unpin()
 		stack.pinned = false
@@ -1721,27 +1811,45 @@ func (stack *HostStack) cleanupRootSlow() {
 }
 
 //go:noinline
-func (stack *HostStack) executeRootNeedCode(arg *C.ExecArg, code []byte) {
+func (stack *HostStack) executeRootNeedCode(arg *C.ExecArg, code, input []byte, outBuf *[]byte) {
 	if arg.ret_flags&C.RET_FLAG_NO_HASHED_API != 0 {
 		stack.noHashed = true
 	}
+	arg.depth = 0
+	arg.kind = 0
 	arg.hash_count = 0
-	C.execute_host_full(arg, ptr(code), nil, nil)
+	arg.exec_flags = C.EXEC_FLAG_VALUE_ZERO | C.EXEC_FLAG_CODE_EQ_TO | C.EXEC_FLAG_ALLOW_DIRECT | C.EXEC_FLAG_ALLOW_LOGS | C.EXEC_FLAG_LAZY_TX | C.EXEC_FLAG_HAS_HASH
+	if outBuf != nil {
+		stack.outBuf = outBuf
+	}
+	C.execute_host_full(arg, ptr(code), ptr(input), nil)
+	if outBuf != nil {
+		stack.outBuf = nil
+	}
 }
 
 //go:noinline
-func (stack *HostStack) executeRootFull(arg *C.ExecArg, code, input []byte, hashes []Word, inInline bool) {
-	var inPtr *C.uint8_t
-	if !inInline {
-		inPtr = ptr(input)
+func (stack *HostStack) executeRootFull(arg *C.ExecArg, code, input []byte, hashes []Word, hasCodeHash bool, outBuf *[]byte) {
+	arg.depth = 0
+	arg.kind = 0
+	ef := uint16(C.EXEC_FLAG_VALUE_ZERO | C.EXEC_FLAG_CODE_EQ_TO | C.EXEC_FLAG_ALLOW_DIRECT | C.EXEC_FLAG_ALLOW_LOGS | C.EXEC_FLAG_LAZY_TX)
+	if hasCodeHash {
+		ef |= C.EXEC_FLAG_HAS_HASH
 	}
+	arg.exec_flags = C.uint16_t(ef)
 	var hashesPtr *C.W
 	arg.hash_count = C.size_t(len(hashes))
 	if len(hashes) > 0 {
 		stack.hashes = hashes
 		hashesPtr = (*C.W)(unsafe.Pointer(unsafe.SliceData(hashes)))
 	}
-	C.execute_host_full(arg, ptr(code), inPtr, hashesPtr)
+	if outBuf != nil {
+		stack.outBuf = outBuf
+	}
+	C.execute_host_full(arg, ptr(code), ptr(input), hashesPtr)
+	if outBuf != nil {
+		stack.outBuf = nil
+	}
 	if len(hashes) > 0 {
 		stack.hashes = nil
 	}
@@ -1773,23 +1881,60 @@ func (stack *HostStack) takeBigOut(outBuf *[]byte) []byte {
 			return buf[:len(out):len(out)]
 		}
 		*outBuf = out
+		return out[:len(out):len(out)]
 	}
 	return out
 }
 
 //go:noinline
-func (stack *HostStack) finishRootNonZero(fh fullHost, arg *C.ExecArg, gas uint64, status int, gasLeft, gasRefund int64, outSize C.size_t, copied, bigOut bool, outBuf *[]byte) []byte {
+func (stack *HostStack) finishRootOutputSlow(arg *C.ExecArg, status int, gasLeft int64, outSize C.size_t, outFlags uint16, outBuf *[]byte) ([]byte, any) {
+	if outFlags == C.RET_FLAG_COPIED && outSize > 0 && outSize <= C.HOST_INLINE_OUT {
+		n := int(outSize)
+		if outBuf != nil {
+			buf := *outBuf
+			if cap(buf) >= n {
+				if len(buf) != n {
+					buf = buf[:n]
+					*outBuf = buf
+				}
+				copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(&arg.out[0])), n))
+				return buf[:n:n], nil
+			}
+		}
+		return allocOutBuf(outBuf, &arg.out[0], n), nil
+	}
+	if outFlags == C.RET_FLAG_BIG_OUT && outSize > 0 {
+		return stack.takeBigOut(outBuf), nil
+	}
+	return nil, stack.prepareRootInvalid(status, gasLeft)
+}
+
+//go:noinline
+func (stack *HostStack) finishRootNonZero(arg *C.ExecArg, gas uint64, status int, gasLeft, gasRefund int64, outSize C.size_t, outFlags uint16, outBuf *[]byte) ([]byte, any) {
+	copied := outFlags == C.RET_FLAG_COPIED
+	bigOut := outFlags == C.RET_FLAG_BIG_OUT
+	directOut := outFlags == C.RET_FLAG_DIRECT_OUT
 	if status < 0 || status > 17 || status == 15 || status == 16 ||
-		(!copied && !bigOut && outSize != 0) ||
+		(outFlags != 0 && !copied && !bigOut && !directOut) ||
+		(outFlags == 0 && outSize != 0) ||
 		(copied && (outSize == 0 || outSize > C.HOST_INLINE_OUT)) ||
-		(bigOut && (copied || outSize == 0)) ||
+		(bigOut && outSize == 0) ||
+		(directOut && (outSize == 0 || outBuf == nil || outSize > C.size_t(cap(*outBuf)))) ||
 		gasLeft < 0 || uint64(gasLeft) > gas ||
 		(status != 0 && gasRefund != 0) ||
 		(status != 0 && status != 2 && (gasLeft != 0 || outSize != 0)) {
-		stack.panicRootInvalid(fh, status, gasLeft)
+		return nil, stack.prepareRootInvalid(status, gasLeft)
 	}
 	if outSize == 0 {
-		return emptyBytes
+		return emptyBytes, nil
+	}
+	if directOut {
+		buf := *outBuf
+		n := int(outSize)
+		if len(buf) != n {
+			*outBuf = buf[:n]
+		}
+		return buf[:n:n], nil
 	}
 	if copied {
 		n := int(outSize)
@@ -1801,36 +1946,44 @@ func (stack *HostStack) finishRootNonZero(fh fullHost, arg *C.ExecArg, gas uint6
 					*outBuf = buf
 				}
 				copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(&arg.out[0])), n))
-				return buf[:n:n]
+				return buf[:n:n], nil
 			}
 		}
-		return allocOutBuf(outBuf, &arg.out[0], n)
+		return allocOutBuf(outBuf, &arg.out[0], n), nil
 	}
-	return stack.takeBigOut(outBuf)
+	return stack.takeBigOut(outBuf), nil
 }
 
 //go:noinline
-func (stack *HostStack) flushRootPending(fh fullHost, arg *C.ExecArg, status *int) {
-	if stack.fault == nil && *status == 0 && arg.pre_commits != 0 {
+func (stack *HostStack) flushRootPending(arg *C.ExecArg, status int) (newStatus int, fault any) {
+	newStatus = status
+	done := false
+	defer func() {
+		if !done {
+			fault = recover()
+		}
+	}()
+	fh := stack.inlineActive[0].fh
+	if stack.fault == nil && newStatus == 0 && arg.pre_commits != 0 {
 		pre := int(arg.pre_commits)
 		arg.pre_commits = 0
 		fh.CommitDirect(pre)
 	}
-	if stack.fault == nil && *status == 0 && arg.wb_count != 0 {
+	if stack.fault == nil && newStatus == 0 && arg.wb_count != 0 {
 		off := int(arg.wb_off)
 		cnt := int(arg.wb_count)
 		arg.wb_count = 0
 		if off < 0 || cnt <= 0 || cnt > C.HOST_WB_INLINE || off+cnt*C.HOST_WB_REC > C.HOST_INLINE_OUT ||
 			!stack.flushWBSlice(address(arg.wb_addr), &arg.out[off], cnt) {
-			*status = -1
+			newStatus = -1
 		}
 	}
-	if stack.fault == nil && *status >= 0 && arg.pending_commits != 0 {
+	if stack.fault == nil && newStatus >= 0 && arg.pending_commits != 0 {
 		pc := int(arg.pending_commits)
 		arg.pending_commits = 0
 		fh.CommitDirect(pc)
 	}
-	if stack.fault == nil && *status == 0 && arg.log_count != 0 {
+	if stack.fault == nil && newStatus == 0 && arg.log_count != 0 {
 		loff := int(arg.log_off)
 		lcnt := int(arg.log_count)
 		ldlen := int(arg.log_data_len)
@@ -1842,14 +1995,17 @@ func (stack *HostStack) flushRootPending(fh fullHost, arg *C.ExecArg, status *in
 		}
 		if loff < 0 || lcnt <= 0 || lcnt > C.HOST_LOG_INLINE || ldlen < 0 || loff+hdrBytes+ldlen > C.HOST_INLINE_OUT ||
 			!stack.flushLogsSlice((*C.LogRec)(unsafe.Pointer(&arg.out[loff])), lcnt, dptr, ldlen) {
-			*status = -1
+			newStatus = -1
 		}
 	}
+	done = true
+	return newStatus, nil
 }
 
 //go:noinline
-func (stack *HostStack) panicRootFault(fh fullHost, codeLen int, gas uint64, status int) {
-	if fh.DirectDepth() > 0 {
+func (stack *HostStack) prepareRootFault(codeLen int, gas uint64, status int) any {
+	fh := stack.inlineActive[0].fh
+	if fh != nil && fh.DirectDepth() > 0 {
 		fh.UnwindDirect(0, stack)
 	}
 	stack.turn.Frames = append(stack.turn.Frames, abortedFrame{codeLen, gas, 1, status, location()})
@@ -1859,128 +2015,233 @@ func (stack *HostStack) panicRootFault(fh fullHost, codeLen int, gas uint64, sta
 	} else if status < 0 {
 		atomic.AddUint64(&cancelledOther, 1)
 	}
-	panic(stack.fault)
+	return stack.fault
 }
 
 //go:noinline
-func (stack *HostStack) panicRootInvalid(fh fullHost, status int, gasLeft int64) {
-	if fh.DirectDepth() > 0 {
+func (stack *HostStack) prepareRootInvalid(status int, gasLeft int64) any {
+	fh := stack.inlineActive[0].fh
+	if fh != nil && fh.DirectDepth() > 0 {
 		fh.UnwindDirect(0, stack)
 	}
-	panic(fmt.Sprintf("invalid EVMC result %d gas %d", status, gasLeft))
+	return fmt.Sprintf("invalid EVMC result %d gas %d", status, gasLeft)
 }
 
-// ExecuteRoot executes a depth-0 root CALL using a pre-activated pooled
-// HostStack and concrete RootHost without intermediate Message boxing or
-// interface type assertions. Callers must unwind stack via stack.AbortRoot()
-// on panic.
-func ExecuteRoot(stack *HostStack, fh RootHost, rev int, from, to *Address, gas uint64, readOnly bool, input, code []byte, codeHash *Word, hasCodeHash bool, hashes []Word, outBuf *[]byte) (out []byte, left uint64, refund int64, status int) {
+// RootNeedsCode checks the bridge flag independently of engine status on a cold code
+// cache miss or lacks the hashed execution entry point.
+func (stack *HostStack) RootNeedsCode() bool {
+	return stack.arg.ret_flags&C.RET_FLAG_NEED_CODE != 0
+}
+
+func validateRoot(rev int, gas uint64) {
 	if rev < 12 || rev > 14 {
 		panic("unsupported EVMC revision")
 	}
 	if gas > 1<<63-1 {
 		panic("unrepresentable message")
 	}
-	if !stack.boundRoot || stack.inlineActive[0].fh == nil {
-		stack.inlineActive[0] = activeEntry{fh: fh}
-	}
-	if cap(stack.active) == 0 {
-		stack.active = stack.inlineActive[:1]
-	} else {
-		stack.active = stack.active[:1]
-	}
+}
 
+// ExecuteRootFast executes a depth-0 non-static hashed root CALL with no blob
+// hashes using a pre-activated HostStack whose sender, recipient, and code_hash
+// have already been populated in stack.arg. Sets RootNeedsCode on
+// cold cache miss without touching stack.active cleanup so ExecuteRootNeedCode
+// can immediately retry with full bytecode.
+func ExecuteRootFast(stack *HostStack, rev int, gas uint64, codeLen int, input []byte, outBuf *[]byte) (out []byte, left uint64, refund int64, status int, fault any) {
+	validateRoot(rev, gas)
+	stack.active = stack.active[:1]
+
+	arg := &stack.arg
+	arg.id = C.uintptr_t(stack.id)
+	arg.gas = C.int64_t(gas)
+	arg.code_len = C.size_t(codeLen)
+	arg.input_len = C.size_t(len(input))
+	arg.rev = C.int32_t(rev)
+
+	// Reentrant children inherit the transaction mode even on a warm
+	// code hit in a freshly acquired slot. This root has no blob hashes.
+	arg.exec_flags = C.EXEC_FLAG_LAZY_TX
+	arg.hash_count = 0
+
+	var inPtr *C.uint8_t
+	if len(input) > 0 {
+		inPtr = (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(input)))
+	}
+	var outPtr *C.uint8_t
+	if outBuf != nil {
+		buf := *outBuf
+		if c := cap(buf); c > 0 {
+			op := (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(buf)))
+			if inPtr == nil ||
+				uintptr(unsafe.Pointer(inPtr))+uintptr(len(input)) <= uintptr(unsafe.Pointer(op)) ||
+				uintptr(unsafe.Pointer(inPtr)) >= uintptr(unsafe.Pointer(op))+uintptr(c) {
+				outPtr = op
+				arg.out_cap = C.size_t(c)
+			}
+		}
+	}
+	C.execute_host_root(arg, inPtr, outPtr)
+
+	rflags := uint16(arg.ret_flags)
+	if rflags == C.RET_FLAG_DIRECT_OUT {
+		if stack.fault == nil && arg.res_status == 0 && outBuf != nil {
+			gasLeft := int64(arg.res_gas_left)
+			if uint64(gasLeft) <= gas {
+				buf := *outBuf
+				outSize := arg.res_output_size
+				if outSize > 0 && outSize <= C.size_t(cap(buf)) {
+					n := int(outSize)
+					if len(buf) != n {
+						*outBuf = buf[:n]
+					}
+					if !stack.boundRoot || len(stack.active) != 1 || cap(stack.active) > len(stack.inlineActive) || stack.pinned || stack.borrowDepth != 0 {
+						stack.cleanupRootSlow()
+					} else {
+						stack.active = stack.active[:0]
+					}
+					return buf[:n:n], uint64(gasLeft), int64(arg.res_gas_refund), 0, nil
+				}
+			}
+		}
+	} else if rflags == 0 {
+		if stack.fault == nil && arg.res_status == 0 && arg.res_output_size == 0 {
+			gasLeft := int64(arg.res_gas_left)
+			if uint64(gasLeft) <= gas {
+				if !stack.boundRoot || len(stack.active) != 1 || cap(stack.active) > len(stack.inlineActive) || stack.pinned || stack.borrowDepth != 0 {
+					stack.cleanupRootSlow()
+				} else {
+					stack.active = stack.active[:0]
+				}
+				return emptyBytes, uint64(gasLeft), int64(arg.res_gas_refund), 0, nil
+			}
+		}
+	}
+	return stack.finishRootFastSlow(arg, rflags, gas, codeLen, outBuf)
+}
+
+//go:noinline
+func (stack *HostStack) finishRootFastSlow(arg *C.ExecArg, rflags uint16, gas uint64, codeLen int, outBuf *[]byte) (out []byte, left uint64, refund int64, status int, fault any) {
+	if rflags&C.RET_FLAG_NEED_CODE != 0 {
+		return nil, 0, 0, 0, stack.fault
+	}
+	status = int(arg.res_status)
+	if rflags&C.RET_FLAG_HAS_PENDING != 0 {
+		var f any
+		status, f = stack.flushRootPending(arg, status)
+		if f != nil {
+			return nil, 0, 0, status, f
+		}
+	}
+	if stack.fault != nil {
+		return nil, 0, 0, status, stack.prepareRootFault(codeLen, gas, status)
+	}
+	gasLeft := int64(arg.res_gas_left)
+	gasRefund := int64(arg.res_gas_refund)
+	outSize := arg.res_output_size
+	outFlags := rflags & (C.RET_FLAG_DIRECT_OUT | C.RET_FLAG_COPIED | C.RET_FLAG_BIG_OUT)
+	if status == 0 && uint64(gasLeft) <= gas {
+		if outFlags == C.RET_FLAG_DIRECT_OUT && outBuf != nil {
+			buf := *outBuf
+			if outSize > 0 && outSize <= C.size_t(cap(buf)) {
+				n := int(outSize)
+				if len(buf) != n {
+					*outBuf = buf[:n]
+				}
+				out = buf[:n:n]
+			} else {
+				return nil, 0, 0, status, stack.prepareRootInvalid(status, gasLeft)
+			}
+		} else if outFlags == 0 && outSize == 0 {
+			out = emptyBytes
+		} else {
+			var f any
+			out, f = stack.finishRootOutputSlow(arg, status, gasLeft, outSize, outFlags, outBuf)
+			if f != nil {
+				return nil, 0, 0, status, f
+			}
+		}
+	} else {
+		var f any
+		out, f = stack.finishRootNonZero(arg, gas, status, gasLeft, gasRefund, outSize, outFlags, outBuf)
+		if f != nil {
+			return nil, 0, 0, status, f
+		}
+	}
+	if !stack.boundRoot || len(stack.active) != 1 || cap(stack.active) > len(stack.inlineActive) || stack.pinned || stack.borrowDepth != 0 {
+		stack.cleanupRootSlow()
+	} else {
+		stack.active = stack.active[:0]
+	}
+	return out, uint64(gasLeft), gasRefund, status, nil
+}
+
+// ExecuteRootNeedCode retries a root call after ExecuteRootFast reported a cache miss.
+//
+//go:noinline
+func ExecuteRootNeedCode(stack *HostStack, gas uint64, input, code []byte, outBuf *[]byte) ([]byte, uint64, int64, int, any) {
+	arg := &stack.arg
+	stack.executeRootNeedCode(arg, code, input, outBuf)
+	return stack.finishRootAfterCall(arg, gas, len(code), outBuf)
+}
+
+// ExecuteRootFull executes a depth-0 non-static root CALL when hashed fast path
+// is unavailable (no code hash, blob hashes present, or library lacks hashed API).
+//
+//go:noinline
+func ExecuteRootFull(stack *HostStack, rev int, gas uint64, input, code []byte, hasCodeHash bool, hashes []Word, outBuf *[]byte) ([]byte, uint64, int64, int, any) {
+	validateRoot(rev, gas)
+	stack.active = stack.active[:1]
 	arg := &stack.arg
 	arg.id = C.uintptr_t(stack.id)
 	arg.gas = C.int64_t(gas)
 	arg.code_len = C.size_t(len(code))
 	arg.input_len = C.size_t(len(input))
 	arg.rev = C.int32_t(rev)
-	arg.depth = 0
-	arg.kind = 0
-	arg.recipient = a(*to)
-	arg.sender = a(*from)
+	stack.executeRootFull(arg, code, input, hashes, hasCodeHash, outBuf)
+	return stack.finishRootAfterCall(arg, gas, len(code), outBuf)
+}
 
-	ef := uint16(C.EXEC_FLAG_VALUE_ZERO | C.EXEC_FLAG_CODE_EQ_TO | C.EXEC_FLAG_ALLOW_DIRECT | C.EXEC_FLAG_ALLOW_LOGS | C.EXEC_FLAG_LAZY_TX)
-	if readOnly {
-		ef |= C.EXEC_FLAG_STATIC
-	}
-	if hasCodeHash {
-		ef |= C.EXEC_FLAG_HAS_HASH
-		arg.code_hash = w(*codeHash)
-	}
-	inInline := len(input) <= C.HOST_INLINE_IN
-	if inInline && len(input) > 0 {
-		copy(unsafe.Slice((*byte)(unsafe.Pointer(&arg.in[0])), len(input)), input)
-		ef |= C.EXEC_FLAG_IN_INLINE
-	}
-	arg.exec_flags = C.uint16_t(ef)
-
-	if outBuf != nil {
-		stack.outBuf = outBuf
-	}
-	if hasCodeHash && inInline && len(hashes) == 0 && !stack.noHashed {
-		// Nested calls reuse this count even when the cache hits.
-		arg.hash_count = 0
-		C.execute_host_root(arg)
-		if arg.ret_flags&C.RET_FLAG_NEED_CODE != 0 {
-			stack.executeRootNeedCode(arg, code)
-		}
-	} else {
-		stack.executeRootFull(arg, code, input, hashes, inInline)
-	}
-
-	if outBuf != nil {
-		stack.outBuf = nil
-	}
-	status = int(arg.res_status)
+//go:noinline
+func (stack *HostStack) finishRootAfterCall(arg *C.ExecArg, gas uint64, codeLen int, outBuf *[]byte) (out []byte, left uint64, refund int64, status int, fault any) {
 	rflags := uint16(arg.ret_flags)
+	status = int(arg.res_status)
 	if rflags&C.RET_FLAG_HAS_PENDING != 0 {
-		stack.flushRootPending(fh, arg, &status)
+		var f any
+		status, f = stack.flushRootPending(arg, status)
+		if f != nil {
+			return nil, 0, 0, status, f
+		}
 	}
 	if stack.fault != nil {
-		stack.panicRootFault(fh, len(code), gas, status)
+		return nil, 0, 0, status, stack.prepareRootFault(codeLen, gas, status)
 	}
 	gasLeft := int64(arg.res_gas_left)
 	gasRefund := int64(arg.res_gas_refund)
 	outSize := arg.res_output_size
-	copied := rflags&C.RET_FLAG_COPIED != 0
-	bigOut := rflags&C.RET_FLAG_BIG_OUT != 0
+	outFlags := rflags & (C.RET_FLAG_DIRECT_OUT | C.RET_FLAG_COPIED | C.RET_FLAG_BIG_OUT)
 	if status == 0 && uint64(gasLeft) <= gas {
-		if copied && outSize > 0 && outSize <= C.HOST_INLINE_OUT {
-			n := int(outSize)
-			if outBuf != nil {
-				buf := *outBuf
-				if cap(buf) >= n {
-					if len(buf) != n {
-						buf = buf[:n]
-						*outBuf = buf
-					}
-					copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(&arg.out[0])), n))
-					out = buf[:n:n]
-				} else {
-					out = allocOutBuf(outBuf, &arg.out[0], n)
-				}
-			} else {
-				out = allocOutBuf(nil, &arg.out[0], n)
-			}
-		} else if outSize == 0 && !copied && !bigOut {
+		if outFlags == 0 && outSize == 0 {
 			out = emptyBytes
-		} else if bigOut && !copied && outSize > 0 {
-			out = stack.takeBigOut(outBuf)
 		} else {
-			stack.panicRootInvalid(fh, status, gasLeft)
+			var f any
+			out, f = stack.finishRootOutputSlow(arg, status, gasLeft, outSize, outFlags, outBuf)
+			if f != nil {
+				return nil, 0, 0, status, f
+			}
 		}
 	} else {
-		out = stack.finishRootNonZero(fh, arg, gas, status, gasLeft, gasRefund, outSize, copied, bigOut, outBuf)
+		var f any
+		out, f = stack.finishRootNonZero(arg, gas, status, gasLeft, gasRefund, outSize, outFlags, outBuf)
+		if f != nil {
+			return nil, 0, 0, status, f
+		}
 	}
-
 	if !stack.boundRoot || len(stack.active) != 1 || cap(stack.active) > len(stack.inlineActive) || stack.pinned || stack.borrowDepth != 0 {
 		stack.cleanupRootSlow()
 	} else {
 		stack.active = stack.active[:0]
 	}
-	return out, uint64(gasLeft), gasRefund, status
+	return out, uint64(gasLeft), gasRefund, status, nil
 }
 
 func executeNative(h Host, t *Tx, reuse bool, hashes []Word, m *Message, code []byte) (Result, bool) {
@@ -2017,6 +2278,8 @@ func executeNative(h Host, t *Tx, reuse bool, hashes []Word, m *Message, code []
 			if len(hashes) > 0 || stack.hashes != nil {
 				stack.hashes = hashes
 			}
+		} else {
+			arg.hash_count = C.size_t(len(stack.hashes))
 		}
 	} else if !t.Reuse || len(stack.active) == 1 {
 		hasTP := active.fh != nil || active.ext.tp != nil
@@ -2687,6 +2950,35 @@ func (t *Trace) RecordNested(n uint64) {
 		return
 	}
 	t.nested += uint32(n)
+}
+
+var totalsRootGuillotine = &totals[6]
+
+func (t *Trace) TryRecordRootGuillotine() bool {
+	if t.meta&traceInAttemptBit != 0 {
+		return true
+	}
+	if t.nested == 0 {
+		atomic.AddUint64(totalsRootGuillotine, 1)
+		return true
+	}
+	return false
+}
+
+//go:noinline
+func (t *Trace) RecordRootGuillotineSlow(system bool) {
+	if t.meta&traceInAttemptBit != 0 {
+		return
+	}
+	i := 6
+	if system {
+		i = 10
+	}
+	if nested := uint64(t.nested); nested != 0 {
+		atomic.AddUint64(&totals[i+1], nested)
+		t.nested = 0
+	}
+	atomic.AddUint64(&totals[i], 1)
 }
 
 func (t *Trace) RecordFrame(depth int, pre, system bool) {

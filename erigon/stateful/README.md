@@ -8,6 +8,10 @@ Erigon resolves the contract, takes its snapshot and runs the chain transfer cal
 
 Only the outer frame can copy calldata into the shared argument buffer. The nested-call test crosses the 64-frame direct-call limit, reads the parent input after the child returns and checks BLOBHASH across successive transactions with and without blobs. The transfer test covers rejection, visible writes and rollback. Both tests compare gas with stock Erigon.
 
+The hashed root path can write directly into the transaction output buffer when its backing storage is disjoint from calldata. It keeps the message on the C stack and initializes transaction context even if the first call on a worker hits cached code. Only the explicit bridge miss flag requests a retry. Engine errors propagate without executing a second time.
+
+`TestGuillotineRootFreshSlot` exhausts the pool between calls and checks the block number and origin after 65 nested calls. The lifecycle tests check cancellation cleanup, the root binding after a stack spill, revision and gas bounds, and separation of error status from cache misses.
+
 ## Runtime code reuse
 
 When Erigon supplies a code hash for nonempty runtime code up to 24,576 bytes, the frame build can use `guillotine_evmc_execute_into_hashed_v1`. The engine verifies the Keccak digest before caching its own copy. Active frames pin that copy so that nested execution cannot evict it. A hit uses the pinned bytes for execution, including STOP, CODESIZE and CODECOPY. The caller must supply the hash of the resolved code. A hit does not compare the input bytes again.
