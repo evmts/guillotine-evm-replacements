@@ -41,3 +41,19 @@ c-stateful/verify.sh /path/to/libguillotine_evmc.{so,dylib}
 # Optional UBSan pass:
 EXTRA_CFLAGS="-fsanitize=undefined -fno-sanitize-recover=all" c-stateful/verify.sh /path/to/libguillotine_evmc.{so,dylib}
 ```
+
+## First VM checkout
+
+Run from the repository root with an absolute path to the stateful frame
+library in `GUILLOTINE_EVMC`. Each invocation measures the first VM pool
+checkout in a fresh process, including dynamic loading, configuration and
+cold worker verification. It stops before any EVM message runs.
+
+```bash
+work=$(mktemp -d)
+cc -O2 -Wall -Wextra -Werror -pthread c-stateful/tests/first_checkout.c -ldl -o "$work/checkout"
+BENCH_MODE=guillotine GUILLOTINE_EVMC="$GUILLOTINE_EVMC" JIT=1 FUSION=1 "$work/checkout"
+```
+
+Alternate the library order across fresh processes when comparing builds.
+Keep startup inside any end-to-end measurement that normally includes it.

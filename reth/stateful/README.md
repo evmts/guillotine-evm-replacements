@@ -39,7 +39,7 @@ curl -fLsS https://static.crates.io/crates/evm2/evm2-1.0.0.crate -o "$work/evm2.
 RUSTFLAGS='-C target-cpu=native' bash reth/stateful/build.sh \
     "$work/reth.tar.gz" "$work/evm2.crate" "$work/node"
 bash evmc/stateful/prepare.sh "$GUILLOTINE" "$work/engine" frame
-(cd "$work/engine" && zig build evmc -Doptimize=ReleaseFast -Dllvm-jit=false -Dcpu=native)
+(cd "$work/engine" && zig build evmc -Doptimize=ReleaseFast -Dllvm-jit=false -Dstrip=true -Dcpu=native)
 lib="$work/engine/zig-out/lib/libguillotine_evmc.so"
 if [ "$(uname -s)" = Darwin ]; then lib="$work/engine/zig-out/lib/libguillotine_evmc.dylib"; fi
 ```

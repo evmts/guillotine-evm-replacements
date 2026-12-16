@@ -38,7 +38,7 @@ on Linux x86-64 or Apple silicon. Start in the repository root with the same
 set -eu
 work=$(mktemp -d)
 evmc/stateful/prepare.sh "$GUILLOTINE_REPO" "$work/frame" frame
-(cd "$work/frame" && zig build evmc -Doptimize=ReleaseFast -Dllvm-jit=false)
+(cd "$work/frame" && zig build evmc -Doptimize=ReleaseFast -Dllvm-jit=false -Dstrip=true)
 suffix=so
 if [[ $(uname) == Darwin ]]; then suffix=dylib; fi
 export GUILLOTINE_EVMC_LIB="$work/frame/zig-out/lib/libguillotine_evmc.$suffix"

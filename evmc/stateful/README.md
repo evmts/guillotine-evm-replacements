@@ -36,11 +36,17 @@ here=$PWD/evmc/stateful
 out=$(mktemp -d)
 for mode in control reuse; do
     "$here/prepare.sh" "$GUILLOTINE_REPO" "$out/$mode" "$mode"
-    (cd "$out/$mode" && zig build evmc -Doptimize=ReleaseFast -Dllvm-jit=false)
+    (cd "$out/$mode" && zig build evmc -Doptimize=ReleaseFast -Dllvm-jit=false -Dstrip=true)
 done
 zig test "$here/evmc_digest.zig"
 zig test "$out/reuse/src/writeback.zig"
 ```
+
+Use the same stripping setting for both sides of a library comparison.
+Stripping reduces the symbol data loaded on first use. Keep symbols in
+separate builds for profiling and record the hash of each timed library.
+The [first checkout test](../../c-stateful/README.md#first-vm-checkout)
+isolates this cost for the C bridge.
 
 ## Correctness and local measurements
 
