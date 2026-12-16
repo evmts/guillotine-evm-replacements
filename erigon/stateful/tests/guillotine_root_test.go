@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
+	s "github.com/erigontech/erigon/execution/vm/stateful"
 	"github.com/holiman/uint256"
 )
 
@@ -120,5 +122,57 @@ func TestGuillotineRootReuse(t *testing.T) {
 			t.Fatalf("run=%d err=%v out=%x want=%x", i, err, out, want)
 		}
 		t.Logf("parity root-reuse run=%d gas=%d out=%x", i, left.Execution, out)
+	}
+}
+
+// Use identical forwarding code so the root remains cached across 65 nested
+// calls. The final child must reenter Go and fetch the current transaction.
+func TestGuillotineRootFreshSlot(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for run := 0; run < 2; run++ {
+		cfg := newErigonOsakaCfg(t)
+		cfg.BlockNumber += uint64(run)
+		if run == 1 {
+			for i := 0; i < s.HostStackPoolSlots; i++ {
+				st := s.AcquireHostStackFor(uintptr(i) << 9)
+				if st.PoolSlot() < 0 {
+					t.Fatal("unexpected pool exhaustion")
+				}
+				defer s.ReleaseHostStack(st)
+			}
+		}
+		root := accounts.InternAddress(common.HexToAddress("0xbc00"))
+		for d := 0; d <= 65; d++ {
+			addr := accounts.InternAddress(common.HexToAddress(fmt.Sprintf("0x%04x", 0xbc00+d)))
+			// CALL address + 1 and return its two words.
+			raw := "60405f5f5f5f306001015af15060405ff3"
+			if d == 65 {
+				raw = "435f523260205260405ff3"
+			}
+			code, err := hex.DecodeString(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.State.CreateAccount(addr, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.State.SetCode(addr, code, tracing.CodeChangeUnspecified); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e := NewEnv(cfg)
+		rules := e.ChainRules()
+		cfg.State.Prepare(rules, cfg.Origin, cfg.Coinbase, root, vm.ActivePrecompiles(rules), nil)
+		gas := mdgas.SplitTxnGasLimit(cfg.GasLimit, 0, rules, false)
+		out, left, _, err := e.Call(cfg.Origin, root, []byte{0xab}, gas, uint256.Int{}, false)
+		want := make([]byte, 64)
+		binary.BigEndian.PutUint64(want[24:32], cfg.BlockNumber)
+		orig := cfg.Origin.Value()
+		copy(want[44:], orig[:])
+		if err != nil || !bytes.Equal(out, want) {
+			t.Fatalf("run=%d err=%v out=%x want=%x", run, err, out, want)
+		}
+		t.Logf("parity fresh-slot run=%d gas=%d out=%x", run, left.Execution, out)
 	}
 }
