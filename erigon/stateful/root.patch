@@ -81,7 +81,75 @@
  } ExecArg;
  typedef struct {
   int op; A a,b; W k,v; uint64_t n; uint8_t *data; size_t len; W *topics;
-@@ -136,7 +167,7 @@
+@@ -97,46 +128,54 @@
+  uint8_t fc_has_delegate;
+  uint8_t fc_empty_ok;
+ } Query;
++#define DIRECT_FLAG_STATIC     (1u << 0)
++#define DIRECT_FLAG_CALL_ZERO  (1u << 1)
++#define DIRECT_FLAG_VAL_ZERO   (1u << 2)
++#define DIRECT_FLAG_HAS_HASH   (1u << 3)
++#define DIRECT_FLAG_OMIT_CODE  (1u << 4)
++#define DIRECT_FLAG_CODE_HEAP  (1u << 5)
++#define DIRECT_FLAG_CODE_PIN   (1u << 6)
++#define FC_FLAG_HAS_DELEGATE    (1u << 0)
++#define FC_FLAG_EMPTY_OK        (1u << 1)
++#define FC_FLAG_CALL_OUT_INLINE (1u << 2)
++#define FC_FLAG_DELEGATED       (1u << 3)
+ typedef struct {
+- A wb_addr;
++ uint8_t *wb_addr_ptr;
+  uint8_t *wb_data;
+- int wb_count;
+- int pre_commits;
+- int pending_commits;
++ uint8_t *code_dst;
++ size_t code_cap;
++ uint8_t *call_out;
++ size_t call_out_cap;
+  LogRec *log_recs;
+  uint8_t *log_data;
+  size_t log_data_len;
+- int log_count;
++ int32_t wb_count;
++ int32_t pre_commits;
++ int32_t pending_commits;
++ int32_t log_count;
+  uint8_t try_direct;
++ uint8_t has_hashed_exec;
++ uint8_t fc_known_warm;
+  uint8_t direct_ready;
+- uint8_t direct_static;
+- uint8_t code_heap;
+- uint8_t code_pinned;
++ uint8_t direct_flags;
+  uint8_t wb_failed;
+- uint8_t fc_has_delegate;
+- uint8_t fc_empty_ok;
++ uint8_t fc_flags;
+  uint8_t hint_state;
+- uint8_t hint_code23[23];
++ size_t direct_code_len;
+  size_t hint_len;
+- uint8_t *code_dst;
+- size_t code_cap;
+- size_t direct_code_len;
++ W direct_code_hash;
++ W direct_value;
+  A direct_sender;
+  A direct_recipient;
+  A direct_code_addr;
+  A direct_fetch_addr;
+- W direct_value;
+- W direct_code_hash;
+- uint8_t direct_has_hash;
+- uint8_t has_hashed_exec;
+  A fc_delegate_addr;
+- uint8_t *call_out;
+- size_t call_out_cap;
+- int call_out_inline;
++ uint8_t hint_code23[23];
++ uint8_t _pad0[5];
   Res result;
  } FastCallCtx;
  enum { EXISTS=1,GET,SET,BALANCE,SIZE,HASH,COPY,DESTROY,CALL,BLOCKHASH,LOG,WARM,SLOT,TLOAD,TSTORE,FAST_CALL,TXCTX };
@@ -136,7 +204,7 @@
   int rev;
   int failed;
   uint8_t allow_direct;
-@@ -54,15 +42,52 @@
+@@ -54,18 +42,57 @@
   A hint_addr;
   size_t hint_len;
   uint8_t hint_code23[23];
@@ -170,6 +238,10 @@
 + };
 + uint8_t root_cache_miss;
 + H root_ctx;
++ int on_deep;
++ int stack_state;
++ uintptr_t stack_safe_lo;
++ uintptr_t stack_safe_span;
 + size_t log_data_used;
 + uint8_t *code_buf;
 + size_t code_used;
@@ -182,9 +254,9 @@
  typedef struct {
 + HostThread *ts;
   int on_deep;
-  int state;
-  uintptr_t lo;
-  uintptr_t hi;
+- int state;
+- uintptr_t lo;
+- uintptr_t hi;
 -} ThreadStack;
 -static _Thread_local ThreadStack tls_stack;
 +} HostTLS;
@@ -192,7 +264,11 @@
  #include "writeback.h"
  #include "worker.h"
  static void *approved_dso;
-@@ -73,6 +98,7 @@
++extern int goWBLoadFast(uintptr_t,uint8_t*,uint8_t*,uint8_t*,uint8_t*);
+ extern int goWBLoad(uintptr_t,uint8_t*,uint8_t*,uint8_t*,uint8_t*,uint8_t*,uint8_t*,int,int,int);
+ extern int goWBApply(uintptr_t,uint8_t*,uint8_t*,size_t,int,int);
+ extern int goLogBatch(uintptr_t,LogRec*,int,uint8_t*,size_t);
+@@ -73,25 +100,40 @@
  extern void goDirectInvalid(uintptr_t,int,int64_t);
  extern int goDirectCreateCommit(uintptr_t,uint8_t*,uint8_t*,int,int,int,uint8_t*,size_t);
  extern void goFastCall(uintptr_t,guillotine_fast_call_req_v1*,FastCallCtx*);
@@ -200,8 +276,26 @@
  static guillotine_bind_v1 wb_bind;
  static int (*wb_stats)(struct evmc_vm*,struct guillotine_wb_stats_v1*);
  static guillotine_execute_into_v1 exec_into;
-@@ -83,15 +109,15 @@
- static int needs_deep_stack(int depth);
+ static guillotine_execute_into_hashed_v1 exec_into_hashed;
+ static guillotine_fast_call_bind_v1 fc_bind;
+ static const struct evmc_host_interface callbacks;
++static int env_deep_depth=HOST_MAX_INLINE_DEPTH;
++static int deep_depth_override;
++#define HOST_MIN_NATIVE_STACK (1536u*1024u)
++#define HOST_STACK_HEADROOM (1024u*1024u)
+ static Res fast_call(H *h,guillotine_fast_call_req_v1 *req);
+-static int needs_deep_stack(int depth);
++static __attribute__((noinline)) void init_thread_stack(HostThread *ts,uintptr_t sp);
++static inline int needs_deep_stack_fast(HostThread *ts,int depth){
++ if(__builtin_expect(ts->on_deep || depth<=0,0))return 0;
++ int limit=__atomic_load_n(&deep_depth_override,__ATOMIC_ACQUIRE);
++ if(__builtin_expect(limit<=0,1))limit=env_deep_depth;
++ if(__builtin_expect(depth>=limit,0))return 1;
++ if(depth<3)return 0;
++ uintptr_t sp=(uintptr_t)__builtin_frame_address(0);
++ if(__builtin_expect(ts->stack_state==0,0))init_thread_stack(ts,sp);
++ return (sp-ts->stack_safe_lo)>=ts->stack_safe_span;
++}
 
  static void invalidate_warm_hints(HostThread *ts){
 - for(int i=0;i<ts->warm.count;i++)ts->warm.states[i]=0;
@@ -222,7 +316,7 @@
   int ok=goLogBatch(h->id,ts->logs.recs,n,dlen?ts->logs.data:NULL,dlen);
   if(ok!=1)h->failed=1;
   return ok;
-@@ -99,12 +125,12 @@
+@@ -99,59 +141,79 @@
 
  static int flush_wb_c(H *h){
   HostThread *ts=h->ts;
@@ -240,12 +334,15 @@
   ts->commits=0;
   int ok=goWBApply(h->id,ts->wb.addr.bytes,ts->wb.buf,(size_t)n,pre,c);
   if(ok!=1)h->failed=1;
-@@ -114,16 +140,16 @@
-  H *h=ctx;
-  if(h->failed)return -1;
-  HostThread *ts=h->ts;
+  return ok;
+ }
+-static int wb_load(void *ctx,const uint8_t *addr,const uint8_t *k,uint8_t *original,uint8_t *current){
+- H *h=ctx;
+- if(h->failed)return -1;
+- HostThread *ts=h->ts;
 - int wc=ts->wb.count;
 - int pre=ts->wb.pre_commits;
++static __attribute__((noinline)) int wb_load_slow(H *h,HostThread *ts,const uint8_t *addr,const uint8_t *k,uint8_t *original,uint8_t *current){
 + int wc=ts->wb_count;
 + int pre=ts->wb_pre_commits;
   int pc=ts->commits;
@@ -261,13 +358,26 @@
 + if(pre>0)ts->wb_pre_commits=0;
   if(pc>0)ts->commits=0;
   int status=goWBLoad(h->id,(uint8_t*)addr,(uint8_t*)k,original,current,waddr,wdata,wc,pre,pc);
-  if(status!=0 && status!=1)h->failed=1;
-@@ -133,20 +159,20 @@
+- if(status!=0 && status!=1)h->failed=1;
++ if(__builtin_expect((unsigned)status>1u,0))h->failed=1;
+  return status;
+ }
+-static int wb_apply(void *ctx,const uint8_t *addr,const uint8_t *records,size_t n){
++static int wb_load(void *ctx,const uint8_t *addr,const uint8_t *k,uint8_t *original,uint8_t *current){
   H *h=ctx;
-  if(h->failed || h->is_static){h->failed=1;return 0;}
+- if(h->failed || h->is_static){h->failed=1;return 0;}
++ if(__builtin_expect(h->failed,0))return -1;
   HostThread *ts=h->ts;
 - if(ts->wb.count==0 && n>0 && n<=HOST_WB_INLINE){
 -  ts->wb.pre_commits=ts->commits;
++ if(__builtin_expect((ts->pending_lo | (uint64_t)(uint32_t)ts->wb_pre_commits)!=0,0)){
++  return wb_load_slow(h,ts,addr,k,original,current);
++ }
++ int status=goWBLoadFast(h->id,(uint8_t*)addr,(uint8_t*)k,original,current);
++ if(__builtin_expect((unsigned)status>1u,0))h->failed=1;
++ return status;
++}
++static __attribute__((noinline)) int wb_apply_slow(H *h,HostThread *ts,const uint8_t *addr,const uint8_t *records,size_t n){
 + if(ts->wb_count==0 && n>0 && n<=HOST_WB_INLINE){
 +  ts->wb_pre_commits=ts->commits;
    ts->commits=0;
@@ -282,13 +392,34 @@
 -  ts->wb.pre_commits=0;
 +  ts->wb_pre_commits=0;
    memcpy(ts->wb.addr.bytes,addr,20);
-   memcpy(ts->wb.buf,records,n*HOST_WB_REC);
+-  memcpy(ts->wb.buf,records,n*HOST_WB_REC);
 -  ts->wb.count=(int)n;
++  if(n==1)memcpy(ts->wb.buf,records,HOST_WB_REC);
++  else memcpy(ts->wb.buf,records,n*HOST_WB_REC);
 +  ts->wb_count=(int)n;
    return 1;
   }
   int ok=goWBApply(h->id,(uint8_t*)addr,(uint8_t*)records,n,0,0);
-@@ -176,27 +202,27 @@
+  if(ok!=1)h->failed=1;
+  return ok;
++}
++static int wb_apply(void *ctx,const uint8_t *addr,const uint8_t *records,size_t n){
++ H *h=ctx;
++ if(__builtin_expect(h->failed || h->is_static,0)){h->failed=1;return 0;}
++ HostThread *ts=h->ts;
++ if(__builtin_expect(ts->wb_count==0 && n==1,1)){
++  ts->wb_pre_commits=ts->commits;
++  ts->commits=0;
++  memcpy(ts->wb.addr.bytes,addr,20);
++  memcpy(ts->wb.buf,records,HOST_WB_REC);
++  ts->wb_count=1;
++  return 1;
++ }
++ return wb_apply_slow(h,ts,addr,records,n);
+ }
+ static void register_wb(struct evmc_vm *vm){
+  struct guillotine_wb_stats_v1 cfg={0};
+@@ -176,27 +238,27 @@
    return;
   }
   HostThread *ts=h->ts;
@@ -329,7 +460,7 @@
   }
   goState(h->id,q);
   if(q->wb_failed)h->failed=1;
-@@ -220,7 +246,7 @@
+@@ -220,7 +282,7 @@
  static bool destroy(H*h,const A*a,const A*b){ h->hint_state=0; invalidate_warm_hints(h->ts); Query q={.op=DESTROY,.a=*a,.b=*b}; query(h,&q);return q.n; }
  static void free_output(const Res*r){free((void*)r->output_data);}
  static void record_warm_entry(HostThread *ts,const A *a,size_t len,const uint8_t *code23,uint8_t state){
@@ -338,7 +469,7 @@
    if(memcmp(&ts->warm.addrs[i],a,sizeof(A))==0){
     if(state!=0){
      ts->warm.lens[i]=len;
-@@ -230,8 +256,8 @@
+@@ -230,150 +292,237 @@
     return;
    }
   }
@@ -349,11 +480,98 @@
    ts->warm.addrs[idx]=*a;
    ts->warm.lens[idx]=len;
    ts->warm.states[idx]=state;
-@@ -241,12 +267,14 @@
- static Res run_direct_exec(H *h,int32_t depth,int64_t gas,const uint8_t *input_data,size_t input_size,uint8_t *child_code,size_t child_code_len,int child_code_heap,int child_code_pinned,int has_code_hash,W code_hash,A fetch_addr,uint8_t direct_static,A direct_sender,A direct_recipient,A direct_code_addr,W direct_value,size_t saved_code_used){
+   if(state==2 && code23)memcpy(ts->warm.code23[idx],code23,23);
+  }
+ }
+-static Res run_direct_exec(H *h,int32_t depth,int64_t gas,const uint8_t *input_data,size_t input_size,uint8_t *child_code,size_t child_code_len,int child_code_heap,int child_code_pinned,int has_code_hash,W code_hash,A fetch_addr,uint8_t direct_static,A direct_sender,A direct_recipient,A direct_code_addr,W direct_value,size_t saved_code_used){
++static __attribute__((noinline)) Res retry_direct_hashed_miss(H *h,H *ch,HostThread *ts,guillotine_execute_into_hashed_v1 fn,const Msg *cmsg,size_t child_code_len,const W *code_hash,const A *fetch_addr,size_t saved_code_used){
++ uint8_t *buf=NULL;
++ int buf_heap=0;
++ if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
++ if(ts->code_buf && saved_code_used+child_code_len<=HOST_CODE_BUF_CAP){
++  buf=ts->code_buf+saved_code_used;
++  ts->code_used=saved_code_used+child_code_len;
++ } else {
++  buf=(uint8_t*)malloc(child_code_len);
++  buf_heap=1;
++ }
++ Res cres;
++ if(!buf){
++  ch->failed=1;
++  return (Res){.status_code=-1};
++ }
++ size_t got=copy_code(h,fetch_addr,0,buf,child_code_len);
++ if(h->failed || got!=child_code_len){
++  ch->failed=1;
++  cres=(Res){.status_code=-1};
++ } else {
++  uint8_t miss=0;
++  cres=fn(ts->vm,&callbacks,ch,h->rev,cmsg,buf,child_code_len,code_hash,h->call_out,HOST_INLINE_OUT,&miss);
++#ifdef GUILLOTINE_HASH_AUDIT
++  if(!miss && cres.status_code==EVMC_SUCCESS)
++   fputs("hashed cold retry succeeded\n",stderr);
++#endif
++ }
++ if(buf_heap)free(buf);
++ else ts->code_used=saved_code_used;
++ return cres;
++}
++static __attribute__((noinline)) Res finish_direct_non_success(H *h,H *ch,HostThread *ts,Res cres,int64_t gas,int saved_warm){
++ if(ch->failed){
++  ts->wb_count=0;
++  ts->wb_pre_commits=0;
++  ts->commits=0;
++  ts->log_count=0;
++  ts->log_data_used=0;
++  ts->warm_count=saved_warm;
++  h->failed=1;
++  if(cres.release)cres.release(&cres);
++  return (Res){.status_code=-1};
++ }
++ if(cres.status_code<0 || cres.status_code>17 || cres.status_code==15 || cres.status_code==16 ||
++    (cres.output_size!=0 && cres.output_data==NULL) ||
++    cres.gas_left<0 || cres.gas_left>gas ||
++    (cres.status_code!=0 && cres.gas_refund!=0) ||
++    (cres.status_code!=0 && cres.status_code!=2 && (cres.gas_left!=0 || cres.output_size!=0))){
++  ts->wb_count=0;
++  ts->wb_pre_commits=0;
++  ts->commits=0;
++  ts->log_count=0;
++  ts->log_data_used=0;
++  ts->warm_count=saved_warm;
++  h->failed=1;
++  if(cres.release)cres.release(&cres);
++  goDirectInvalid(h->id,(int)cres.status_code,cres.gas_left);
++  return (Res){.status_code=-1};
++ }
++ int inner_commits=ts->wb_pre_commits+ts->commits;
++ ts->wb_count=0;
++ ts->wb_pre_commits=0;
++ ts->commits=0;
++ ts->log_count=0;
++ ts->log_data_used=0;
++ ts->warm_count=saved_warm;
++ if(!goDirectRevert(h->id,inner_commits)){
++  h->failed=1;
++  if(cres.release)cres.release(&cres);
++  return (Res){.status_code=-1};
++ }
++ if(cres.status_code!=EVMC_REVERT){
++  if(cres.release)cres.release(&cres);
++  cres=(Res){.status_code=EVMC_FAILURE,.gas_left=0,.gas_refund=0};
++ }
++ return cres;
++}
++static Res run_direct_exec_fc(H *h,const guillotine_fast_call_req_v1 *req,const FastCallCtx *fc,size_t saved_code_used){
   HostThread *ts=h->ts;
-  if(!child_code_heap && !child_code_pinned && child_code!=NULL)ts->code_used=saved_code_used+child_code_len;
+- if(!child_code_heap && !child_code_pinned && child_code!=NULL)ts->code_used=saved_code_used+child_code_len;
 - int saved_warm=ts->warm.count;
++ uint8_t dflags=fc->direct_flags;
++ size_t child_code_len=fc->direct_code_len;
++ uint8_t *child_code=(dflags & DIRECT_FLAG_OMIT_CODE) ? NULL : fc->code_dst;
++ if(__builtin_expect(!(dflags & (DIRECT_FLAG_CODE_HEAP|DIRECT_FLAG_CODE_PIN|DIRECT_FLAG_OMIT_CODE)) && child_code!=NULL,0)){
++  ts->code_used=saved_code_used+child_code_len;
++ }
 + int saved_warm=ts->warm_count;
 + uint8_t call_out_buf[HOST_INLINE_OUT];
   H ch;
@@ -365,67 +583,163 @@
   ch.rev=h->rev;
   ch.failed=0;
   ch.allow_direct=1;
-@@ -315,12 +343,12 @@
-  if(child_code_heap)free(child_code);
-  else if(!child_code_pinned && child_code!=NULL)ts->code_used=saved_code_used;
-  if(ch.failed){
+  ch.allow_logs=h->allow_logs;
+- ch.is_static=direct_static!=0;
++ ch.is_static=(dflags & DIRECT_FLAG_STATIC)!=0;
+  ch.hint_state=0;
+- Msg cmsg={
+-  .kind=EVMC_CALL,
+-  .flags=direct_static ? EVMC_STATIC : 0,
+-  .depth=depth,
+-  .gas=gas,
+-  .recipient=direct_recipient,
+-  .sender=direct_sender,
+-  .input_data=input_data,
+-  .input_size=input_size,
+-  .value=direct_value,
+-  .create2_salt=(W){0},
+-  .code_address=direct_code_addr,
+-  .code=NULL,
+-  .code_size=0,
+- };
++ int64_t gas=(int64_t)req->forwarded_gas;
++ Msg cmsg;
++ cmsg.kind=EVMC_CALL;
++ cmsg.flags=(dflags & DIRECT_FLAG_STATIC) ? EVMC_STATIC : 0;
++ cmsg.depth=req->depth;
++ cmsg.gas=gas;
++ cmsg.sender=fc->direct_sender;
++ if(__builtin_expect((dflags & DIRECT_FLAG_CALL_ZERO)!=0,1)){
++  cmsg.recipient=req->code_address;
++  cmsg.code_address=req->code_address;
++  memset(&cmsg.value,0,sizeof(W));
++ } else {
++  cmsg.recipient=fc->direct_recipient;
++  cmsg.code_address=fc->direct_code_addr;
++  if(dflags & DIRECT_FLAG_VAL_ZERO)memset(&cmsg.value,0,sizeof(W));
++  else cmsg.value=fc->direct_value;
++ }
++ cmsg.input_data=req->input_data;
++ cmsg.input_size=req->input_size;
++ memset(&cmsg.create2_salt,0,sizeof(W));
++ cmsg.code=NULL;
++ cmsg.code_size=0;
+  Res cres;
+- if(exec_into_hashed && has_code_hash){
++ guillotine_execute_into_hashed_v1 fn=ts->exec_into_hashed;
++ if(__builtin_expect(fn!=NULL && (dflags & DIRECT_FLAG_HAS_HASH)!=0,1)){
+   uint8_t miss=0;
+-  cres=exec_into_hashed(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len,&code_hash,h->call_out,HOST_INLINE_OUT,&miss);
++  cres=fn(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len,&fc->direct_code_hash,h->call_out,HOST_INLINE_OUT,&miss);
+ #ifdef GUILLOTINE_HASH_AUDIT
+   if(!child_code && child_code_len>0 && !miss && cres.status_code==EVMC_SUCCESS)
+    fputs("hashed omitted-code hit\n",stderr);
+ #endif
+   if(__builtin_expect(miss!=0 && child_code==NULL && child_code_len>0,0)){
+-   uint8_t *buf=NULL;
+-   int buf_heap=0;
+-   if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
+-   if(ts->code_buf && saved_code_used+child_code_len<=HOST_CODE_BUF_CAP){
+-    buf=ts->code_buf+saved_code_used;
+-    ts->code_used=saved_code_used+child_code_len;
+-   } else {
+-    buf=(uint8_t*)malloc(child_code_len);
+-    buf_heap=1;
+-   }
+-   if(!buf){
+-    ch.failed=1;
+-    cres=(Res){.status_code=-1};
+-   } else {
+-    size_t got=copy_code(h,&fetch_addr,0,buf,child_code_len);
+-    if(h->failed || got!=child_code_len){
+-     ch.failed=1;
+-     cres=(Res){.status_code=-1};
+-    } else {
+-     miss=0;
+-     cres=exec_into_hashed(ts->vm,&callbacks,&ch,h->rev,&cmsg,buf,child_code_len,&code_hash,h->call_out,HOST_INLINE_OUT,&miss);
+-    }
+-#ifdef GUILLOTINE_HASH_AUDIT
+-    if(!miss && cres.status_code==EVMC_SUCCESS)
+-     fputs("hashed cold retry succeeded\n",stderr);
+-#endif
+-    if(buf_heap)free(buf);
+-    else ts->code_used=saved_code_used;
+-   }
++   const A *fetch_addr=(dflags & DIRECT_FLAG_CALL_ZERO) ? &req->code_address : &fc->direct_fetch_addr;
++   cres=retry_direct_hashed_miss(h,&ch,ts,fn,&cmsg,child_code_len,&fc->direct_code_hash,fetch_addr,saved_code_used);
+   }
+  } else {
+   cres=exec_into
+    ? exec_into(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len,h->call_out,HOST_INLINE_OUT)
+    : ts->vm->execute(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len);
+  }
+- if(child_code_heap)free(child_code);
+- else if(!child_code_pinned && child_code!=NULL)ts->code_used=saved_code_used;
+- if(ch.failed){
 -  ts->wb.count=0;
 -  ts->wb.pre_commits=0;
-+  ts->wb_count=0;
-+  ts->wb_pre_commits=0;
-   ts->commits=0;
+-  ts->commits=0;
 -  ts->logs.count=0;
 -  ts->logs.data_used=0;
 -  ts->warm.count=saved_warm;
-+  ts->log_count=0;
-+  ts->log_data_used=0;
-+  ts->warm_count=saved_warm;
-   h->failed=1;
-   if(cres.release)cres.release(&cres);
-   return (Res){.status_code=-1};
-@@ -330,12 +358,12 @@
-     cres.gas_left<0 || cres.gas_left>gas ||
-     (cres.status_code!=0 && cres.gas_refund!=0) ||
-     (cres.status_code!=0 && cres.status_code!=2 && (cres.gas_left!=0 || cres.output_size!=0))){
+-  h->failed=1;
+-  if(cres.release)cres.release(&cres);
+-  return (Res){.status_code=-1};
+- }
+- if(cres.status_code<0 || cres.status_code>17 || cres.status_code==15 || cres.status_code==16 ||
+-    (cres.output_size!=0 && cres.output_data==NULL) ||
+-    cres.gas_left<0 || cres.gas_left>gas ||
+-    (cres.status_code!=0 && cres.gas_refund!=0) ||
+-    (cres.status_code!=0 && cres.status_code!=2 && (cres.gas_left!=0 || cres.output_size!=0))){
 -  ts->wb.count=0;
 -  ts->wb.pre_commits=0;
-+  ts->wb_count=0;
-+  ts->wb_pre_commits=0;
-   ts->commits=0;
+-  ts->commits=0;
 -  ts->logs.count=0;
 -  ts->logs.data_used=0;
 -  ts->warm.count=saved_warm;
-+  ts->log_count=0;
-+  ts->log_data_used=0;
-+  ts->warm_count=saved_warm;
-   h->failed=1;
-   if(cres.release)cres.release(&cres);
-   goDirectInvalid(h->id,(int)cres.status_code,cres.gas_left);
-@@ -345,13 +373,13 @@
+-  h->failed=1;
+-  if(cres.release)cres.release(&cres);
+-  goDirectInvalid(h->id,(int)cres.status_code,cres.gas_left);
+-  return (Res){.status_code=-1};
+- }
+- if(cres.status_code==EVMC_SUCCESS){
++ if(__builtin_expect((dflags & DIRECT_FLAG_CODE_HEAP)!=0,0))free(child_code);
++ else if(__builtin_expect(!(dflags & (DIRECT_FLAG_CODE_PIN|DIRECT_FLAG_OMIT_CODE)) && child_code!=NULL,0))ts->code_used=saved_code_used;
++ if(__builtin_expect(
++     (cres.status_code | ch.failed)==0 &&
++     cres.gas_left>=0 && cres.gas_left<=gas &&
++     (cres.output_size==0 || cres.output_data!=NULL),1)){
    ts->commits++;
    return cres;
   }
 - int inner_commits=ts->wb.pre_commits+ts->commits;
 - ts->wb.count=0;
 - ts->wb.pre_commits=0;
-+ int inner_commits=ts->wb_pre_commits+ts->commits;
-+ ts->wb_count=0;
-+ ts->wb_pre_commits=0;
-  ts->commits=0;
+- ts->commits=0;
 - ts->logs.count=0;
 - ts->logs.data_used=0;
 - ts->warm.count=saved_warm;
-+ ts->log_count=0;
-+ ts->log_data_used=0;
-+ ts->warm_count=saved_warm;
-  if(!goDirectRevert(h->id,inner_commits)){
-   h->failed=1;
-   if(cres.release)cres.release(&cres);
-@@ -368,12 +396,14 @@
+- if(!goDirectRevert(h->id,inner_commits)){
+-  h->failed=1;
+-  if(cres.release)cres.release(&cres);
+-  return (Res){.status_code=-1};
+- }
+- if(cres.status_code!=EVMC_REVERT){
+-  if(cres.release)cres.release(&cres);
+-  cres=(Res){.status_code=EVMC_FAILURE,.gas_left=0,.gas_refund=0};
+- }
+- return cres;
++ return finish_direct_non_success(h,&ch,ts,cres,gas,saved_warm);
  }
- static Res run_direct_create(H *h,const Msg *m,Query *q){
+ static Res run_direct_child(H *h,int32_t depth,int64_t gas,const uint8_t *input_data,size_t input_size,Query *q,size_t saved_code_used){
+- return run_direct_exec(h,depth,gas,input_data,input_size,q->code_dst,q->direct_code_len,q->code_heap,q->code_pinned,q->direct_has_hash,q->direct_code_hash,q->direct_fetch_addr,q->direct_static,q->direct_sender,q->direct_recipient,q->direct_code_addr,q->direct_value,saved_code_used);
+-}
+-static Res run_direct_create(H *h,const Msg *m,Query *q){
   HostThread *ts=h->ts;
 - int saved_warm=ts->warm.count;
++ uint8_t *child_code=q->code_dst;
++ size_t child_code_len=q->direct_code_len;
++ if(!q->code_heap && !q->code_pinned && child_code!=NULL)ts->code_used=saved_code_used+child_code_len;
 + int saved_warm=ts->warm_count;
 + uint8_t call_out_buf[HOST_INLINE_OUT];
   H ch;
@@ -434,10 +748,69 @@
   ch.tx_loaded=h->tx_loaded;
   ch.ts=ts;
 + ch.call_out=call_out_buf;
++ ch.rev=h->rev;
++ ch.failed=0;
++ ch.allow_direct=1;
++ ch.allow_logs=h->allow_logs;
++ ch.is_static=q->direct_static!=0;
++ ch.hint_state=0;
++ Msg cmsg={
++  .kind=EVMC_CALL,
++  .flags=q->direct_static ? EVMC_STATIC : 0,
++  .depth=depth,
++  .gas=gas,
++  .recipient=q->direct_recipient,
++  .sender=q->direct_sender,
++  .input_data=input_data,
++  .input_size=input_size,
++  .value=q->direct_value,
++  .create2_salt=(W){0},
++  .code_address=q->direct_code_addr,
++  .code=NULL,
++  .code_size=0,
++ };
++ Res cres;
++ guillotine_execute_into_hashed_v1 fn=ts->exec_into_hashed;
++ if(fn && q->direct_has_hash){
++  uint8_t miss=0;
++  cres=fn(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len,&q->direct_code_hash,h->call_out,HOST_INLINE_OUT,&miss);
++#ifdef GUILLOTINE_HASH_AUDIT
++  if(!child_code && child_code_len>0 && !miss && cres.status_code==EVMC_SUCCESS)
++   fputs("hashed omitted-code hit\n",stderr);
++#endif
++  if(__builtin_expect(miss!=0 && child_code==NULL && child_code_len>0,0)){
++   cres=retry_direct_hashed_miss(h,&ch,ts,fn,&cmsg,child_code_len,&q->direct_code_hash,&q->direct_fetch_addr,saved_code_used);
++  }
++ } else {
++  cres=exec_into
++   ? exec_into(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len,h->call_out,HOST_INLINE_OUT)
++   : ts->vm->execute(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len);
++ }
++ if(q->code_heap)free(child_code);
++ else if(!q->code_pinned && child_code!=NULL)ts->code_used=saved_code_used;
++ if(__builtin_expect(
++     (cres.status_code | ch.failed)==0 &&
++     cres.gas_left>=0 && cres.gas_left<=gas &&
++     (cres.output_size==0 || cres.output_data!=NULL),1)){
++  ts->commits++;
++  return cres;
++ }
++ return finish_direct_non_success(h,&ch,ts,cres,gas,saved_warm);
++}
++static Res run_direct_create(H *h,const Msg *m,Query *q){
++ HostThread *ts=h->ts;
++ int saved_warm=ts->warm_count;
++ uint8_t call_out_buf[HOST_INLINE_OUT];
++ H ch;
++ ch.id=h->id;
++ ch.tx=h->tx;
++ ch.tx_loaded=h->tx_loaded;
++ ch.ts=ts;
++ ch.call_out=call_out_buf;
   ch.rev=h->rev;
   ch.failed=0;
   ch.allow_direct=1;
-@@ -399,12 +429,12 @@
+@@ -399,12 +548,12 @@
    ? exec_into(ts->vm,&callbacks,&ch,h->rev,&cmsg,m->input_data,m->input_size,h->call_out,HOST_INLINE_OUT)
    : ts->vm->execute(ts->vm,&callbacks,&ch,h->rev,&cmsg,m->input_data,m->input_size);
   if(ch.failed){
@@ -455,7 +828,7 @@
    invalidate_warm_hints(ts);
    h->failed=1;
    if(cres.release)cres.release(&cres);
-@@ -415,12 +445,12 @@
+@@ -415,12 +564,12 @@
      cres.gas_left<0 || cres.gas_left>m->gas ||
      (cres.status_code!=0 && cres.gas_refund!=0) ||
      (cres.status_code!=0 && cres.status_code!=2 && (cres.gas_left!=0 || cres.output_size!=0))){
@@ -473,7 +846,7 @@
    invalidate_warm_hints(ts);
    h->failed=1;
    if(cres.release)cres.release(&cres);
-@@ -433,27 +463,27 @@
+@@ -433,27 +582,27 @@
       !(cres.output_size>=1u && cres.output_data[0]==0xef) &&
       dep_gas<=(uint64_t)cres.gas_left){
     cres.gas_left-=(int64_t)dep_gas;
@@ -509,7 +882,7 @@
     if(pc>0)ts->commits=0;
     int ok=goDirectCreateCommit(h->id,waddr,wdata,wc,pre,pc,(uint8_t*)cres.output_data,cres.output_size);
     invalidate_warm_hints(ts);
-@@ -470,13 +500,13 @@
+@@ -470,13 +619,13 @@
    }
    cres.status_code=EVMC_FAILURE;
   }
@@ -529,16 +902,16 @@
   invalidate_warm_hints(ts);
   if(!goDirectRevert(h->id,inner_commits)){
    h->failed=1;
-@@ -496,7 +526,7 @@
+@@ -496,7 +645,7 @@
   int try_direct = h->allow_direct &&
                    (m->kind==EVMC_CALL || m->kind==EVMC_DELEGATECALL || m->kind==EVMC_CALLCODE ||
                     (is_create && !h->is_static && m->input_size>0 && m->input_data!=NULL)) &&
 -                  (tls_stack.on_deep || !needs_deep_stack(m->depth));
-+                  (tls_host.on_deep || !needs_deep_stack(m->depth));
++                  !needs_deep_stack_fast(h->ts,m->depth);
   Query q={.op=CALL,.msg=m,.call_out=h->call_out,.call_out_cap=HOST_INLINE_OUT,.has_hashed_exec=(exec_into_hashed!=NULL)};
   HostThread *ts=h->ts;
   size_t saved_code_used=0;
-@@ -553,19 +583,19 @@
+@@ -553,19 +702,19 @@
   }
   if(h->allow_logs && n<=HOST_LOG_DATA_CAP){
    HostThread *ts=h->ts;
@@ -563,7 +936,7 @@
    }
    return;
   }
-@@ -577,7 +607,7 @@
+@@ -577,7 +726,7 @@
   if(h->failed)return 0;
   HostThread *ts=h->ts;
   if(h->allow_direct){
@@ -572,7 +945,7 @@
     if(memcmp(&ts->warm.addrs[i],a,sizeof(A))==0){
      if(ts->warm.states[i]!=0){
       h->hint_addr=*a;
-@@ -602,8 +632,8 @@
+@@ -602,8 +751,8 @@
    } else {
     h->hint_state=0;
    }
@@ -583,24 +956,171 @@
     ts->warm.addrs[idx]=*a;
     ts->warm.lens[idx]=q.hint_len;
     ts->warm.states[idx]=q.hint_state;
-@@ -671,7 +701,7 @@
-  }
+@@ -617,162 +766,168 @@
+ static int slot(H*h,const A*a,const W*k){ Query q={.op=SLOT,.a=*a,.k=*k}; query(h,&q);return q.n; }
+ static W tload(H*h,const A*a,const W*k){ Query q={.op=TLOAD,.a=*a,.k=*k}; query(h,&q);return q.v; }
+ static void tstore(H*h,const A*a,const W*k,const W*v){ Query q={.op=TSTORE,.a=*a,.k=*k,.v=*v}; query(h,&q); }
+-static Res fast_call(H *h,guillotine_fast_call_req_v1 *req){
++static __attribute__((noinline)) Res fast_call_no_direct(H *h,guillotine_fast_call_req_v1 *req){
++ uint64_t extra=0;
++ if(!warm(h,&req->code_address))extra=req->cold_surcharge;
+  if(h->failed)return (Res){.status_code=-1};
+- if(!h->allow_direct){
+-  uint64_t extra=0;
+-  if(!warm(h,&req->code_address))extra=req->cold_surcharge;
+-  if(h->failed)return (Res){.status_code=-1};
+-  A eff_code=req->code_address;
+-  uint32_t flags=req->flags;
+-  if(req->prague_delegation){
+-   if(size(h,&req->code_address)==23){
+-    uint8_t buf[23];
+-    if(copy_code(h,&req->code_address,0,buf,23)==23 && buf[0]==0xef && buf[1]==0x01 && buf[2]==0x00){
+-     A del;
+-     memcpy(del.bytes,buf+3,20);
+-     uint64_t dcost=warm(h,&del) ? req->warm_delegate_cost : req->cold_delegate_cost;
+-     extra=(extra > UINT64_MAX - dcost) ? UINT64_MAX : extra + dcost;
+-     if(memcmp(del.bytes,eff_code.bytes,20)!=0){
+-      flags|=2u;
+-      eff_code=del;
+-     }
++ A eff_code=req->code_address;
++ uint32_t flags=req->flags;
++ if(req->prague_delegation){
++  if(size(h,&req->code_address)==23){
++   uint8_t buf[23];
++   if(copy_code(h,&req->code_address,0,buf,23)==23 && buf[0]==0xef && buf[1]==0x01 && buf[2]==0x00){
++    A del;
++    memcpy(del.bytes,buf+3,20);
++    uint64_t dcost=warm(h,&del) ? req->warm_delegate_cost : req->cold_delegate_cost;
++    extra=(extra > UINT64_MAX - dcost) ? UINT64_MAX : extra + dcost;
++    if(memcmp(del.bytes,eff_code.bytes,20)!=0){
++     flags|=2u;
++     eff_code=del;
+     }
+    }
+-   if(h->failed)return (Res){.status_code=-1};
+-  }
+-  if(extra > req->available_gas){
+-   req->extra_gas=extra;
+-   req->oog=1;
+-   return (Res){.status_code=EVMC_OUT_OF_GAS};
+-  }
+-  uint64_t rem=req->available_gas - extra;
+-  uint64_t max_fwd=rem - rem/64;
+-  uint64_t fwd=req->requested_gas < max_fwd ? req->requested_gas : max_fwd;
++  }
++  if(h->failed)return (Res){.status_code=-1};
++ }
++ if(extra > req->available_gas){
+   req->extra_gas=extra;
+-  req->forwarded_gas=fwd;
+-  req->oog=0;
+-  Msg m={
+-   .kind=req->kind,
+-   .flags=flags,
+-   .depth=req->depth,
+-   .gas=(int64_t)fwd,
+-   .recipient=req->recipient,
+-   .sender=req->sender,
+-   .input_data=req->input_data,
+-   .input_size=req->input_size,
+-   .value=req->value,
+-   .create2_salt=(W){0},
+-   .code_address=eff_code,
+-   .code=NULL,
+-   .code_size=0,
+-  };
+-  return call(h,&m);
+- }
++  req->oog=1;
++  return (Res){.status_code=EVMC_OUT_OF_GAS};
++ }
++ uint64_t rem=req->available_gas - extra;
++ uint64_t max_fwd=rem - rem/64;
++ uint64_t fwd=req->requested_gas < max_fwd ? req->requested_gas : max_fwd;
++ req->extra_gas=extra;
++ req->forwarded_gas=fwd;
++ req->oog=0;
++ Msg m={
++  .kind=req->kind,
++  .flags=flags,
++  .depth=req->depth,
++  .gas=(int64_t)fwd,
++  .recipient=req->recipient,
++  .sender=req->sender,
++  .input_data=req->input_data,
++  .input_size=req->input_size,
++  .value=req->value,
++  .create2_salt=(W){0},
++  .code_address=eff_code,
++  .code=NULL,
++  .code_size=0,
++ };
++ return call(h,&m);
++}
++static __attribute__((noinline)) Res finish_fast_call_fallback(H *h,HostThread *ts,const guillotine_fast_call_req_v1 *req,FastCallCtx *fc,uint8_t known_warm){
++ if(!known_warm){
++  record_warm_entry(ts,&req->code_address,fc->hint_state ? fc->hint_len : 0,fc->hint_state==2 ? fc->hint_code23 : NULL,fc->hint_state);
++  if(fc->fc_flags & FC_FLAG_HAS_DELEGATE){
++   record_warm_entry(ts,&fc->fc_delegate_addr,0,NULL,0);
++  }
++ }
++ if(!(fc->fc_flags & FC_FLAG_EMPTY_OK))invalidate_warm_hints(ts);
++ if(fc->fc_flags & FC_FLAG_CALL_OUT_INLINE){
++  fc->result.output_data=h->call_out;
++  fc->result.release=NULL;
++ } else if(fc->result.output_data){
++  fc->result.release=free_output;
++ }
++ return fc->result;
++}
++static Res fast_call(H *h,guillotine_fast_call_req_v1 *req){
++ if(__builtin_expect(h->failed,0))return (Res){.status_code=-1};
++ if(__builtin_expect(!h->allow_direct,0))return fast_call_no_direct(h,req);
   HostThread *ts=h->ts;
   h->hint_state=0;
 - for(int i=0;i<ts->warm.count;i++){
-+ for(int i=0;i<ts->warm_count;i++){
++ int warm_idx=-1;
++ uint8_t known_warm=0;
++ int wc_warm=ts->warm_count;
++ for(int i=0;i<wc_warm;i++){
    if(memcmp(&ts->warm.addrs[i],&req->code_address,sizeof(A))==0){
++   warm_idx=i;
     if(ts->warm.states[i]==1 || !req->prague_delegation){
-     uint64_t rem=req->available_gas;
-@@ -701,33 +731,33 @@
+-    uint64_t rem=req->available_gas;
+-    uint64_t max_fwd=rem - rem/64;
+-    uint64_t fwd=req->requested_gas < max_fwd ? req->requested_gas : max_fwd;
+-    req->extra_gas=0;
+-    req->forwarded_gas=fwd;
+-    req->oog=0;
+-    Msg m={
+-     .kind=req->kind,
+-     .flags=req->flags,
+-     .depth=req->depth,
+-     .gas=(int64_t)fwd,
+-     .recipient=req->recipient,
+-     .sender=req->sender,
+-     .input_data=req->input_data,
+-     .input_size=req->input_size,
+-     .value=req->value,
+-     .create2_salt=(W){0},
+-     .code_address=req->code_address,
+-     .code=NULL,
+-     .code_size=0,
+-    };
+-    return call(h,&m);
++    known_warm=1;
+    }
+    break;
    }
   }
-  int try_direct=(req->kind==EVMC_CALL || req->kind==EVMC_DELEGATECALL || req->kind==EVMC_CALLCODE) &&
+- int try_direct=(req->kind==EVMC_CALL || req->kind==EVMC_DELEGATECALL || req->kind==EVMC_CALLCODE) &&
 -                (tls_stack.on_deep || !needs_deep_stack(req->depth));
-+                (tls_host.on_deep || !needs_deep_stack(req->depth));
++ int try_direct=((unsigned)req->kind<=(unsigned)EVMC_CALLCODE) && !needs_deep_stack_fast(ts,req->depth);
   FastCallCtx fc;
++ fc.wb_count=0;
   fc.pre_commits=0;
-  fc.wb_count=0;
+- fc.wb_count=0;
   fc.pending_commits=0;
   fc.log_count=0;
 - if(ts->wb.pre_commits>0){
@@ -608,54 +1128,145 @@
 -  ts->wb.pre_commits=0;
 - }
 - if(ts->wb.count>0){
-+ if(ts->wb_pre_commits>0){
-+  fc.pre_commits=ts->wb_pre_commits;
-+  ts->wb_pre_commits=0;
-+ }
-+ if(ts->wb_count>0){
-   fc.wb_addr=ts->wb.addr;
-   fc.wb_data=ts->wb.buf;
+-  fc.wb_addr=ts->wb.addr;
+-  fc.wb_data=ts->wb.buf;
 -  fc.wb_count=ts->wb.count;
 -  ts->wb.count=0;
-+  fc.wb_count=ts->wb_count;
-+  ts->wb_count=0;
-  }
-  if(ts->commits>0){
-   fc.pending_commits=ts->commits;
-   ts->commits=0;
-  }
+- }
+- if(ts->commits>0){
+-  fc.pending_commits=ts->commits;
+-  ts->commits=0;
+- }
 - if(ts->logs.count>0){
-+ if(ts->log_count>0){
-   fc.log_recs=ts->logs.recs;
+-  fc.log_recs=ts->logs.recs;
 -  fc.log_count=ts->logs.count;
 -  fc.log_data=ts->logs.data_used?ts->logs.data:NULL;
 -  fc.log_data_len=ts->logs.data_used;
 -  ts->logs.count=0;
 -  ts->logs.data_used=0;
-+  fc.log_count=ts->log_count;
-+  fc.log_data=ts->log_data_used?ts->logs.data:NULL;
-+  fc.log_data_len=ts->log_data_used;
-+  ts->log_count=0;
-+  ts->log_data_used=0;
++ if((ts->pending_lo | ts->pending_hi)!=0){
++  if(__builtin_expect(ts->wb_pre_commits>0,0)){
++   fc.pre_commits=ts->wb_pre_commits;
++   ts->wb_pre_commits=0;
++  }
++  if(ts->wb_count>0){
++   fc.wb_addr_ptr=ts->wb.addr.bytes;
++   fc.wb_data=ts->wb.buf;
++   fc.wb_count=ts->wb_count;
++   ts->wb_count=0;
++  }
++  if(__builtin_expect(ts->commits>0,0)){
++   fc.pending_commits=ts->commits;
++   ts->commits=0;
++  }
++  if(__builtin_expect(ts->log_count>0,0)){
++   fc.log_recs=ts->logs.recs;
++   fc.log_count=ts->log_count;
++   fc.log_data=ts->log_data_used?ts->logs.data:NULL;
++   fc.log_data_len=ts->log_data_used;
++   ts->log_count=0;
++   ts->log_data_used=0;
++  }
   }
   fc.try_direct=(uint8_t)try_direct;
++ fc.has_hashed_exec=(ts->exec_into_hashed!=NULL);
++ fc.fc_known_warm=known_warm;
   fc.direct_ready=0;
-@@ -796,13 +826,12 @@
+- fc.direct_static=0;
+- fc.code_heap=0;
+- fc.code_pinned=0;
+- fc.direct_has_hash=0;
+- fc.has_hashed_exec=(exec_into_hashed!=NULL);
++ fc.direct_flags=0;
+  fc.wb_failed=0;
+- fc.fc_has_delegate=0;
+- fc.fc_empty_ok=0;
++ fc.fc_flags=0;
+  fc.hint_state=0;
+  fc.call_out=h->call_out;
+  fc.call_out_cap=HOST_INLINE_OUT;
+- fc.call_out_inline=0;
+  fc.code_dst=NULL;
+  fc.code_cap=0;
+  size_t saved_code_used=0;
+- if(try_direct){
+-  if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
++ if(__builtin_expect(try_direct,1)){
++  if(__builtin_expect(!ts->code_buf,0))ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
+   saved_code_used=ts->code_used;
+-  if(ts->code_buf && ts->code_used<HOST_CODE_BUF_CAP){
+-   fc.code_dst=ts->code_buf+ts->code_used;
+-   fc.code_cap=HOST_CODE_BUF_CAP-ts->code_used;
++  if(__builtin_expect(ts->code_buf && saved_code_used<HOST_CODE_BUF_CAP,1)){
++   fc.code_dst=ts->code_buf+saved_code_used;
++   fc.code_cap=HOST_CODE_BUF_CAP-saved_code_used;
+   }
+  }
+  goFastCall(h->id,req,&fc);
+- if(fc.wb_failed)h->failed=1;
+- if(h->failed)return (Res){.status_code=-1};
+- if(req->oog)return (Res){.status_code=EVMC_OUT_OF_GAS};
+- record_warm_entry(ts,&req->code_address,fc.hint_len,fc.hint_state==2 ? fc.hint_code23 : NULL,fc.hint_state);
+- if(fc.fc_has_delegate){
+-  record_warm_entry(ts,&fc.fc_delegate_addr,0,NULL,0);
+- }
+- if(!fc.direct_ready){
+-  if(!fc.fc_empty_ok)invalidate_warm_hints(ts);
+-  if(fc.call_out_inline){
+-   fc.result.output_data=h->call_out;
+-   fc.result.release=NULL;
+-  } else if(fc.result.output_data){
+-   fc.result.release=free_output;
+-  }
+-  return fc.result;
+- }
+- return run_direct_exec(h,req->depth,(int64_t)req->forwarded_gas,req->input_data,req->input_size,fc.code_dst,fc.direct_code_len,fc.code_heap,fc.code_pinned,fc.direct_has_hash,fc.direct_code_hash,fc.direct_fetch_addr,fc.direct_static,fc.direct_sender,fc.direct_recipient,fc.direct_code_addr,fc.direct_value,saved_code_used);
++ if(__builtin_expect(fc.wb_failed || h->failed,0)){
++  h->failed=1;
++  return (Res){.status_code=-1};
++ }
++ if(__builtin_expect(req->oog,0))return (Res){.status_code=EVMC_OUT_OF_GAS};
++ if(__builtin_expect(!fc.direct_ready,0)){
++  return finish_fast_call_fallback(h,ts,req,&fc,known_warm);
++ }
++ if(!known_warm){
++  if(__builtin_expect(warm_idx>=0,0)){
++   if(fc.hint_state!=0){
++    ts->warm.lens[warm_idx]=fc.hint_len;
++    ts->warm.states[warm_idx]=fc.hint_state;
++    if(__builtin_expect(fc.hint_state==2,0))memcpy(ts->warm.code23[warm_idx],fc.hint_code23,23);
++   }
++  } else if(__builtin_expect(ts->warm_count<HOST_WARM_CACHE,1)){
++   int idx=ts->warm_count++;
++   ts->warm.addrs[idx]=req->code_address;
++   ts->warm.lens[idx]=fc.hint_state ? fc.hint_len : 0;
++   ts->warm.states[idx]=fc.hint_state;
++   if(__builtin_expect(fc.hint_state==2,0))memcpy(ts->warm.code23[idx],fc.hint_code23,23);
++  }
++  if(__builtin_expect((fc.fc_flags & FC_FLAG_HAS_DELEGATE)!=0,0)){
++   record_warm_entry(ts,&fc.fc_delegate_addr,0,NULL,0);
++  }
++ }
++ return run_direct_exec_fc(h,req,&fc,saved_code_used);
+ }
+ struct evmc_host_interface {
+  bool (*exists)(H*,const A*);
+@@ -796,13 +951,10 @@
  static pthread_once_t once=PTHREAD_ONCE_INIT;
  static int host_inited;
  static pthread_key_t key;
 -static _Thread_local HostThread *tls_ts;
  static struct evmc_vm *(*factory)(void);
  static int osaka_only;
- static int env_deep_depth=HOST_MAX_INLINE_DEPTH;
- static int deep_depth_override;
+-static int env_deep_depth=HOST_MAX_INLINE_DEPTH;
+-static int deep_depth_override;
  static void drop(void *p){
 - tls_ts=NULL;
 + tls_host.ts=NULL;
   HostThread *ts=p;
   if(!ts)return;
   if(ts->vm)ts->vm->destroy(ts->vm);
-@@ -833,10 +862,10 @@
+@@ -833,10 +985,10 @@
   if(!wb_bind||!wb_stats||!lib||!(factory=dlsym(lib,"evmc_create_guillotine"))||pthread_key_create(&key,drop))abort();
   __atomic_store_n(&host_inited,1,__ATOMIC_RELEASE);
  }
@@ -670,7 +1281,7 @@
    const char *jit=getenv("BENCH_JIT");
    if(!jit)jit="1";
    if(strcmp(jit,"0")&&strcmp(jit,"1"))abort();
-@@ -849,11 +878,244 @@
+@@ -849,11 +1001,253 @@
    ts=(HostThread*)calloc(1,sizeof(HostThread));
    if(!ts||pthread_setspecific(key,ts))abort();
    ts->vm=vm;
@@ -679,6 +1290,7 @@
 +  ts->exec_into_hashed=exec_into_hashed;
 +  ts->rev_min=osaka_only ? 14u : 12u;
 +  ts->rev_span=osaka_only ? 0u : 2u;
++  ts->on_deep=tls_host.on_deep;
 +  ts->root_ctx.tx=&ts->root_tx;
 +  ts->root_ctx.tx_loaded=&ts->root_tx_loaded;
 +  ts->root_ctx.ts=ts;
@@ -762,7 +1374,8 @@
 +   if(cur_used+wb_bytes<=HOST_INLINE_OUT){
 +    arg->wb_addr=ts->wb.addr;
 +    arg->wb_off=(uint16_t)cur_used;
-+    memcpy(arg->out+cur_used,ts->wb.buf,wb_bytes);
++    if(ts->wb_count==1)memcpy(arg->out+cur_used,ts->wb.buf,HOST_WB_REC);
++    else memcpy(arg->out+cur_used,ts->wb.buf,wb_bytes);
 +    arg->wb_count=(uint8_t)ts->wb_count;
 +    arg->pre_commits=ts->wb_pre_commits;
 +    arg->pending_commits=ts->commits;
@@ -864,15 +1477,22 @@
 + h->hint_state=0;
 + // Input and output buffers may point into Go memory only during this call.
 + ts->root_tx_loaded=0;
-+ Msg root_msg={0};
-+ Msg *msg=&root_msg;
-+ msg->gas=gas;
++ Msg root_msg;
++ root_msg.kind=EVMC_CALL;
++ root_msg.flags=0;
++ root_msg.depth=0;
++ root_msg.gas=gas;
 + A rcpt=arg->recipient;
-+ msg->recipient=rcpt;
-+ msg->code_address=rcpt;
-+ msg->sender=arg->sender;
-+ msg->input_data=in_ptr;
-+ msg->input_size=arg->input_len;
++ root_msg.recipient=rcpt;
++ root_msg.sender=arg->sender;
++ root_msg.input_data=in_ptr;
++ root_msg.input_size=arg->input_len;
++ memset(&root_msg.value,0,sizeof(W));
++ memset(&root_msg.create2_salt,0,sizeof(W));
++ root_msg.code_address=rcpt;
++ root_msg.code=NULL;
++ root_msg.code_size=0;
++ Msg *msg=&root_msg;
 + uint8_t *target_out=out_ptr;
 + size_t target_cap=arg->out_cap;
 + if(__builtin_expect(!target_out,0)){
@@ -918,7 +1538,7 @@
    root_tx=(Tx){
     .price=arg->tx.price,
     .origin=arg->tx.origin,
-@@ -877,141 +1139,163 @@
+@@ -877,154 +1271,174 @@
    root_tx.initcodes=NULL;
    root_tx.n=0;
   }
@@ -1154,35 +1774,54 @@
 
  // The Go entry point locks this foreign thread for its lifetime. All
  // jobs and results cross synchronized Go channels, never an async C pointer.
-@@ -1050,11 +1334,11 @@
+ extern void goDeepWorker(uintptr_t);
+-#define HOST_MIN_NATIVE_STACK (1536u*1024u)
+-#define HOST_STACK_HEADROOM (1024u*1024u)
+
+ void set_deep_depth_for_test(int d){
+  if(d<0||d>HOST_MAX_INLINE_DEPTH)abort();
+  __atomic_store_n(&deep_depth_override,d,__ATOMIC_RELEASE);
+ }
+
+-static void init_tls_stack(uintptr_t sp){
++static __attribute__((noinline)) void init_thread_stack(HostThread *ts,uintptr_t sp){
+  uintptr_t lo=0,hi=0;
+  size_t sz=0;
+ #if defined(__APPLE__)
+@@ -1049,32 +1463,19 @@
+   }
   }
  #endif
-  if(lo!=0 && hi>lo && sp>lo && sp<hi){
+- if(lo!=0 && hi>lo && sp>lo && sp<hi){
 -  tls_stack.lo=lo;
 -  tls_stack.hi=hi;
 -  tls_stack.state=1;
-+  tls_host.lo=lo;
-+  tls_host.hi=hi;
-+  tls_host.state=1;
++ if(lo!=0 && hi>lo && (hi-lo)>HOST_STACK_HEADROOM && sp>lo && sp<hi){
++  ts->stack_safe_lo=lo+HOST_STACK_HEADROOM;
++  ts->stack_safe_span=hi-ts->stack_safe_lo;
++  ts->stack_state=1;
   } else {
 -  tls_stack.state=-1;
-+  tls_host.state=-1;
-  }
- }
-
-@@ -1066,15 +1350,15 @@
-  if(depth<3)return 0;
-  volatile char probe=0;
-  uintptr_t sp=(uintptr_t)&probe;
+- }
+-}
+-
+-static int needs_deep_stack(int depth){
+- if(depth<=0)return 0;
+- int limit=__atomic_load_n(&deep_depth_override,__ATOMIC_ACQUIRE);
+- if(limit<=0)limit=env_deep_depth;
+- if(depth>=limit)return 1;
+- if(depth<3)return 0;
+- volatile char probe=0;
+- uintptr_t sp=(uintptr_t)&probe;
 - if(tls_stack.state==0)init_tls_stack(sp);
 - if(tls_stack.state!=1)return 1;
 - if(sp<=tls_stack.lo || sp>=tls_stack.hi)return 1;
 - if((sp-tls_stack.lo)<HOST_STACK_HEADROOM)return 1;
-+ if(tls_host.state==0)init_tls_stack(sp);
-+ if(tls_host.state!=1)return 1;
-+ if(sp<=tls_host.lo || sp>=tls_host.hi)return 1;
-+ if((sp-tls_host.lo)<HOST_STACK_HEADROOM)return 1;
-  return 0;
+- return 0;
++  ts->stack_safe_lo=0;
++  ts->stack_safe_span=0;
++  ts->stack_state=-1;
++ }
  }
 
  static void *deep(void *opaque){
@@ -1191,7 +1830,7 @@
   goDeepWorker((uintptr_t)opaque);
   return NULL;
  }
-@@ -1089,13 +1373,15 @@
+@@ -1089,13 +1490,15 @@
   if(pthread_attr_destroy(&attr))abort();
   return err;
  }
@@ -1208,7 +1847,7 @@
 +void execute_host_full(ExecArg *arg,uint8_t *code,uint8_t *input,W *hashes){
 + HostThread *ts=tls_host.ts;
 + if(__builtin_expect(!ts,0))ts=ensure_host_thread();
-+ if(__builtin_expect(arg->depth>0 && !tls_host.on_deep && needs_deep_stack(arg->depth),0)){
++ if(__builtin_expect(arg->depth>0 && needs_deep_stack_fast(ts,arg->depth),0)){
 +  arg->ret_flags=RET_FLAG_NEED_DEEP_STACK;
 +  return;
 + }

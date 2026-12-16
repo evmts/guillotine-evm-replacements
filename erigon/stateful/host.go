@@ -52,6 +52,83 @@ func init() {
 		st.poolSlot = int32(i) + 1
 		st.active = st.inlineActive[:0]
 	}
+	verifyFastCallABI()
+}
+
+func verifyFastCallABI() {
+	var cr C.guillotine_fast_call_req_v1
+	var gr FastCallCReq
+	if unsafe.Sizeof(gr) != C.sizeof_guillotine_fast_call_req_v1 {
+		panic("FastCallCReq size mismatch")
+	}
+	checkR := func(goOff, cOff uintptr, name string) {
+		if goOff != cOff {
+			panic("FastCallCReq offset mismatch: " + name)
+		}
+	}
+	checkR(unsafe.Offsetof(gr.Kind), unsafe.Offsetof(cr.kind), "kind")
+	checkR(unsafe.Offsetof(gr.Flags), unsafe.Offsetof(cr.flags), "flags")
+	checkR(unsafe.Offsetof(gr.Depth), unsafe.Offsetof(cr.depth), "depth")
+	checkR(unsafe.Offsetof(gr.PragueDelegation), unsafe.Offsetof(cr.prague_delegation), "prague_delegation")
+	checkR(unsafe.Offsetof(gr.AvailableGas), unsafe.Offsetof(cr.available_gas), "available_gas")
+	checkR(unsafe.Offsetof(gr.RequestedGas), unsafe.Offsetof(cr.requested_gas), "requested_gas")
+	checkR(unsafe.Offsetof(gr.ColdSurcharge), unsafe.Offsetof(cr.cold_surcharge), "cold_surcharge")
+	checkR(unsafe.Offsetof(gr.WarmDelegateCost), unsafe.Offsetof(cr.warm_delegate_cost), "warm_delegate_cost")
+	checkR(unsafe.Offsetof(gr.ColdDelegateCost), unsafe.Offsetof(cr.cold_delegate_cost), "cold_delegate_cost")
+	checkR(unsafe.Offsetof(gr.Recipient), unsafe.Offsetof(cr.recipient), "recipient")
+	checkR(unsafe.Offsetof(gr.Sender), unsafe.Offsetof(cr.sender), "sender")
+	checkR(unsafe.Offsetof(gr.CodeAddress), unsafe.Offsetof(cr.code_address), "code_address")
+	checkR(unsafe.Offsetof(gr.Value), unsafe.Offsetof(cr.value), "value")
+	checkR(unsafe.Offsetof(gr.InputData), unsafe.Offsetof(cr.input_data), "input_data")
+	checkR(unsafe.Offsetof(gr.InputSize), unsafe.Offsetof(cr.input_size), "input_size")
+	checkR(unsafe.Offsetof(gr.ExtraGas), unsafe.Offsetof(cr.extra_gas), "extra_gas")
+	checkR(unsafe.Offsetof(gr.ForwardedGas), unsafe.Offsetof(cr.forwarded_gas), "forwarded_gas")
+	checkR(unsafe.Offsetof(gr.OOG), unsafe.Offsetof(cr.oog), "oog")
+
+	var co C.FastCallCtx
+	var goOut FastCallCOut
+	if unsafe.Sizeof(goOut)+C.sizeof_Res != C.sizeof_FastCallCtx {
+		panic("FastCallCOut size mismatch")
+	}
+	checkO := func(goOff, cOff uintptr, name string) {
+		if goOff != cOff {
+			panic("FastCallCOut offset mismatch: " + name)
+		}
+	}
+	checkO(unsafe.Offsetof(goOut.WbAddrPtr), unsafe.Offsetof(co.wb_addr_ptr), "wb_addr_ptr")
+	checkO(unsafe.Offsetof(goOut.WbData), unsafe.Offsetof(co.wb_data), "wb_data")
+	checkO(unsafe.Offsetof(goOut.CodeDst), unsafe.Offsetof(co.code_dst), "code_dst")
+	checkO(unsafe.Offsetof(goOut.CodeCap), unsafe.Offsetof(co.code_cap), "code_cap")
+	checkO(unsafe.Offsetof(goOut.CallOut), unsafe.Offsetof(co.call_out), "call_out")
+	checkO(unsafe.Offsetof(goOut.CallOutCap), unsafe.Offsetof(co.call_out_cap), "call_out_cap")
+	checkO(unsafe.Offsetof(goOut.LogRecs), unsafe.Offsetof(co.log_recs), "log_recs")
+	checkO(unsafe.Offsetof(goOut.LogData), unsafe.Offsetof(co.log_data), "log_data")
+	checkO(unsafe.Offsetof(goOut.LogDataLen), unsafe.Offsetof(co.log_data_len), "log_data_len")
+	checkO(unsafe.Offsetof(goOut.WbCount), unsafe.Offsetof(co.wb_count), "wb_count")
+	checkO(unsafe.Offsetof(goOut.PreCommits), unsafe.Offsetof(co.pre_commits), "pre_commits")
+	checkO(unsafe.Offsetof(goOut.PendingCommits), unsafe.Offsetof(co.pending_commits), "pending_commits")
+	checkO(unsafe.Offsetof(goOut.LogCount), unsafe.Offsetof(co.log_count), "log_count")
+	checkO(unsafe.Offsetof(goOut.TryDirect), unsafe.Offsetof(co.try_direct), "try_direct")
+	checkO(unsafe.Offsetof(goOut.HasHashedExec), unsafe.Offsetof(co.has_hashed_exec), "has_hashed_exec")
+	checkO(unsafe.Offsetof(goOut.FcKnownWarm), unsafe.Offsetof(co.fc_known_warm), "fc_known_warm")
+	checkO(unsafe.Offsetof(goOut.DirectReady), unsafe.Offsetof(co.direct_ready), "direct_ready")
+	checkO(unsafe.Offsetof(goOut.DirectFlags), unsafe.Offsetof(co.direct_flags), "direct_flags")
+	checkO(unsafe.Offsetof(goOut.WbFailed), unsafe.Offsetof(co.wb_failed), "wb_failed")
+	checkO(unsafe.Offsetof(goOut.FcFlags), unsafe.Offsetof(co.fc_flags), "fc_flags")
+	checkO(unsafe.Offsetof(goOut.HintState), unsafe.Offsetof(co.hint_state), "hint_state")
+	checkO(unsafe.Offsetof(goOut.DirectCodeLen), unsafe.Offsetof(co.direct_code_len), "direct_code_len")
+	checkO(unsafe.Offsetof(goOut.HintLen), unsafe.Offsetof(co.hint_len), "hint_len")
+	checkO(unsafe.Offsetof(goOut.DirectCodeHash), unsafe.Offsetof(co.direct_code_hash), "direct_code_hash")
+	checkO(unsafe.Offsetof(goOut.DirectValue), unsafe.Offsetof(co.direct_value), "direct_value")
+	checkO(unsafe.Offsetof(goOut.DirectSender), unsafe.Offsetof(co.direct_sender), "direct_sender")
+	checkO(unsafe.Offsetof(goOut.DirectRecipient), unsafe.Offsetof(co.direct_recipient), "direct_recipient")
+	checkO(unsafe.Offsetof(goOut.DirectCodeAddr), unsafe.Offsetof(co.direct_code_addr), "direct_code_addr")
+	checkO(unsafe.Offsetof(goOut.DirectFetchAddr), unsafe.Offsetof(co.direct_fetch_addr), "direct_fetch_addr")
+	checkO(unsafe.Offsetof(goOut.FcDelegateAddr), unsafe.Offsetof(co.fc_delegate_addr), "fc_delegate_addr")
+	checkO(unsafe.Offsetof(goOut.HintCode23), unsafe.Offsetof(co.hint_code23), "hint_code23")
+	if unsafe.Sizeof(goOut) != unsafe.Offsetof(co.result) {
+		panic("FastCallCOut result offset mismatch")
+	}
 }
 
 func acquireHandle(st *HostStack) uintptr {
@@ -92,12 +169,9 @@ func acquireHandleSlow(st *HostStack) uintptr {
 }
 
 func lookupHandle(id uintptr) *HostStack {
-	if id != 0 && id&handleFallback == 0 {
-		if idx := id & handleMask; idx < hostStackPoolSlots {
-			want := ((uint64(id) >> handleBits) << slotGenShift) | slotInUse | slotActive
-			if atomic.LoadUint64(&hostStackPool[idx].state) == want {
-				return &hostStackPool[idx].stack
-			}
+	if idx := id & handleMask; idx < hostStackPoolSlots {
+		if atomic.LoadUint64(&hostStackPool[idx].state) == ((uint64(id)>>handleBits)<<slotGenShift)|slotInUse|slotActive {
+			return &hostStackPool[idx].stack
 		}
 	}
 	return lookupHandleSlow(id)
@@ -815,6 +889,81 @@ type directCreator interface {
 // allowing root execution without per-call interface type assertions.
 type RootHost = fullHost
 
+const (
+	DirectFlagStatic   uint8 = C.DIRECT_FLAG_STATIC
+	DirectFlagCallZero uint8 = C.DIRECT_FLAG_CALL_ZERO
+	DirectFlagValZero  uint8 = C.DIRECT_FLAG_VAL_ZERO
+	DirectFlagHasHash  uint8 = C.DIRECT_FLAG_HAS_HASH
+	DirectFlagOmitCode uint8 = C.DIRECT_FLAG_OMIT_CODE
+	DirectFlagCodeHeap uint8 = C.DIRECT_FLAG_CODE_HEAP
+	DirectFlagCodePin  uint8 = C.DIRECT_FLAG_CODE_PIN
+
+	FcFlagHasDelegate   uint8 = C.FC_FLAG_HAS_DELEGATE
+	FcFlagEmptyOK       uint8 = C.FC_FLAG_EMPTY_OK
+	FcFlagCallOutInline uint8 = C.FC_FLAG_CALL_OUT_INLINE
+	FcFlagDelegated     uint8 = C.FC_FLAG_DELEGATED
+)
+
+// FastCallCReq mirrors C.guillotine_fast_call_req_v1 (192 bytes) for zero-copy Go access.
+type FastCallCReq struct {
+	Kind             int32
+	Flags            uint32
+	Depth            int32
+	PragueDelegation uint32
+	AvailableGas     uint64
+	RequestedGas     uint64
+	ColdSurcharge    uint64
+	WarmDelegateCost uint64
+	ColdDelegateCost uint64
+	Recipient        Address
+	Sender           Address
+	CodeAddress      Address
+	_                [4]byte
+	Value            Word
+	InputData        uintptr
+	InputSize        uintptr
+	ExtraGas         uint64
+	ForwardedGas     uint64
+	OOG              uint8
+	_                [7]byte
+}
+
+// FastCallCOut mirrors C.FastCallCtx (up to result) for zero-copy Go access.
+type FastCallCOut struct {
+	WbAddrPtr       uintptr
+	WbData          uintptr
+	CodeDst         uintptr
+	CodeCap         uintptr
+	CallOut         uintptr
+	CallOutCap      uintptr
+	LogRecs         uintptr
+	LogData         uintptr
+	LogDataLen      uintptr
+	WbCount         int32
+	PreCommits      int32
+	PendingCommits  int32
+	LogCount        int32
+	TryDirect       uint8
+	HasHashedExec   uint8
+	FcKnownWarm     uint8
+	DirectReady     uint8
+	DirectFlags     uint8
+	WbFailed        uint8
+	FcFlags         uint8
+	HintState       uint8
+	DirectCodeLen   uintptr
+	HintLen         uintptr
+	DirectCodeHash  Word
+	DirectValue     Word
+	DirectSender    Address
+	DirectRecipient Address
+	DirectCodeAddr  Address
+	DirectFetchAddr Address
+	FcDelegateAddr  Address
+	HintCode23      [23]byte
+	_               [5]byte
+}
+
 type fullHost interface {
 	Host
 	writer
@@ -827,6 +976,10 @@ type fullHost interface {
 	logBatcher
 	PublishAndPrepareFastCall(wbAddr Address, wbRecords []Change, req *FastCallReq, prep *FastCallPrep) (code []byte, wbOK bool)
 	PublishAndReadSlot(wbAddr Address, wbRecords []Change, addr Address, key Word) (orig, cur Word, warm, ok bool)
+	ReadSlotPtr(addr *Address, key *Word, origOut, curOut *Word) int32
+	PublishPtr(addr *Address, changes []Change) bool
+	PublishAndReadSlotPtr(wbAddr *Address, wbRecords []Change, addr *Address, key *Word, origOut, curOut *Word) int32
+	PublishAndPrepareFastCallDirect(wbAddr *Address, wbData *Change, wbCount int32, req *FastCallCReq, out *FastCallCOut) (code []byte, wbOK bool)
 }
 
 type directCaller interface {
@@ -1019,172 +1172,276 @@ func (st *HostStack) guardFastCallPanic(x any, fc *C.FastCallCtx, prevBorrow uin
 			fc.wb_failed = 1
 		}
 		fc.result = C.Res{status_code: -1}
-		fc.call_out_inline = 0
+		fc.fc_flags &^= C.FC_FLAG_CALL_OUT_INLINE
 		fc.direct_ready = 0
 	}
 }
 
-//export goFastCall
-func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCallCtx) {
-	stack := lookupHandle(uintptr(id))
-	prevBorrow := stack.borrowDepth
-	stack.wbPhase = false
-	done := false
-	defer func() {
-		if !done {
-			stack.guardFastCallPanic(recover(), fc, prevBorrow)
-		}
-	}()
+//go:noinline
+func (stack *HostStack) fastCallAbortOrNil(req *C.guillotine_fast_call_req_v1, fc *C.FastCallCtx) {
 	if stack.fault != nil {
 		fc.result = C.Res{status_code: -1}
-		fc.call_out_inline = 0
+		fc.fc_flags &^= C.FC_FLAG_CALL_OUT_INLINE
 		fc.direct_ready = 0
-		done = true
 		return
 	}
-	if req == nil {
-		panic("nil fast call request")
+	panic("nil fast call request")
+}
+
+//go:noinline
+func failFastCallWB(fc *C.FastCallCtx) {
+	fc.wb_failed = 1
+	fc.result = C.Res{status_code: -1}
+}
+
+//go:noinline
+func (stack *HostStack) finishFastCallCode(fc *C.FastCallCtx, directCode []byte) {
+	n := len(directCode)
+	if n > 256 {
+		p := unsafe.SliceData(directCode)
+		stack.pinner.Pin(p)
+		stack.pinned = true
+		fc.code_dst = (*C.uint8_t)(unsafe.Pointer(p))
+		fc.direct_flags |= C.DIRECT_FLAG_CODE_PIN
+		return
 	}
+	var dst *C.uint8_t
+	if n <= int(fc.code_cap) && fc.code_dst != nil {
+		dst = fc.code_dst
+	} else {
+		p := C.malloc(C.size_t(n))
+		if p == nil {
+			panic("EVMC direct code allocation failed")
+		}
+		dst = (*C.uint8_t)(p)
+		fc.code_dst = dst
+		fc.direct_flags |= C.DIRECT_FLAG_CODE_HEAP
+	}
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), n), directCode)
+}
+
+//go:noinline
+func (stack *HostStack) finishFastCallNonDirect(fh fullHost, ext *hostExtras, req *C.guillotine_fast_call_req_v1, fc *C.FastCallCtx, prevBorrow uint16) {
+	fc.result = C.Res{}
+	if fc.fc_flags&C.FC_FLAG_EMPTY_OK != 0 {
+		fc.result.gas_left = C.int64_t(req.forwarded_gas)
+		return
+	}
+	effCode := *(*Address)(unsafe.Pointer(&fc.direct_code_addr))
+	delegated := fc.fc_flags&C.FC_FLAG_DELEGATED != 0
+	canBorrowCall := req.kind == C.EVMC_CALL || req.kind == C.EVMC_DELEGATECALL || req.kind == C.EVMC_CALLCODE
+	if canBorrowCall && len(stack.active) <= 0xffff {
+		stack.borrowDepth = uint16(len(stack.active))
+	} else {
+		stack.borrowDepth = 0
+	}
+	var input []byte
+	if req.input_size == 0 {
+		input = emptyBytes
+	} else if canBorrowCall && (fh != nil && fh.AllowsBorrowedInput() || fh == nil && ext.ib != nil && ext.ib.AllowsBorrowedInput()) {
+		input = borrowCBytes(req.input_data, req.input_size)
+	} else {
+		input = copyCBytes(req.input_data, req.input_size)
+	}
+	var h Host
+	if fh != nil {
+		h = fh
+	} else {
+		h = ext.h
+	}
+	r := h.Call(Message{
+		From:        address(req.sender),
+		To:          address(req.recipient),
+		CodeAddress: effCode,
+		Value:       word(req.value),
+		Gas:         uint64(req.forwarded_gas),
+		Kind:        int(req.kind),
+		Depth:       int(req.depth),
+		Static:      req.flags&1 != 0,
+		Delegated:   delegated,
+		Input:       input,
+	})
+	if n := len(stack.active); n > 0 && n <= 0xffff && stack.borrowOwner == uint16(n) {
+		stack.borrowOwner = 0
+	}
+	stack.borrowDepth = prevBorrow
+	if stack.fault != nil {
+		fc.result = C.Res{status_code: -1}
+		fc.fc_flags &^= C.FC_FLAG_CALL_OUT_INLINE
+		fc.direct_ready = 0
+		return
+	}
+	fc.result.status_code = C.enum_evmc_status_code(r.Status)
+	fc.result.gas_left = C.int64_t(r.Left)
+	fc.result.gas_refund = C.int64_t(r.Refund)
+	fc.result.create_address = a(r.Created)
+	if n := len(r.Output); n > 0 {
+		fc.result.output_size = C.size_t(n)
+		if n <= int(fc.call_out_cap) && fc.call_out != nil {
+			copy(unsafe.Slice((*byte)(unsafe.Pointer(fc.call_out)), n), r.Output)
+			fc.fc_flags |= C.FC_FLAG_CALL_OUT_INLINE
+		} else {
+			fc.result.output_data = (*C.uint8_t)(C.CBytes(r.Output))
+		}
+	}
+}
+
+//go:noinline
+func (stack *HostStack) fillFastCallFromDirectPrep(fc *C.FastCallCtx, dp *DirectCallPrep) {
+	n := len(dp.Code)
+	var dflags uint8
+	if dp.Static {
+		dflags |= DirectFlagStatic
+	}
+	if dp.HasCodeHash {
+		fc.direct_code_hash = w(dp.CodeHash)
+		fc.direct_fetch_addr = a(dp.FetchCodeAddr)
+		dflags |= DirectFlagHasHash
+	}
+	fc.direct_code_len = C.size_t(n)
+	fc.direct_sender = a(dp.Sender)
+	fc.direct_recipient = a(dp.Recipient)
+	fc.direct_code_addr = a(dp.CodeAddress)
+	fc.direct_value = w(dp.Value)
+	if n > 256 && fc.has_hashed_exec != 0 && dp.HasCodeHash && dp.AllowOmitCode {
+		fc.direct_flags = C.uint8_t(dflags | DirectFlagOmitCode)
+	} else {
+		fc.direct_flags = C.uint8_t(dflags)
+		stack.finishFastCallCode(fc, dp.Code)
+	}
+	fc.direct_ready = 1
+}
+
+//go:noinline
+func (stack *HostStack) goFastCallSlow(req *C.guillotine_fast_call_req_v1, fc *C.FastCallCtx, prevBorrow uint16) {
 	active := &stack.active[len(stack.active)-1]
 	fh := active.fh
-	prep := &stack.fcPrep
-	var directCode []byte
-	if fh != nil && fc.pre_commits == 0 && fc.pending_commits == 0 && fc.log_count == 0 {
-		var wbRecords []Change
-		var wbAddr Address
-		if fc.wb_count != 0 {
-			cnt := int(fc.wb_count)
-			if cnt <= 0 || cnt > C.HOST_WB_INLINE || fc.wb_data == nil || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
-				fc.wb_failed = 1
-				fc.result = C.Res{status_code: -1}
-				done = true
-				return
+	if fc.pre_commits != 0 {
+		if fh != nil {
+			fh.CommitDirect(int(fc.pre_commits))
+		} else {
+			dc := active.ext.dc
+			if dc == nil {
+				panic("unexpected direct commit")
 			}
-			wbAddr = address(fc.wb_addr)
-			wbRecords = unsafe.Slice((*Change)(unsafe.Pointer(fc.wb_data)), cnt)
+			dc.CommitDirect(int(fc.pre_commits))
 		}
-		fcReq := &stack.fcReq
-		fcReq.To = address(req.recipient)
-		fcReq.CodeAddress = address(req.code_address)
-		fcReq.Value = word(req.value)
-		fcReq.AvailableGas = uint64(req.available_gas)
-		fcReq.RequestedGas = uint64(req.requested_gas)
-		fcReq.ColdSurcharge = uint64(req.cold_surcharge)
-		fcReq.WarmDelegateCost = uint64(req.warm_delegate_cost)
-		fcReq.ColdDelegateCost = uint64(req.cold_delegate_cost)
-		fcReq.Kind = int(req.kind)
-		fcReq.Static = req.flags&1 != 0
-		fcReq.PragueDelegation = req.prague_delegation != 0
-		fcReq.TryDirect = fc.try_direct != 0
-		var wbOK bool
-		directCode, wbOK = fh.PublishAndPrepareFastCall(wbAddr, wbRecords, fcReq, prep)
-		if !wbOK {
-			fc.wb_failed = 1
-			fc.result = C.Res{status_code: -1}
-			done = true
+	}
+	if fc.wb_count != 0 {
+		cnt := int(fc.wb_count)
+		if cnt <= 0 || cnt > C.HOST_WB_INLINE || fc.wb_addr_ptr == nil || fc.wb_data == nil || (fh == nil && active.ext.w == nil) || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
+			failFastCallWB(fc)
 			return
 		}
-	} else {
-		if fc.pre_commits != 0 {
-			if fh != nil {
-				fh.CommitDirect(int(fc.pre_commits))
-			} else {
-				dc := active.ext.dc
-				if dc == nil {
-					panic("unexpected direct commit")
-				}
-				dc.CommitDirect(int(fc.pre_commits))
-			}
-		}
-		if fc.wb_count != 0 {
-			cnt := int(fc.wb_count)
-			if cnt <= 0 || cnt > C.HOST_WB_INLINE || fc.wb_data == nil || (fh == nil && active.ext.w == nil) || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
-				fc.wb_failed = 1
-				fc.result = C.Res{status_code: -1}
-				done = true
-				return
-			}
-			records := unsafe.Slice((*Change)(unsafe.Pointer(fc.wb_data)), cnt)
-			stack.wbPhase = true
-			var ok bool
-			if fh != nil {
-				ok = fh.Publish(address(fc.wb_addr), records)
-			} else {
-				ok = active.ext.w.Publish(address(fc.wb_addr), records)
-			}
-			stack.wbPhase = false
-			if !ok {
-				fc.wb_failed = 1
-				fc.result = C.Res{status_code: -1}
-				done = true
-				return
-			}
-		}
-		if fc.pending_commits != 0 {
-			if fh != nil {
-				fh.CommitDirect(int(fc.pending_commits))
-			} else {
-				dc := active.ext.dc
-				if dc == nil {
-					panic("unexpected direct commit")
-				}
-				dc.CommitDirect(int(fc.pending_commits))
-			}
-		}
-		if fc.log_count != 0 {
-			if !stack.flushLogsSlice(fc.log_recs, int(fc.log_count), fc.log_data, int(fc.log_data_len)) {
-				fc.wb_failed = 1
-				fc.result = C.Res{status_code: -1}
-				done = true
-				return
-			}
-		}
+		records := unsafe.Slice((*Change)(unsafe.Pointer(fc.wb_data)), cnt)
+		wbAddr := (*Address)(unsafe.Pointer(fc.wb_addr_ptr))
+		stack.wbPhase = true
+		var ok bool
 		if fh != nil {
-			fcReq := &stack.fcReq
-			fcReq.To = address(req.recipient)
-			fcReq.CodeAddress = address(req.code_address)
-			fcReq.Value = word(req.value)
-			fcReq.AvailableGas = uint64(req.available_gas)
-			fcReq.RequestedGas = uint64(req.requested_gas)
-			fcReq.ColdSurcharge = uint64(req.cold_surcharge)
-			fcReq.WarmDelegateCost = uint64(req.warm_delegate_cost)
-			fcReq.ColdDelegateCost = uint64(req.cold_delegate_cost)
-			fcReq.Kind = int(req.kind)
-			fcReq.Static = req.flags&1 != 0
-			fcReq.PragueDelegation = req.prague_delegation != 0
-			fcReq.TryDirect = fc.try_direct != 0
-			directCode = fh.PrepareFastCall(fcReq, prep)
+			ok = fh.PublishPtr(wbAddr, records)
 		} else {
-			*prep = FastCallPrep{}
-			if active.ext.fc != nil {
-				fcReq := &stack.fcReq
-				*fcReq = FastCallReq{
-					Sender:           address(req.sender),
-					To:               address(req.recipient),
-					CodeAddress:      address(req.code_address),
-					Value:            word(req.value),
-					AvailableGas:     uint64(req.available_gas),
-					RequestedGas:     uint64(req.requested_gas),
-					ColdSurcharge:    uint64(req.cold_surcharge),
-					WarmDelegateCost: uint64(req.warm_delegate_cost),
-					ColdDelegateCost: uint64(req.cold_delegate_cost),
-					Kind:             int(req.kind),
-					Depth:            int(req.depth),
-					Static:           req.flags&1 != 0,
-					PragueDelegation: req.prague_delegation != 0,
-					TryDirect:        fc.try_direct != 0,
-				}
-				directCode = active.ext.fc.PrepareFastCall(fcReq, prep)
-			} else {
-				fillFastCallFallback(active.ext.h, req, prep)
+			ok = active.ext.w.Publish(*wbAddr, records)
+		}
+		stack.wbPhase = false
+		if !ok {
+			failFastCallWB(fc)
+			return
+		}
+	}
+	if fc.pending_commits != 0 {
+		if fh != nil {
+			fh.CommitDirect(int(fc.pending_commits))
+		} else {
+			dc := active.ext.dc
+			if dc == nil {
+				panic("unexpected direct commit")
+			}
+			dc.CommitDirect(int(fc.pending_commits))
+		}
+	}
+	if fc.log_count != 0 {
+		if !stack.flushLogsSlice(fc.log_recs, int(fc.log_count), fc.log_data, int(fc.log_data_len)) {
+			failFastCallWB(fc)
+			return
+		}
+	}
+	if fh != nil {
+		creq := (*FastCallCReq)(unsafe.Pointer(req))
+		cout := (*FastCallCOut)(unsafe.Pointer(fc))
+		directCode, _ := fh.PublishAndPrepareFastCallDirect(nil, nil, 0, creq, cout)
+		if fc.direct_ready != 0 {
+			if len(directCode) != 0 {
+				stack.finishFastCallCode(fc, directCode)
+			}
+			return
+		}
+		if req.oog == 0 {
+			stack.finishFastCallNonDirect(fh, nil, req, fc, prevBorrow)
+		}
+		return
+	}
+	if fc.fc_known_warm != 0 {
+		rem := uint64(req.available_gas)
+		maxFwd := rem - rem/64
+		fwd := uint64(req.requested_gas)
+		if fwd > maxFwd {
+			fwd = maxFwd
+		}
+		req.extra_gas = 0
+		req.forwarded_gas = C.uint64_t(fwd)
+		req.oog = 0
+		if fc.try_direct != 0 && active.ext.dc != nil {
+			dp := active.ext.dc.PrepareDirectCall(DirectCallReq{
+				To:          address(req.recipient),
+				CodeAddress: address(req.code_address),
+				Value:       word(req.value),
+				Gas:         fwd,
+				Kind:        int(req.kind),
+				Static:      req.flags&1 != 0,
+			})
+			if dp.Mode == 1 {
+				stack.fillFastCallFromDirectPrep(fc, &dp)
+				return
+			}
+			if dp.Mode == 2 {
+				fc.fc_flags |= C.FC_FLAG_EMPTY_OK
+				fc.result = C.Res{gas_left: C.int64_t(fwd)}
+				return
 			}
 		}
+		fc.direct_code_addr = req.code_address
+		stack.finishFastCallNonDirect(nil, active.ext, req, fc, prevBorrow)
+		return
+	}
+	prep := &stack.fcPrep
+	*prep = FastCallPrep{}
+	var directCode []byte
+	if active.ext.fc != nil {
+		fcReq := &stack.fcReq
+		*fcReq = FastCallReq{
+			Sender:           address(req.sender),
+			To:               address(req.recipient),
+			CodeAddress:      address(req.code_address),
+			Value:            word(req.value),
+			AvailableGas:     uint64(req.available_gas),
+			RequestedGas:     uint64(req.requested_gas),
+			ColdSurcharge:    uint64(req.cold_surcharge),
+			WarmDelegateCost: uint64(req.warm_delegate_cost),
+			ColdDelegateCost: uint64(req.cold_delegate_cost),
+			Kind:             int(req.kind),
+			Depth:            int(req.depth),
+			Static:           req.flags&1 != 0,
+			PragueDelegation: req.prague_delegation != 0,
+			TryDirect:        fc.try_direct != 0,
+		}
+		directCode = active.ext.fc.PrepareFastCall(fcReq, prep)
+	} else {
+		fillFastCallFallback(active.ext.h, req, prep)
 	}
 	req.extra_gas = C.uint64_t(prep.ExtraGas)
 	if prep.OOG {
 		req.oog = 1
 		fc.result = C.Res{status_code: C.EVMC_OUT_OF_GAS}
-		done = true
 		return
 	}
 	req.forwarded_gas = C.uint64_t(prep.ForwardedGas)
@@ -1197,113 +1454,105 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 		}
 	}
 	if prep.HasDelegate {
-		fc.fc_has_delegate = 1
+		fc.fc_flags |= C.FC_FLAG_HAS_DELEGATE
 		fc.fc_delegate_addr = a(prep.DelegateAddr)
 	}
 	if prep.Mode == 1 {
-		n := len(directCode)
-		if prep.HasCodeHash {
-			fc.direct_code_hash = w(prep.CodeHash)
-			fc.direct_fetch_addr = a(prep.FetchCodeAddr)
-			fc.direct_has_hash = 1
+		dp := DirectCallPrep{
+			Mode:          1,
+			Static:        prep.Static,
+			HasCodeHash:   prep.HasCodeHash,
+			AllowOmitCode: prep.AllowOmitCode,
+			Sender:        prep.Sender,
+			Recipient:     prep.Recipient,
+			CodeAddress:   prep.CodeAddress,
+			FetchCodeAddr: prep.FetchCodeAddr,
+			CodeHash:      prep.CodeHash,
+			Value:         prep.Value,
+			Code:          directCode,
 		}
-		if n > 256 {
-			if fc.has_hashed_exec != 0 && prep.HasCodeHash && prep.AllowOmitCode {
-				fc.code_dst = nil
-				fc.code_pinned = 0
-			} else {
-				p := unsafe.SliceData(directCode)
-				stack.pinner.Pin(p)
-				stack.pinned = true
-
-				fc.code_dst = (*C.uint8_t)(unsafe.Pointer(p))
-				fc.code_pinned = 1
-			}
-		} else {
-			var dst *C.uint8_t
-			if n <= int(fc.code_cap) && fc.code_dst != nil {
-				dst = fc.code_dst
-			} else {
-				p := C.malloc(C.size_t(n))
-				if p == nil {
-					panic("EVMC direct code allocation failed")
-				}
-				dst = (*C.uint8_t)(p)
-				fc.code_dst = dst
-				fc.code_heap = 1
-			}
-			copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), n), directCode)
-		}
-		fc.direct_code_len = C.size_t(n)
-		fc.direct_sender = a(prep.Sender)
-		fc.direct_recipient = a(prep.Recipient)
-		fc.direct_code_addr = a(prep.CodeAddress)
-		fc.direct_value = w(prep.Value)
-		if prep.Static {
-			fc.direct_static = 1
-		}
-		fc.direct_ready = 1
-		done = true
+		stack.fillFastCallFromDirectPrep(fc, &dp)
 		return
 	}
-	fc.result = C.Res{}
 	if prep.Mode == 2 {
-		fc.fc_empty_ok = 1
-		fc.result.gas_left = C.int64_t(prep.ForwardedGas)
-		done = true
+		fc.fc_flags |= C.FC_FLAG_EMPTY_OK
+		fc.result = C.Res{gas_left: C.int64_t(prep.ForwardedGas)}
 		return
 	}
-	canBorrowCall := req.kind == C.EVMC_CALL || req.kind == C.EVMC_DELEGATECALL || req.kind == C.EVMC_CALLCODE
-	if canBorrowCall && len(stack.active) <= 0xffff {
-		stack.borrowDepth = uint16(len(stack.active))
+	fc.direct_code_addr = a(prep.EffCodeAddr)
+	if prep.Delegated {
+		fc.fc_flags |= C.FC_FLAG_DELEGATED
+	}
+	stack.finishFastCallNonDirect(nil, active.ext, req, fc, prevBorrow)
+}
 
+//go:noinline
+func (stack *HostStack) topFullHostSlow() fullHost {
+	return stack.active[len(stack.active)-1].fh
+}
+
+//export goFastCall
+func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCallCtx) {
+	uid := uintptr(id)
+	var stack *HostStack
+	if idx := uid & handleMask; idx < hostStackPoolSlots &&
+		atomic.LoadUint64(&hostStackPool[idx].state) == ((uint64(uid)>>handleBits)<<slotGenShift)|slotInUse|slotActive {
+		stack = &hostStackPool[idx].stack
 	} else {
-		stack.borrowDepth = 0
+		stack = lookupHandleSlow(uid)
 	}
-	var input []byte
-	if req.input_size == 0 {
-		input = emptyBytes
-	} else if canBorrowCall && (fh != nil && fh.AllowsBorrowedInput() || fh == nil && active.ext.ib != nil && active.ext.ib.AllowsBorrowedInput()) {
-		input = borrowCBytes(req.input_data, req.input_size)
-	} else {
-		input = copyCBytes(req.input_data, req.input_size)
-	}
-	r := active.host().Call(Message{
-		From:        address(req.sender),
-		To:          address(req.recipient),
-		CodeAddress: prep.EffCodeAddr,
-		Value:       word(req.value),
-		Gas:         prep.ForwardedGas,
-		Kind:        int(req.kind),
-		Depth:       int(req.depth),
-		Static:      req.flags&1 != 0,
-		Delegated:   prep.Delegated,
-		Input:       input,
-	})
-	if n := len(stack.active); n > 0 && n <= 0xffff && stack.borrowOwner == uint16(n) {
-		stack.borrowOwner = 0
-	}
-	stack.borrowDepth = prevBorrow
-	if stack.fault != nil {
-		fc.result = C.Res{status_code: -1}
-		fc.call_out_inline = 0
-		fc.direct_ready = 0
+	prevBorrow := stack.borrowDepth
+	stack.wbPhase = false
+	done := false
+	defer func() {
+		if !done {
+			stack.guardFastCallPanic(recover(), fc, prevBorrow)
+		}
+	}()
+	if stack.fault != nil || req == nil {
+		stack.fastCallAbortOrNil(req, fc)
 		done = true
 		return
 	}
-	fc.result.status_code = C.enum_evmc_status_code(r.Status)
-	fc.result.gas_left = C.int64_t(r.Left)
-	fc.result.gas_refund = C.int64_t(r.Refund)
-	fc.result.create_address = a(r.Created)
-	if n := len(r.Output); n > 0 {
-		fc.result.output_size = C.size_t(n)
-		if n <= int(fc.call_out_cap) && fc.call_out != nil {
-			copy(unsafe.Slice((*byte)(unsafe.Pointer(fc.call_out)), n), r.Output)
-			fc.call_out_inline = 1
-		} else {
-			fc.result.output_data = (*C.uint8_t)(C.CBytes(r.Output))
-		}
+	var fh fullHost
+	if len(stack.active) == 1 {
+		fh = stack.active[0].fh
+	} else {
+		fh = stack.topFullHostSlow()
 	}
+	if fh != nil && (fc.pre_commits|fc.pending_commits|fc.log_count) == 0 {
+		cnt := int32(fc.wb_count)
+		var wbAddr *Address
+		var wbData *Change
+		if cnt != 0 {
+			if cnt <= 0 || cnt > C.HOST_WB_INLINE || fc.wb_addr_ptr == nil || fc.wb_data == nil || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
+				failFastCallWB(fc)
+				done = true
+				return
+			}
+			wbAddr = (*Address)(unsafe.Pointer(fc.wb_addr_ptr))
+			wbData = (*Change)(unsafe.Pointer(fc.wb_data))
+		}
+		directCode, wbOK := fh.PublishAndPrepareFastCallDirect(wbAddr, wbData, cnt, (*FastCallCReq)(unsafe.Pointer(req)), (*FastCallCOut)(unsafe.Pointer(fc)))
+		if !wbOK {
+			failFastCallWB(fc)
+			done = true
+			return
+		}
+		if fc.direct_ready != 0 {
+			if len(directCode) != 0 {
+				stack.finishFastCallCode(fc, directCode)
+			}
+			done = true
+			return
+		}
+		if req.oog == 0 {
+			stack.finishFastCallNonDirect(fh, nil, req, fc, prevBorrow)
+		}
+		done = true
+		return
+	}
+	stack.goFastCallSlow(req, fc, prevBorrow)
 	done = true
 }
 
@@ -1955,12 +2204,29 @@ func (stack *HostStack) finishRootNonZero(arg *C.ExecArg, gas uint64, status int
 }
 
 //go:noinline
+func (st *HostStack) guardRootPendingPanic(x any, newStatus *int, fault *any) {
+	wbPhase := st.wbPhase
+	st.wbPhase = false
+	if x != nil {
+		if wbPhase {
+			st.poison(x, "apply")
+			atomic.AddUint64(&poisonedStorage, 1)
+			*newStatus = -1
+			*fault = nil
+			return
+		}
+		*fault = x
+	}
+}
+
+//go:noinline
 func (stack *HostStack) flushRootPending(arg *C.ExecArg, status int) (newStatus int, fault any) {
 	newStatus = status
+	stack.wbPhase = false
 	done := false
 	defer func() {
 		if !done {
-			fault = recover()
+			stack.guardRootPendingPanic(recover(), &newStatus, &fault)
 		}
 	}()
 	fh := stack.inlineActive[0].fh
@@ -1973,9 +2239,16 @@ func (stack *HostStack) flushRootPending(arg *C.ExecArg, status int) (newStatus 
 		off := int(arg.wb_off)
 		cnt := int(arg.wb_count)
 		arg.wb_count = 0
-		if off < 0 || cnt <= 0 || cnt > C.HOST_WB_INLINE || off+cnt*C.HOST_WB_REC > C.HOST_INLINE_OUT ||
-			!stack.flushWBSlice(address(arg.wb_addr), &arg.out[off], cnt) {
+		if off < 0 || cnt <= 0 || cnt > C.HOST_WB_INLINE || off+cnt*C.HOST_WB_REC > C.HOST_INLINE_OUT || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
 			newStatus = -1
+		} else {
+			records := unsafe.Slice((*Change)(unsafe.Pointer(&arg.out[off])), cnt)
+			stack.wbPhase = true
+			ok := fh.PublishPtr((*Address)(unsafe.Pointer(&arg.wb_addr)), records)
+			stack.wbPhase = false
+			if !ok {
+				newStatus = -1
+			}
 		}
 	}
 	if stack.fault == nil && newStatus >= 0 && arg.pending_commits != 0 {
@@ -2552,6 +2825,61 @@ func (st *HostStack) guardDirect(status *C.int, kind string) {
 	}
 }
 
+//go:noinline
+func (stack *HostStack) goWBLoadExtFast(addr, key, original, current *C.uint8_t) C.int {
+	active := &stack.active[len(stack.active)-1]
+	o, c, warm, ok := active.ext.w.ReadSlot(*(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
+	if !ok {
+		return -1
+	}
+	*(*Word)(unsafe.Pointer(original)) = o
+	*(*Word)(unsafe.Pointer(current)) = c
+	return C.int(Bool(warm))
+}
+
+//export goWBLoadFast
+func goWBLoadFast(id C.uintptr_t, addr, key, original, current *C.uint8_t) (status C.int) {
+	if addr == nil || key == nil || original == nil || current == nil {
+		return -1
+	}
+	uid := uintptr(id)
+	var stack *HostStack
+	if idx := uid & handleMask; idx < hostStackPoolSlots &&
+		atomic.LoadUint64(&hostStackPool[idx].state) == ((uint64(uid)>>handleBits)<<slotGenShift)|slotInUse|slotActive {
+		stack = &hostStackPool[idx].stack
+	} else {
+		stack = lookupHandleSlow(uid)
+	}
+	if stack.fault != nil {
+		atomic.AddUint64(&poisonedStorage, 1)
+		return -1
+	}
+	done := false
+	defer func() {
+		if !done {
+			stack.guardStoragePanic(recover(), &status, -1, "load")
+		}
+	}()
+	var fh fullHost
+	if len(stack.active) == 1 {
+		fh = stack.active[0].fh
+	} else {
+		fh = stack.topFullHostSlow()
+	}
+	if fh != nil {
+		status = C.int(fh.ReadSlotPtr(
+			(*Address)(unsafe.Pointer(addr)),
+			(*Word)(unsafe.Pointer(key)),
+			(*Word)(unsafe.Pointer(original)),
+			(*Word)(unsafe.Pointer(current)),
+		))
+	} else {
+		status = stack.goWBLoadExtFast(addr, key, original, current)
+	}
+	done = true
+	return status
+}
+
 //export goWBLoad
 func goWBLoad(id C.uintptr_t, addr, key, original, current, wbAddr, wbData *C.uint8_t, wbCount, preCommits, pendingCommits C.int) (status C.int) {
 	if addr == nil || key == nil || original == nil || current == nil {
@@ -2571,32 +2899,24 @@ func goWBLoad(id C.uintptr_t, addr, key, original, current, wbAddr, wbData *C.ui
 	active := &stack.active[len(stack.active)-1]
 	fh := active.fh
 	if fh != nil {
+		addrPtr := (*Address)(unsafe.Pointer(addr))
+		keyPtr := (*Word)(unsafe.Pointer(key))
+		origPtr := (*Word)(unsafe.Pointer(original))
+		curPtr := (*Word)(unsafe.Pointer(current))
 		if preCommits == 0 && pendingCommits == 0 {
 			if wbCount == 0 {
-				o, c, warm, ok := fh.ReadSlot(*(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
-				if !ok {
-					done = true
-					return -1
-				}
-				*(*Word)(unsafe.Pointer(original)) = o
-				*(*Word)(unsafe.Pointer(current)) = c
+				status = C.int(fh.ReadSlotPtr(addrPtr, keyPtr, origPtr, curPtr))
 				done = true
-				return C.int(Bool(warm))
+				return status
 			}
 			if wbAddr == nil || wbData == nil || wbCount < 0 || wbCount > C.HOST_WB_INLINE || unsafe.Sizeof(Change{}) != C.HOST_WB_REC {
 				done = true
 				return -1
 			}
 			records := unsafe.Slice((*Change)(unsafe.Pointer(wbData)), int(wbCount))
-			o, c, warm, ok := fh.PublishAndReadSlot(*(*Address)(unsafe.Pointer(wbAddr)), records, *(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
-			if !ok {
-				done = true
-				return -1
-			}
-			*(*Word)(unsafe.Pointer(original)) = o
-			*(*Word)(unsafe.Pointer(current)) = c
+			status = C.int(fh.PublishAndReadSlotPtr((*Address)(unsafe.Pointer(wbAddr)), records, addrPtr, keyPtr, origPtr, curPtr))
 			done = true
-			return C.int(Bool(warm))
+			return status
 		}
 		if preCommits != 0 {
 			fh.CommitDirect(int(preCommits))
@@ -2607,7 +2927,7 @@ func goWBLoad(id C.uintptr_t, addr, key, original, current, wbAddr, wbData *C.ui
 				return -1
 			}
 			records := unsafe.Slice((*Change)(unsafe.Pointer(wbData)), int(wbCount))
-			if !fh.Publish(*(*Address)(unsafe.Pointer(wbAddr)), records) {
+			if !fh.PublishPtr((*Address)(unsafe.Pointer(wbAddr)), records) {
 				done = true
 				return -1
 			}
@@ -2615,15 +2935,9 @@ func goWBLoad(id C.uintptr_t, addr, key, original, current, wbAddr, wbData *C.ui
 		if pendingCommits != 0 {
 			fh.CommitDirect(int(pendingCommits))
 		}
-		o, c, warm, ok := fh.ReadSlot(*(*Address)(unsafe.Pointer(addr)), *(*Word)(unsafe.Pointer(key)))
-		if !ok {
-			done = true
-			return -1
-		}
-		*(*Word)(unsafe.Pointer(original)) = o
-		*(*Word)(unsafe.Pointer(current)) = c
+		status = C.int(fh.ReadSlotPtr(addrPtr, keyPtr, origPtr, curPtr))
 		done = true
-		return C.int(Bool(warm))
+		return status
 	}
 	if preCommits != 0 {
 		dc := active.ext.dc
@@ -2682,7 +2996,7 @@ func goWBApply(id C.uintptr_t, addr, data *C.uint8_t, count C.size_t, preCommits
 				return 0
 			}
 			records := unsafe.Slice((*Change)(unsafe.Pointer(data)), int(count))
-			if !fh.Publish(*(*Address)(unsafe.Pointer(addr)), records) {
+			if !fh.PublishPtr((*Address)(unsafe.Pointer(addr)), records) {
 				return 0
 			}
 		}
@@ -2793,7 +3107,7 @@ func goDirectCreateCommit(id C.uintptr_t, wbAddr, wbData *C.uint8_t, wbCount, pr
 			return 0
 		}
 		stack.wbPhase = true
-		if !active.fh.Publish(*(*Address)(unsafe.Pointer(wbAddr)), unsafe.Slice((*Change)(unsafe.Pointer(wbData)), int(wbCount))) {
+		if !active.fh.PublishPtr((*Address)(unsafe.Pointer(wbAddr)), unsafe.Slice((*Change)(unsafe.Pointer(wbData)), int(wbCount))) {
 			stack.wbPhase = false
 			done = true
 			return 0
