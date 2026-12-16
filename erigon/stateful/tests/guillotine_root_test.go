@@ -176,3 +176,52 @@ func TestGuillotineRootFreshSlot(t *testing.T) {
 		t.Logf("parity fresh-slot run=%d gas=%d out=%x", run, left.Execution, out)
 	}
 }
+
+// A child's first access to the leaf survives RETURN but must be undone on
+// REVERT. A pre-existing parent access survives either exit. Repeat the leaf
+// call to exercise both a cold miss and a cached hit in the same execution.
+func TestGuillotineWarmRollback(t *testing.T) {
+	for _, prewarm := range []bool{false, true} {
+		var remaining [2]uint64
+		for i, exit := range []string{"f3", "fd"} {
+			cfg := newErigonOsakaCfg(t)
+			install := func(addr, code string) accounts.Address {
+				t.Helper()
+				a := accounts.InternAddress(common.HexToAddress(addr))
+				b, err := hex.DecodeString(code)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cfg.State.CreateAccount(a, true); err != nil {
+					t.Fatal(err)
+				}
+				if err := cfg.State.SetCode(a, b, tracing.CodeChangeUnspecified); err != nil {
+					t.Fatal(err)
+				}
+				return a
+			}
+			const callLeaf = "5f5f5f5f5f61be015af1"
+			const callChild = "5f5f5f5f5f61be025af1"
+			install("0xbe01", "00")
+			install("0xbe02", callLeaf+"505f5f"+exit)
+			prefix := ""
+			if prewarm {
+				prefix = "61be013150"
+			} // BALANCE, POP
+			root := install("0xbe03", prefix+callChild+"5f52"+callLeaf+"602052"+callLeaf+"60405260605ff3")
+			out, left, err := Call(root, nil, cfg)
+			if err != nil || len(out) != 96 || out[31] != byte(1-i) || out[63] != 1 || out[95] != 1 {
+				t.Fatalf("prewarm=%t exit=%s out=%x err=%v", prewarm, exit, out, err)
+			}
+			remaining[i] = uint64(left.Execution)
+			t.Logf("parity warm rollback prewarm=%t exit=%s gas=%d out=%x", prewarm, exit, left.Execution, out)
+		}
+		want := uint64(2600 - 100)
+		if prewarm {
+			want = 0
+		}
+		if remaining[0] != remaining[1]+want {
+			t.Fatalf("prewarm=%t RETURN=%d REVERT=%d want gas difference %d", prewarm, remaining[0], remaining[1], want)
+		}
+	}
+}

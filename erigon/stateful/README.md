@@ -8,6 +8,16 @@ Erigon resolves the contract, takes its snapshot and runs the chain transfer cal
 
 Only the outer frame can copy calldata into the shared argument buffer. The nested-call test crosses the 64-frame direct-call limit, reads the parent input after the child returns and checks BLOBHASH across successive transactions with and without blobs. The transfer test covers rejection, visible writes and rollback. Both tests compare gas with stock Erigon.
 
+The hashed root path can write directly into the transaction output buffer when its backing storage is disjoint from calldata. It keeps the message on the C stack and initializes transaction context even if the first call on a worker hits cached code. Only the explicit bridge miss flag requests a retry. Engine errors propagate without executing a second time.
+
+`TestGuillotineRootFreshSlot` exhausts the pool between calls and checks the block number and origin after 65 nested calls. The lifecycle tests check cancellation cleanup, the root binding after a stack spill, revision and gas bounds, and separation of error status from cache misses.
+
+## Nested calls and storage
+
+The Erigon bridge passes a view of the C request and response to Go for the duration of the callback. Startup checks compare the sizes and field offsets on both sides. A read with no pending writes or commits can fill the original and current storage words directly. A call with one pending write can publish it and prepare the child in the same callback. The state database retains ownership of journaling and rollback.
+
+`TestGuillotineWarmRollback` runs the same nested call under RETURN and REVERT. When the child first accesses the leaf, reverting it costs the parent an extra 2,500 gas on the next access. Warming the leaf in the parent removes that difference. The verification script requires all four results from each engine and compares their remaining gas and output.
+
 ## Runtime code reuse
 
 When Erigon supplies a code hash for nonempty runtime code up to 24,576 bytes, the frame build can use `guillotine_evmc_execute_into_hashed_v1`. The engine verifies the Keccak digest before caching its own copy. Active frames pin that copy so that nested execution cannot evict it. A hit uses the pinned bytes for execution, including STOP, CODESIZE and CODECOPY. The caller must supply the hash of the resolved code. A hit does not compare the input bytes again.

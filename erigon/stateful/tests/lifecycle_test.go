@@ -130,3 +130,61 @@ func TestHostStackSpillRelease(t *testing.T) {
 		})
 	}
 }
+
+func TestRootSlotRecovery(t *testing.T) {
+	st, token := TryAcquireRootSlot0()
+	if token == 0 {
+		t.Fatal("slot 0 unavailable")
+	}
+	st.Cancelled = true
+	st.turn.Kind = "cancelled"
+	st.fault = "fault"
+	ReleaseRootSlot0(token)
+
+	next, token := TryAcquireRootSlot0()
+	if token == 0 {
+		t.Fatal("slot 0 leaked")
+	}
+	defer ReleaseRootSlot0(token)
+	if next != st || next.Cancelled || next.turn.Kind != "" || next.fault != nil {
+		t.Fatal("stale slot state")
+	}
+	// The vm package binds real hosts at init. This package test runs in isolation.
+	type testRoot struct{ RootHost }
+	root := &testRoot{}
+	defer func() {
+		next.inlineActive[0] = activeEntry{}
+		next.boundRootFH = nil
+		next.boundRoot = false
+	}()
+	BindPooledRootHost(0, root)
+	next.active = make([]activeEntry, len(next.inlineActive)+1)
+	next.AbortRoot()
+	if len(next.active) != 0 || cap(next.active) != len(next.inlineActive) || next.inlineActive[0].fh != root {
+		t.Fatal("root binding lost after spill")
+	}
+}
+
+func TestRootStatusIsNotCacheMiss(t *testing.T) {
+	var stack HostStack
+	stack.arg.res_status = -100
+	if stack.RootNeedsCode() {
+		t.Fatal("negative status requested execution retry")
+	}
+}
+
+func TestRootValidation(t *testing.T) {
+	for _, tc := range []struct {
+		rev int
+		gas uint64
+	}{{11, 0}, {15, 0}, {12, 1 << 63}} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("accepted %+v", tc)
+				}
+			}()
+			validateRoot(tc.rev, tc.gas)
+		}()
+	}
+}
