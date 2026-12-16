@@ -42,6 +42,34 @@ ETHREX_CASES = {
 }
 
 
+HOSTED_RESULTS = "nethermind/upstream/results/m5-20261216"
+
+
+def hosted_results(directory):
+    score = runpy.run_path(str(ROOT / "nethermind/upstream/hosted_pairs.py"))["score"]
+    rows = score(directory)
+    if rows != json.loads((directory / "summary.json").read_text()):
+        raise ValueError("Nethermind summary differs from the measured workloads")
+    cpu = json.loads((directory / "other-cpu.json").read_text())
+    if (len(cpu) < 30 or not all(0 <= x < 200 for x in cpu)
+            or sum(x >= 100 for x in cpu) > len(cpu) * 0.05):
+        raise ValueError("Nethermind run failed the background CPU check")
+    lines = [
+        "## Nethermind hosted JIT on Apple M5",
+        "",
+        "Warmed pure opcode chains, December 16, 2026. Each ratio divides stock time per opcode "
+        "by Guillotine time. The second pair reverses process order. "
+        f"[Raw results and scope]({HOSTED_RESULTS})",
+        "",
+        "| Chain | Stock first | Guillotine first |",
+        "| --- | ---: | ---: |",
+    ]
+    for name, row in rows.items():
+        first, second = row["paired_speedups"]
+        lines.append(f"| {name} | {first:.2f}× | {second:.2f}× |")
+    return lines
+
+
 def ethrex_results(directory):
     """Keep stateful synthetic measurements separate from upstream timings."""
     samples = {}
@@ -267,6 +295,7 @@ def render():
         ])
     lines.extend(["", *ethrex_results(ROOT / ETHREX_RESULTS)])
     lines.extend(["", *go_m3_results(ROOT / GO_M3_RESULTS)])
+    lines.extend(["", *hosted_results(ROOT / HOSTED_RESULTS)])
     forks = json.loads((ROOT / "forks.json").read_text())
     links = [
         f"[{name} fork]({forks[directory]['repository'].removesuffix('.git')}/tree/{forks[directory]['commit']})"

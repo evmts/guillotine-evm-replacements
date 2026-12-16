@@ -1,0 +1,9 @@
+Hosted frames native=99701 interpreted=300 compiled=1
+Guillotine coverage Arithmetic: 100001/100001 selected frames
+Verified Arithmetic: {"gas":11536,"output":"0000000000000000000000000000000000000000000000000000000000000781","opcodes":3846,"refund":0,"logs":0,"stateRoot":"0x90790e0d482ba05bcc4af9404a406d6c200136c3e854cfbcd73eedf91a3180f1","balance":"1","nonce":"0"}
+Hosted frames native=99786 interpreted=215 compiled=1
+Guillotine coverage Bitwise: 100001/100001 selected frames
+Verified Bitwise: {"gas":11536,"output":"0000000000000000000000000000000000000000000000000000000000000001","opcodes":3846,"refund":0,"logs":0,"stateRoot":"0x90790e0d482ba05bcc4af9404a406d6c200136c3e854cfbcd73eedf91a3180f1","balance":"1","nonce":"0"}
+Hosted frames native=99760 interpreted=241 compiled=1
+Guillotine coverage Stack: 100001/100001 selected frames
+Verified Stack: {"gas":10256,"output":"0000000000000000000000000000000000000000000000000000000000000001","opcodes":3846,"refund":0,"logs":0,"stateRoot":"0x90790e0d482ba05bcc4af9404a406d6c200136c3e854cfbcd73eedf91a3180f1","balance":"1","nonce":"0"}

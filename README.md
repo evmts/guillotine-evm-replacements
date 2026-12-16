@@ -68,4 +68,14 @@ Apple M3 Max, 30,000 timed in-memory calls per sample. Times are medians in ns/c
 | Erigon | Nested16KiBD4 | 4,500.5 | 3,473.0 | 1.2995× | 12/12 | 1.2881× |
 | Erigon | MultiInitcodeCreate | 5,454.0 | 4,759.5 | 1.1471× | 12/12 | 1.1493× |
 
+## Nethermind hosted JIT on Apple M5
+
+Warmed pure opcode chains, December 16, 2026. Each ratio divides stock time per opcode by Guillotine time. The second pair reverses process order. [Raw results and scope](nethermind/upstream/results/m5-20261216)
+
+| Chain | Stock first | Guillotine first |
+| --- | ---: | ---: |
+| Arithmetic | 21.77× | 21.97× |
+| Bitwise | 44.94× | 46.08× |
+| Stack | 27.15× | 24.25× |
+
 [Geth fork](https://github.com/roninjin10/go-ethereum-guillotine/tree/dda80f11f66d0ad3437454bd90863ab6aca6e829) · [Foundry fork](https://github.com/roninjin10/foundry/tree/555d17060b27f905e6c07a512be86889c6696f23) · [Erigon fork](https://github.com/evmts/erigon/tree/2c36b4da4254ea52d47878e9a9edad7e98abf5dd) · [ethrex fork](https://github.com/evmts/ethrex/tree/d2773095a552db559c447dea387f3b7611cbdb41)

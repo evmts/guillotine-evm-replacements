@@ -62,6 +62,8 @@ does not measure execution of arbitrary contracts or full blocks.
 
 ### Paired hosted measurements
 
+[Apple M5 results and raw measurements](upstream/results/m5-20261216) cover three warmed opcode chains.
+
 With the same frame library and environment as above, choose a new output
 directory and run both commands from the repository root.
 
