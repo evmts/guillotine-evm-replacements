@@ -11,8 +11,9 @@ git -C "$repo" cat-file -e "$pin^{commit}"
 mkdir -- "$out"
 git -C "$repo" archive "$pin" | tar -x -C "$out"
 if [[ $mode == frame || $mode == workspace ]]; then
-    # The pin marks test/ export-ignore. Restore just the EVMC suite.
-    mkdir -p "$out/test"
+    # The pin marks test/ export-ignore. Restore the EVMC and native JIT suites.
+    mkdir -p "$out/test/jit"
+    git -C "$repo" archive "${pin}:test/jit" | tar -x -C "$out/test/jit"
     git -C "$repo" show "$pin:test/evmc_test.zig" > "$out/test/evmc_test.zig"
 fi
 (

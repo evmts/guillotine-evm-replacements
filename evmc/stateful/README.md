@@ -92,8 +92,10 @@ use the regular path.
 From this directory, with two distinct shared library paths, run
 
 ```bash
+test/prepare.sh "$GUILLOTINE_REPO"
 zig test "$out/frame/src/evmc_workspace.zig"
 (cd "$out/frame" && zig build test-evmc -Dllvm-jit=false)
+(cd "$out/frame" && zig build test-jit -Dllvm-jit=false)
 zig build-exe test/frames.zig -O ReleaseSafe -lc -femit-bin="$out/frames"
 "$out/frames" "$workspace_lib" "$frame_lib"
 python3 test/compare.py "$tools" "$workspace_lib" "$frame_lib" --pairs 8
