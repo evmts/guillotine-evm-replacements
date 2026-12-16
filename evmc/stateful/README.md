@@ -118,7 +118,14 @@ zig build-exe test/frames.zig -O ReleaseSafe -lc -femit-bin="$out/frames"
 python3 test/compare.py "$tools" "$workspace_lib" "$frame_lib" --pairs 8
 ```
 
-The Zig diagnostic compares results and host state across forks, checks
+The Zig diagnostic first checks transient storage against explicit expected
+values in each library. It seeds a nonzero slot, writes twice, and checks
+success, revert, out-of-gas and static execution. Journaled calls use the
+host snapshot path. With journaling disabled the engine must restore the
+original value itself. The separate `TRANSIENT_PASS` count excludes the
+raw host comparisons that follow.
+
+The differential suite compares results and host state across forks, checks
 native execution counts and exercises recursion, host changes and concurrent
 calls. Its per-frame times exclude node state management. Keep the full
 client replay and root checks separate before adopting the variant.

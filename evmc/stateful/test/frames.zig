@@ -817,6 +817,61 @@ fn makeRecursivePureCode(alloc: std.mem.Allocator) ![]u8 {
     return b.toOwnedSlice(alloc);
 }
 
+// A differential check alone cannot detect both engines restoring the same
+// wrong value. Seed a nonzero slot and overwrite it twice in one child call.
+fn checkTransientRollback(alloc: std.mem.Allocator, lib: LoadedLib) !u64 {
+    var checks: u64 = 0;
+    const target = addrTag(0x42);
+    const slot = SlotKey{ .addr = target.bytes, .key = @splat(0) };
+    const last = u64ToBytes32(0x22).bytes;
+    for ([_]u8{ 0, 1, 2 }) |mode| {
+        const vm = try lib.makeVm(mode, true, true);
+        defer vm.destroy(vm);
+        var host = Host.init(alloc, vm, .osaka, mode != 0);
+        defer host.deinit();
+        var code = [_]u8{
+            0x60, 0x11, 0x5f, 0x5d, // TSTORE(0, 0x11)
+            0x60, 0x22, 0x5f, 0x5d, // TSTORE(0, 0x22)
+            0x5f, 0x5c, 0x5f, 0x52, // MSTORE(0, TLOAD(0))
+            0x60, 0x20, 0x5f, 0xf3, // RETURN or REVERT
+        };
+        try host.codes.put(target.bytes, &code);
+        for (0..3) |iteration| {
+            for ([_]EvmcStatusCode{ .success, .revert, .out_of_gas, .static_mode_violation }) |expected| {
+                host.clearTx();
+                const seed = u64ToBytes32(0xabcdef + iteration).bytes;
+                try host.transient.put(slot, seed);
+                code[code.len - 1] = if (expected == .revert) 0xfd else 0xf3;
+                const msg = EvmcMessage{
+                    .depth = 1,
+                    .recipient = target,
+                    .code_address = target,
+                    .flags = if (expected == .static_mode_violation) EVMC_STATIC else 0,
+                    // Two writes cost 210 gas. The next PUSH0 cannot fit.
+                    .gas = if (expected == .out_of_gas) 210 else 1000,
+                };
+                // Only the journaled modes delegate rollback to the host.
+                const result = if (host.host_journal)
+                    Host.call(@ptrCast(&host), &msg)
+                else
+                    vm.execute(vm, &Host.iface, @ptrCast(&host), .osaka, &msg, &code, code.len);
+                defer releaseRes(&result);
+                if (result.status_code != expected or result.gas_refund != 0) return error.BadTransientExit;
+                if (expected == .success or expected == .revert) {
+                    const output = result.output_data orelse return error.MissingTransientOutput;
+                    if (result.gas_left != 675 or result.output_size != 32 or !std.mem.eql(u8, output[0..32], &last))
+                        return error.BadTransientOutput;
+                } else if (result.gas_left != 0 or result.output_size != 0) return error.BadTransientFailure;
+                const actual = host.transient.get(slot) orelse return error.MissingTransientSlot;
+                const want = if (expected == .success) last else seed;
+                if (host.transient.count() != 1 or !std.mem.eql(u8, &actual, &want)) return error.BadTransientRollback;
+                checks += 1;
+            }
+        }
+    }
+    return checks;
+}
+
 fn runDifferential(alloc: std.mem.Allocator, base: LoadedLib, cand: LoadedLib) !u64 {
     var checks: u64 = 0;
 
@@ -1369,6 +1424,8 @@ pub fn main(init: std.process.Init) !void {
     const cand = try LoadedLib.open(args[2].ptr);
 
     if (base.handle == cand.handle) return error.IdenticalLibraries;
+    const rollback_checks = try checkTransientRollback(alloc, base) + try checkTransientRollback(alloc, cand);
+    std.debug.print("TRANSIENT_PASS checks={d}\n", .{rollback_checks});
     const checks = try runDifferential(alloc, base, cand);
     std.debug.print("DIFF_PASS checks={d}\n", .{checks});
 
