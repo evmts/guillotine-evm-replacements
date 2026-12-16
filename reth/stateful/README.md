@@ -118,3 +118,33 @@ engine selection and system calls and reports the number of frames above
 were speculative. Both settings require the pinned genesis, block hashes,
 state roots, receipt roots, RPC receipt digests and gas. No elapsed times
 from this diagnostic enter the rankings.
+
+### Untimed Osaka dispatch audit
+
+Use the same strict binary for both arms. Start from independent copies of the
+verified post-26,608,029 database. Use one fresh process per arm, with
+`--engine.disable-prewarming`, no inspector, no unrelated RPC executions,
+`BENCH_MODE=stock` or `BENCH_MODE=guillotine`, and `COVERAGE` pointing to
+a new absolute `dispatch.jsonl` in that arm's result directory. Keep the
+same worker stack and bridge settings as the Prague audit. Capture stderr
+in `node.log` through graceful shutdown for the final counters. Export
+`canonical.jsonl` and `receipts.jsonl` as described in METHOD.md.
+
+From the repository root run
+
+```sh
+python3 reth/stateful/audit_osaka.py chronology-v2/prior-26607930-26608029 \
+  expb-26608029-1000 ref/1000 stock-audit guillotine-audit
+```
+
+This checks the frozen input split and both result sets before streaming
+the paired traces. It checks four ordered system calls per block, compares
+the intervening root outcomes and child digests, and reconciles total
+frames with EVMC and writeback counters. Plain transfers and direct
+precompiles may have no interpreter entry. Transaction counts therefore
+bound the number of user roots from above. Matching traces alone cannot
+detect identical omissions in both arms or prove binary provenance.
+Retain the strict runner patch, binary and library hashes, launch arguments
+and profile provenance. Keep coverage off during timing and match
+prewarming between timed arms. Do not apply this check to interleaved
+speculative traces.

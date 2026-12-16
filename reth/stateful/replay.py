@@ -130,7 +130,7 @@ def verify_audit(stock, candidate):
         verify_pair(a, b, frames=1)
 
 
-def verify_pair(a, b, frames):
+def verify_pair(a, b, frames, *, revision=13, depth=None):
     check(a["engine"] == "stock" and b["engine"] == "guillotine", "unexpected engine")
     check(a["backend"] == "evm2" and b["backend"] == "evmc", "unexpected backend")
     for event in (a, b):
@@ -138,8 +138,10 @@ def verify_pair(a, b, frames):
         for key in ("stack", "revision", "frames", "max_depth", "gas", "left", "refund"):
             check(type(event[key]) is int, ("invalid execution field", key))
         check(event["stack"] >= STACK, "worker stack")
-    check(b["fusion"] == "1" and b["revision"] == 13, "unexpected execution configuration")
-    check(b["frames"] == frames and b["max_depth"] == frames - 1, "frame")
+    check(b["fusion"] == "1" and b["revision"] == revision, "unexpected execution configuration")
+    if depth is None:
+        depth = frames - 1
+    check(b["frames"] == frames and b["max_depth"] == depth, "frame")
     # EVMC_SUCCESS has no discriminator for STOP vs RETURN with zero bytes.
     if a["stop"] != b["stop"]:
         check(a["stop"] == "Return" and b["stop"] == "Stop"
