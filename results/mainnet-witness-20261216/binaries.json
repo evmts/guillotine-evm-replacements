@@ -1,0 +1,12 @@
+{
+  "Geth": {
+    "engine.dylib": "237167fbcb5c0cedf050b225790f447810349a83add41a97fd9da3d02ae81de3",
+    "probe": "56ce4686cc26ce8ed1c03721abefb48987df5f67155f0f15dcc46e0e95e01b38"
+  },
+  "ethrex": {
+    "adapter-probe": "5495e5daa38bfd20732c39e6931cf9936307a3e7a859b3ba065f5059e8da5827",
+    "audit-probe": "7ad3eb6c09573bde91b7006b02d362563816e2dc75f969347a1015e94a044140",
+    "engine.dylib": "8b25615ec498c15dd916a2daf759a6ea07657e115a9b3d19c4a6e5950afeed85",
+    "stock-probe": "6135f8be74b3cf9e1996d7d0f257e59330b985bf420746f95fc57107b0a8ba06"
+  }
+}

@@ -45,6 +45,72 @@ ETHREX_CASES = {
 HOSTED_RESULTS = "nethermind/upstream/results/m5-20261216"
 
 
+WITNESS_RESULTS = Path("results/mainnet-witness-20261216")
+
+
+def witness_results(directory):
+    """Check the two archived schedules before computing within-round ratios."""
+    light = (26599886, 26608340, 26608802, 26608976, 26609001)
+    heavy = (26600107,)
+    refs = json.loads((directory / "inputs.json").read_text())
+    rows = {}
+    with (directory / "samples.csv").open(newline="") as stream:
+        samples = csv.reader(stream)
+        if next(samples, None) != "client round height position engine prior_ns scored_ns interpreted native".split():
+            raise ValueError("invalid witness sample columns")
+        for client in ("Geth", "ethrex"):
+            for panel in (light, heavy):
+                for i in range(12):
+                    for j, height in enumerate(panel[::(-1)**i]):
+                        prior = (26599538,) if height in (26599886, 26600107) else (26607954, 26608018)
+                        count = 0
+                        for n in (*prior, height):
+                            ref = refs[str(n)]
+                            frames = ref["frames"]["stock"]
+                            if (ref["number"] != n or frames != ref["frames"]["guillotine"]
+                                    or frames[2:] != [0, 0, 4, 0]):
+                                raise ValueError(f"invalid frame reference at {n}")
+                            count += sum(frames)
+                        for pos in range(2):
+                            engine = ("stock", "guillotine")[(i + j + pos) % 2]
+                            row = next(samples, [])
+                            if row[:5] != [client, str(i), str(height), str(pos), engine]:
+                                raise ValueError(f"missing or misordered {client} sample at {height}")
+                            warm, timed, interpreted, native = map(int, row[5:])
+                            expected = count if engine == "guillotine" else 0
+                            if (min(warm, timed) <= 0 or min(interpreted, native) < 0
+                                    or interpreted + native != expected):
+                                raise ValueError(f"invalid timing or coverage at {height}")
+                            rows[client, i, height, engine] = (warm, timed)
+        if next(samples, None) is not None:
+            raise ValueError("extra witness samples")
+
+    lines = [
+        "## Mainnet witness replay",
+        "",
+        "Stateless execution and validation in milliseconds. Each row compares stock with "
+        "Guillotine on the same host. The five lighter blocks are summed within each round. "
+        "Speedup is the median of 12 paired ratios. "
+        f"[Samples, block selection and limits]({WITNESS_RESULTS.as_posix()}/README.md)",
+        "",
+        "| Client | Workload | Stock | Guillotine | Speedup | Pairs won |",
+        "| --- | --- | ---: | ---: | ---: | ---: |",
+    ]
+    for client, host in (("Geth", "M3 Max"), ("ethrex", "M5")):
+        for label, panel, start in (("Five lighter blocks", light, 1),
+                                    ("Heavy block", heavy, 1),
+                                    ("Heavy block with warmup", heavy, 0)):
+            stock, replacement = [
+                [sum(sum(rows[client, i, h, arm][start:]) for h in panel) for i in range(12)]
+                for arm in ("stock", "guillotine")
+            ]
+            ratios = [a / b for a, b in zip(stock, replacement)]
+            lines.append(f"| {client} ({host}) | {label} | {median(stock)/1e6:.3f} | "
+                         f"{median(replacement)/1e6:.3f} | {median(ratios):.3f}× | "
+                         f"{sum(r > 1 for r in ratios)}/12 |")
+    return lines
+
+
 def hosted_results(directory):
     score = runpy.run_path(str(ROOT / "nethermind/upstream/hosted_pairs.py"))["score"]
     rows = score(directory)
@@ -293,6 +359,7 @@ def render():
             "",
             "Compare timings within each row.",
         ])
+    lines.extend(["", *witness_results(ROOT / WITNESS_RESULTS)])
     lines.extend(["", *ethrex_results(ROOT / ETHREX_RESULTS)])
     lines.extend(["", *go_m3_results(ROOT / GO_M3_RESULTS)])
     lines.extend(["", *hosted_results(ROOT / HOSTED_RESULTS)])

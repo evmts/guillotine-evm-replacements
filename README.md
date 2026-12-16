@@ -24,6 +24,19 @@ Runnable integrations and paired upstream benchmark results. [Benchmark method](
 
 Compare timings within each row.
 
+## Mainnet witness replay
+
+Stateless execution and validation in milliseconds. Each row compares stock with Guillotine on the same host. The five lighter blocks are summed within each round. Speedup is the median of 12 paired ratios. [Samples, block selection and limits](results/mainnet-witness-20261216/README.md)
+
+| Client | Workload | Stock | Guillotine | Speedup | Pairs won |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Geth (M3 Max) | Five lighter blocks | 14.316 | 14.768 | 0.980× | 4/12 |
+| Geth (M3 Max) | Heavy block | 76.857 | 73.073 | 1.059× | 11/12 |
+| Geth (M3 Max) | Heavy block with warmup | 100.672 | 100.189 | 1.003× | 9/12 |
+| ethrex (M5) | Five lighter blocks | 5.107 | 5.336 | 0.958× | 0/12 |
+| ethrex (M5) | Heavy block | 39.943 | 37.786 | 1.055× | 12/12 |
+| ethrex (M5) | Heavy block with warmup | 49.575 | 50.482 | 0.977× | 1/12 |
+
 ## Stateful ethrex transactions
 
 Stock LEVM and guillotine-ethrex ran the same synthetic transactions on ethrex v34.0.0 on an Apple M3 Max. Each sample covers 10,000 transactions. These timings exclude node I/O and consensus. [Method and samples](ethrex/stateful/results/m3-20261215/README.md)
