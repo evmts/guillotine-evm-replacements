@@ -801,3 +801,54 @@ func BenchmarkBridge(b *testing.B) {
 		})
 	}
 }
+
+// Embed the complete interface so an unexpected callback fails the test.
+type slotReadHost struct {
+	fullHost
+	loads int
+	warm  bool
+	fault bool
+}
+
+func (*slotReadHost) DirectDepth() int       { return 0 }
+func (*slotReadHost) AllowsDirectCall() bool { return false }
+func (h *slotReadHost) ReadSlotInto(a *Address, k, original, current *Word) int32 {
+	h.loads++
+	if h.fault {
+		panic(h)
+	}
+	if *a != (Address{19: 7}) || *k != (Word{31: 3}) {
+		panic("wrong slot")
+	}
+	*original = Word{31: 1}
+	*current = Word{31: 42}
+	if h.warm {
+		return 1
+	}
+	return 0
+}
+
+func TestFastStorageRead(t *testing.T) {
+	var stack HostStack
+	h := new(slotReadHost)
+	code := unhex("6003545f5260205ff3")
+	run := func() Result {
+		return Execute(h, Tx{}, Message{Stack: &stack, To: Address{19: 7}, Gas: 30000, Revision: 14}, code)
+	}
+	h.fault = true
+	func() {
+		defer func() {
+			if recover() != h {
+				t.Fatal("lost storage panic")
+			}
+		}()
+		run()
+	}()
+	h.fault = false
+	cold := run()
+	h.warm = true
+	warm := run()
+	if h.loads != 3 || cold.Status != 0 || warm.Status != 0 || len(cold.Output) != 32 || cold.Output[31] != 42 || !bytepkg.Equal(cold.Output, warm.Output) || warm.Left != cold.Left+2000 || stack.id != 0 || len(stack.active) != 0 {
+		t.Fatalf("loads=%d cold=%+v warm=%+v", h.loads, cold, warm)
+	}
+}

@@ -18,7 +18,15 @@
   uint8_t *call_out;
 --- a/core/vm/stateful/host.c
 +++ b/core/vm/stateful/host.c
-@@ -80,8 +80,20 @@
+@@ -66,6 +66,7 @@
+ #include "writeback.h"
+ #include "worker.h"
+ static void *approved_dso;
++extern int goWBLoadFast(uintptr_t,uint8_t*,uint8_t*,uint8_t*,uint8_t*);
+ extern int goWBLoad(uintptr_t,uint8_t*,uint8_t*,uint8_t*,uint8_t*,uint8_t*,uint8_t*,int,int,int);
+ extern int goWBApply(uintptr_t,uint8_t*,uint8_t*,size_t,int,int);
+ extern int goLogBatch(uintptr_t,LogRec*,int,uint8_t*,size_t);
+@@ -80,8 +81,20 @@
  static guillotine_fast_call_bind_v1 fc_bind;
  static const struct evmc_host_interface callbacks;
  static Res fast_call(H *h,guillotine_fast_call_req_v1 *req);
@@ -40,7 +48,19 @@
  static void invalidate_warm_hints(HostThread *ts){
   for(int i=0;i<ts->warm.count;i++)ts->warm.states[i]=0;
  }
-@@ -206,12 +218,12 @@
+@@ -117,6 +130,11 @@
+  int wc=ts->wb.count;
+  int pre=ts->wb.pre_commits;
+  int pc=ts->commits;
++ if((wc|pre|pc)==0){
++  int status=goWBLoadFast(h->id,(uint8_t*)addr,(uint8_t*)k,original,current);
++  if(status!=0 && status!=1)h->failed=1;
++  return status;
++ }
+  uint8_t *waddr=NULL,*wdata=NULL;
+  if(wc>0){
+   waddr=ts->wb.addr.bytes;
+@@ -206,12 +224,12 @@
  static int set(H*h,const A*a,const W*k,const W*v){ Query q={.op=SET,.a=*a,.k=*k,.v=*v}; query(h,&q);return q.n; }
  static W balance(H*h,const A*a){ Query q={.op=BALANCE,.a=*a}; query(h,&q);return q.v; }
  static size_t size(H*h,const A*a){
@@ -55,7 +75,7 @@
    memcpy(p,h->hint_code23,23);
    return 23;
   }
-@@ -221,7 +233,7 @@
+@@ -221,7 +239,7 @@
  static void free_output(const Res*r){free((void*)r->output_data);}
  static void record_warm_entry(HostThread *ts,const A *a,size_t len,const uint8_t *code23,uint8_t state){
   for(int i=0;i<ts->warm.count;i++){
@@ -64,7 +84,7 @@
     if(state!=0){
      ts->warm.lens[i]=len;
      ts->warm.states[i]=state;
-@@ -238,9 +250,25 @@
+@@ -238,9 +256,25 @@
    if(state==2 && code23)memcpy(ts->warm.code23[idx],code23,23);
   }
  }
@@ -92,7 +112,7 @@
   int saved_warm=ts->warm.count;
   H ch;
   ch.id=h->id;
-@@ -251,32 +279,33 @@
+@@ -251,32 +285,33 @@
   ch.failed=0;
   ch.allow_direct=1;
   ch.allow_logs=h->allow_logs;
@@ -134,7 +154,7 @@
     uint8_t *buf=NULL;
     int buf_heap=0;
     if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
-@@ -291,13 +320,13 @@
+@@ -291,13 +326,13 @@
      ch.failed=1;
      cres=(Res){.status_code=-1};
     } else {
@@ -150,7 +170,7 @@
      }
  #ifdef GUILLOTINE_HASH_AUDIT
      if(!miss && cres.status_code==EVMC_SUCCESS)
-@@ -312,8 +341,8 @@
+@@ -312,8 +347,8 @@
     ? exec_into(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len,h->call_out,HOST_INLINE_OUT)
     : ts->vm->execute(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len);
   }
@@ -161,7 +181,7 @@
   if(ch.failed){
    ts->wb.count=0;
    ts->wb.pre_commits=0;
-@@ -364,7 +393,21 @@
+@@ -364,7 +399,21 @@
   return cres;
  }
  static Res run_direct_child(H *h,int32_t depth,int64_t gas,const uint8_t *input_data,size_t input_size,Query *q,size_t saved_code_used){
@@ -184,7 +204,7 @@
  }
  static Res run_direct_create(H *h,const Msg *m,Query *q){
   HostThread *ts=h->ts;
-@@ -499,12 +542,11 @@
+@@ -499,12 +548,11 @@
                    (tls_stack.on_deep || !needs_deep_stack(m->depth));
   Query q={.op=CALL,.msg=m,.call_out=h->call_out,.call_out_cap=HOST_INLINE_OUT,.has_hashed_exec=(exec_into_hashed!=NULL)};
   HostThread *ts=h->ts;
@@ -193,13 +213,12 @@
   if(try_direct){
    q.try_direct=1;
    if(!is_create){
--   if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
+    if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
 -   saved_code_used=ts->code_used;
-+   if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
     if(ts->code_buf && ts->code_used<HOST_CODE_BUF_CAP){
      q.code_dst=ts->code_buf+ts->code_used;
      q.code_cap=HOST_CODE_BUF_CAP-ts->code_used;
-@@ -578,7 +620,7 @@
+@@ -578,7 +626,7 @@
   HostThread *ts=h->ts;
   if(h->allow_direct){
    for(int i=0;i<ts->warm.count;i++){
@@ -208,7 +227,7 @@
      if(ts->warm.states[i]!=0){
       h->hint_addr=*a;
       h->hint_len=ts->warm.lens[i];
-@@ -671,8 +713,9 @@
+@@ -671,8 +719,9 @@
   }
   HostThread *ts=h->ts;
   h->hint_state=0;
@@ -219,7 +238,7 @@
     if(ts->warm.states[i]==1 || !req->prague_delegation){
      uint64_t rem=req->available_gas;
      uint64_t max_fwd=rem - rem/64;
-@@ -697,6 +740,7 @@
+@@ -697,6 +746,7 @@
      };
      return call(h,&m);
     }
@@ -227,7 +246,7 @@
     break;
    }
   }
-@@ -735,6 +779,7 @@
+@@ -735,6 +785,7 @@
   fc.code_heap=0;
   fc.code_pinned=0;
   fc.direct_has_hash=0;
@@ -235,20 +254,19 @@
   fc.has_hashed_exec=(exec_into_hashed!=NULL);
   fc.wb_failed=0;
   fc.fc_has_delegate=0;
-@@ -745,10 +790,9 @@
+@@ -745,10 +796,9 @@
   fc.call_out_inline=0;
   fc.code_dst=NULL;
   fc.code_cap=0;
 - size_t saved_code_used=0;
 + size_t saved_code_used=ts->code_used;
   if(try_direct){
--  if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
+   if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
 -  saved_code_used=ts->code_used;
-+  if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
    if(ts->code_buf && ts->code_used<HOST_CODE_BUF_CAP){
     fc.code_dst=ts->code_buf+ts->code_used;
     fc.code_cap=HOST_CODE_BUF_CAP-ts->code_used;
-@@ -758,7 +802,19 @@
+@@ -758,7 +808,19 @@
   if(fc.wb_failed)h->failed=1;
   if(h->failed)return (Res){.status_code=-1};
   if(req->oog)return (Res){.status_code=EVMC_OUT_OF_GAS};
@@ -269,7 +287,7 @@
   if(fc.fc_has_delegate){
    record_warm_entry(ts,&fc.fc_delegate_addr,0,NULL,0);
   }
-@@ -772,7 +828,21 @@
+@@ -772,7 +834,21 @@
    }
    return fc.result;
   }
@@ -292,7 +310,7 @@
  }
  struct evmc_host_interface {
   bool (*exists)(H*,const A*);
-@@ -947,7 +1017,7 @@
+@@ -947,7 +1023,7 @@
    ts->logs.count=0;
    ts->logs.data_used=0;
    arg->pending_commits=pc;
@@ -301,7 +319,7 @@
    if(ts->wb.count>0){
     size_t wb_bytes=(size_t)ts->wb.count*HOST_WB_REC;
     if(!no_inline && cur_used+wb_bytes<=HOST_INLINE_OUT){
-@@ -1058,9 +1128,9 @@
+@@ -1058,9 +1134,9 @@
   }
  }
 

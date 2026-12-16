@@ -1139,6 +1139,19 @@ func (h *stateHost) WarmWithCodeHint(a s.Address) (bool, int, [23]byte, uint8) {
 	return h.db.GuillotineWarmWithCodeHint(a)
 }
 
+func (h *stateHost) ReadSlotInto(a *s.Address, k, original, current *s.Word) int32 {
+	o, c, warm, ok := h.db.GuillotineReadSlot(*a, *k)
+	if !ok {
+		return -1
+	}
+	*original = o
+	*current = c
+	if warm {
+		return 1
+	}
+	return 0
+}
+
 func (h *stateHost) ReadSlot(a s.Address, k s.Word) (orig, cur s.Word, warm, ok bool) {
 	return h.db.GuillotineReadSlot(a, k)
 }

@@ -527,6 +527,7 @@ type directCreator interface {
 }
 
 type fullHost interface {
+	ReadSlotInto(addr *Address, key, original, current *Word) int32
 	Host
 	writer
 	warmCodeHinter
@@ -1674,6 +1675,26 @@ func (st *HostStack) guardStorage(status *C.int, failed C.int) {
 	if st.fault != nil {
 		*status = failed
 	}
+}
+
+// Called only with no queued changes or direct commits. Pointers refer to
+// the EVMC call frame and must not be retained after this callback.
+//
+//export goWBLoadFast
+func goWBLoadFast(id C.uintptr_t, addr, key, original, current *C.uint8_t) (status C.int) {
+	if addr == nil || key == nil || original == nil || current == nil {
+		return -1
+	}
+	st := lookupHandle(uintptr(id))
+	defer st.guardStorage(&status, -1)
+	if st.fault != nil {
+		return -1
+	}
+	active := &st.active[len(st.active)-1]
+	if active.fh == nil {
+		return goWBLoadSlow(active, nil, addr, key, original, current, nil, nil, 0, 0, 0)
+	}
+	return C.int(active.fh.ReadSlotInto((*Address)(unsafe.Pointer(addr)), (*Word)(unsafe.Pointer(key)), (*Word)(unsafe.Pointer(original)), (*Word)(unsafe.Pointer(current))))
 }
 
 //export goWBLoad
