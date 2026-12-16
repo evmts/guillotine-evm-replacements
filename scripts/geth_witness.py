@@ -57,6 +57,42 @@ def coverage(raw, mode):
     return own
 
 
+COUNTERS = (
+    "jit_supported", "jit_enabled_total_sentinel", "keccak_cache", "threshold",
+    "native", "compiled", "interpreted", "compile_failures", "unhashed", "contention",
+    "enabled_total", "batched_total", "wb_frames", "misses", "hits", "stores",
+    "batches", "published", "barriers", "discarded", "failures", "peak_slots",
+)
+
+
+def execution_stats(stats, mode, raw):
+    """Reconcile the adapter's counters with a post-execution EVMC snapshot."""
+    bank = coverage(raw, mode)
+    if not isinstance(stats, dict) or set(stats) != {*COUNTERS, "replacement", "frames"}:
+        raise ValueError("missing or malformed execution stats")
+    replacement = mode == "guillotine"
+    if stats["replacement"] is not replacement:
+        raise ValueError("unexpected engine in execution stats")
+    frames = stats["frames"]
+    if (not isinstance(frames, list) or any(type(v) is not int for v in frames)
+            or tuple(frames) != struct.unpack("=12Q", raw)):
+        raise ValueError("execution stats disagree with coverage")
+    values = {name: stats[name] for name in COUNTERS}
+    if any(type(v) is not int or not 0 <= v < 2**64 for v in values.values()):
+        raise ValueError("invalid execution counter")
+    if not replacement:
+        if any(values.values()):
+            raise ValueError("unexpected EVMC activity in stock process")
+        return bank, values
+    if values["jit_supported"] != 1 or values["jit_enabled_total_sentinel"] != 2**64 - 1:
+        raise ValueError("unexpected EVMC process profile")
+    if any(values[k] for k in ("failures", "compile_failures", "unhashed", "contention")):
+        raise ValueError("EVMC failure or unaccounted execution path")
+    if values["native"] + values["interpreted"] != sum(bank) or values["wb_frames"] != sum(bank):
+        raise ValueError("EVMC and host frame totals differ")
+    return bank, values
+
+
 def verify(binary, library, line, witness, height, tmp):
     p = json.loads(line)["params"][0]
     expected = dict(number=height, hash=p["blockHash"], stateRoot=p["stateRoot"],
@@ -66,7 +102,7 @@ def verify(binary, library, line, witness, height, tmp):
     proof = tmp / "witness.rlp"
     block.write_bytes(line)
     proof.write_bytes(witness.read_bytes())
-    frames = {}
+    frames, stats = {}, {}
     for mode in ("stock", "guillotine"):
         counter = tmp / (mode + ".cov")
         counter.write_bytes(bytes(96))
@@ -76,13 +112,14 @@ def verify(binary, library, line, witness, height, tmp):
         result = subprocess.run([binary, block, proof], env=env, check=True,
                                 stdout=subprocess.PIPE, timeout=120)
         actual = json.loads(result.stdout)
+        receipt = actual.pop("stats", None) if isinstance(actual, dict) else None
         target = dict(expected, replacement=mode == "guillotine")
         if json.dumps(actual, sort_keys=True) != json.dumps(target, sort_keys=True):
             raise ValueError(f"{height} {mode} result mismatch")
-        frames[mode] = coverage(counter.read_bytes(), mode)
+        frames[mode], stats[mode] = execution_stats(receipt, mode, counter.read_bytes())
     if frames["stock"] != frames["guillotine"]:
         raise ValueError(f"{height} frame counts differ: {frames}")
-    return dict(expected, witness_sha256=digest(proof), frames=frames)
+    return dict(expected, witness_sha256=digest(proof), frames=frames, stats=stats)
 
 
 def main():

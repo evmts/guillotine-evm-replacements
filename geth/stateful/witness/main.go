@@ -152,9 +152,16 @@ func run() error {
 	if err := verify(b, &w); err != nil {
 		return err
 	}
+	stats, err := stateful.ExecutionStats()
+	if err != nil {
+		return err
+	}
+	// This legacy counter only covers the calling OS thread. Go may
+	// migrate between threads, so it cannot describe a whole block.
+	delete(stats, "tier1_entries")
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"number": b.NumberU64(), "hash": b.Hash(), "transactions": len(b.Transactions()), "gasUsed": b.GasUsed(),
-		"stateRoot": b.Root(), "receiptsRoot": b.ReceiptHash(), "replacement": stateful.Replacement,
+		"stateRoot": b.Root(), "receiptsRoot": b.ReceiptHash(), "replacement": stateful.Replacement, "stats": stats,
 	})
 }
 func main() {

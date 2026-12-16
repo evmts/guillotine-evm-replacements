@@ -58,6 +58,16 @@ Guillotine processes per block. Each uses sequential execution and Geth's
 state validator with no network reader. The output includes artifact hashes
 and matched host frame counts (user, nested, speculative, speculative nested,
 system, system nested). The opposite engine bank and speculative counters
-must be zero, with four Osaka system calls. These counters do not distinguish
-JIT from interpreted execution inside the library. This is a subset
-correctness check and cannot be used as a full-node performance result.
+must be zero, with four Osaka system calls. The driver compares the two host
+counter banks with a snapshot taken after block validation. For Guillotine it also requires native plus interpreted frames
+and writeback frames to each equal the number of host frames. Unhashed or
+contended execution, compilation failures and writeback failures reject the
+run. The stock process must have no EVMC activity.
+
+Re-run preparation and rebuild the witness binary to include the counters.
+The Linux signal receipt and the offline runner share the same collector.
+The offline output omits the thread-local Tier 1 dispatch count. The
+process-wide JIT sentinel is not an enablement flag. Use the native and
+interpreted counts to see which paths ran. Each block starts a new process,
+so these results cannot establish long-running cache hit rates or full-node
+performance.

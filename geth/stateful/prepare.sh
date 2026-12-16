@@ -45,6 +45,7 @@ fi
     done
     git apply --no-index --whitespace=error "$here/host.patch"
     cp "$here/host.go" core/vm/stateful/host.go
+    cp "$here/stats.go" core/vm/stateful/stats.go
     cp "$here/receipt_linux.go" core/vm/stateful/receipt_linux.go
     if [[ "$with_tests" == "1" ]]; then
         cp "$here/tests/bridge_test.go" core/vm/stateful/bridge_test.go

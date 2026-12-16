@@ -62,7 +62,11 @@ class WitnessTest(unittest.TestCase):
             counter.write_bytes(struct.pack("=12Q", *counts))
             result = dict(number=42, hash="h", stateRoot="s", receiptsRoot="r",
                           gasUsed=32, transactions=1, replacement=replacement)
+            result["stats"] = dict.fromkeys(runner.COUNTERS, 0)
+            result["stats"].update(replacement=replacement, frames=counts)
             if replacement:
+                result["stats"].update(jit_supported=1, jit_enabled_total_sentinel=2**64-1,
+                                       native=1, interpreted=sum(bank)-1, wb_frames=sum(bank))
                 result.update(changes)
             return subprocess.CompletedProcess(args, 0, json.dumps(result).encode())
 
@@ -83,3 +87,27 @@ class WitnessTest(unittest.TestCase):
     def test_frame_disagreement(self):
         with self.assertRaisesRegex(ValueError, "frame counts differ"):
             self.pair(extra=1)
+
+    def test_reconcile_tiers(self):
+        raw = struct.pack("=12Q", *([0] * 6), 1, 2, 0, 0, 4, 0)
+        receipt = dict(self.pair()["stats"]["guillotine"], replacement=True,
+                       frames=list(struct.unpack("=12Q", raw)))
+        for native in (0, 1, 7):
+            stats = dict(receipt, native=native, interpreted=7-native)
+            self.assertEqual(runner.execution_stats(stats, "guillotine", raw)[1]["native"], native)
+        for key, bad in [("native", True), ("compiled", -1), ("hits", 2**64),
+                         ("wb_frames", 6), ("interpreted", 7), ("native", 2),
+                         ("frames", [0] * 12), ("replacement", 1), ("jit_supported", 0),
+                         ("jit_enabled_total_sentinel", 1), ("unhashed", 1),
+                         ("failures", 1), ("compile_failures", 1), ("contention", 1)]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                runner.execution_stats(dict(receipt, **{key: bad}), "guillotine", raw)
+        for missing in (None, {}, {k: v for k, v in receipt.items() if k != "failures"}):
+            with self.assertRaises(ValueError):
+                runner.execution_stats(missing, "guillotine", raw)
+
+    def test_stock_cannot_report_engine_activity(self):
+        counts = [1, 2, 0, 0, 4, 0] + [0] * 6
+        stats = dict(self.pair()["stats"]["stock"], replacement=False, frames=counts, native=1)
+        with self.assertRaisesRegex(ValueError, "activity"):
+            runner.execution_stats(stats, "stock", struct.pack("=12Q", *counts))
