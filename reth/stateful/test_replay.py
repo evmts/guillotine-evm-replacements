@@ -10,9 +10,9 @@ class ParityTests(unittest.TestCase):
         fields = dict(stack=replay.STACK, frames=1, max_depth=0, gas=100,
                       revision=13, left=75, refund=0, output="0x", status="success",
                       stop="Return", children="0x00")
-        self.stock = [dict(fields, backend="evm2", system=i % 5 != 2, to=str(i % 5))
+        self.stock = [dict(fields, engine="stock", backend="evm2", system=i % 5 != 2, to=str(i % 5))
                       for i in range(45)]
-        self.candidate = [dict(x, backend="evmc", fusion="1", stop="Stop")
+        self.candidate = [dict(x, engine="guillotine", backend="evmc", fusion="1", stop="Stop")
                           for x in self.stock]
 
     def test_equivalent_empty_success(self):
@@ -26,6 +26,20 @@ class ParityTests(unittest.TestCase):
                 bad = deepcopy(self.candidate)
                 bad[0][name] = value
                 replay.verify_audit(self.stock, bad)
+
+    def test_wrong_engine_with_expected_backend(self):
+        for events, wrong in [(self.stock, "guillotine"), (self.candidate, "stock")]:
+            engine = events[0]["engine"]
+            events[0]["engine"] = wrong
+            with self.assertRaisesRegex(ValueError, "engine"):
+                replay.verify_audit(self.stock, self.candidate)
+            events[0]["engine"] = engine
+
+    def test_malformed_frame_types(self):
+        for key, value in dict(frames=True, system=1, max_depth=0.0, revision=13.0).items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                replay.verify_audit([dict(self.stock[0], **{key: value})] + self.stock[1:],
+                                    self.candidate)
 
     def test_nonempty_stop_is_not_return(self):
         self.candidate[0]["output"] = self.stock[0]["output"] = "0xff"
@@ -64,6 +78,10 @@ class ParityTests(unittest.TestCase):
             return f"RETH_EVMC_STATS {json.dumps(stats)}\nRETH_WB_STATS {json.dumps(wb)}"
 
         replay.verify_stats(report(ev))
+        for change in [dict(native=-1, interpreted=46), dict(native=True, interpreted=44),
+                       dict(native=0.5, interpreted=44.5)]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                replay.verify_stats(report(dict(ev, **change)))
         for field in ("failures", "unhashed", "contention", "native"):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 replay.verify_stats(report(dict(ev, **{field: 1})))
@@ -84,9 +102,17 @@ class ParityTests(unittest.TestCase):
 
     def test_missing_child_digest(self):
         a, b = self.stock[:7], self.candidate[:7]
+        for e in a + b:
+            e.update(frames=2, max_depth=1, system=False)
         for e in b:
             e.update(calls=1, tstore=1, logs=1)
         replay.verify_nested(a, b)
+        for field, bad in dict(engine="stock", backend="evm2", stack=1, fusion="0",
+                               revision=14, system=True, frames=1, max_depth=0, stop="Revert").items():
+            changed = deepcopy(b)
+            changed[0][field] = bad
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                replay.verify_nested(a, changed)
         b[0]["children"] = "0xff"
         with self.assertRaisesRegex(ValueError, "children"):
             replay.verify_nested(a, b)

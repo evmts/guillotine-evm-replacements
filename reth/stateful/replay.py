@@ -93,6 +93,9 @@ def verify_stats(log, frames=45):
 
     ev = record("RETH_EVMC_STATS")
     wb = record("RETH_WB_STATS")
+    for counters in (ev, wb):
+        for key, value in counters.items():
+            check(type(value) is int and value >= 0, ("invalid counter", key, value))
     check(ev["jit"] == ev["stats_available"] == ev["keccak_cache"] == wb["enabled"] == 1,
           "missing instrumentation or unexpected configuration")
     check(ev["native"] + ev["interpreted"] == wb["frames"] == frames, "frame count")
@@ -123,16 +126,26 @@ def verify_audit(stock, candidate):
         system = [x["to"] for x in group if x["system"]]
         check(len(system) == len(set(system)) == 4, "system execution coverage")
     for a, b in zip(stock, candidate):
-        check(a["backend"] == "evm2" and b["backend"] == "evmc", "unexpected backend")
-        check(a["stack"] >= STACK and b["stack"] >= STACK, "worker stack")
-        check(b["fusion"] == "1" and b["revision"] == 13 and b["frames"] == 1, "frame")
-        # EVMC_SUCCESS has no discriminator for STOP vs RETURN with zero bytes.
-        if a["stop"] != b["stop"]:
-            check(a["stop"] == "Return" and b["stop"] == "Stop"
-                  and a["status"] == "success" and a["output"] == "0x", "halt mismatch")
-        for field in ("system", "to", "gas", "left", "status", "output", "refund",
-                      "revision", "frames", "max_depth", "children"):
-            check(a[field] == b[field], (field, a[field], b[field]))
+        verify_pair(a, b, frames=1)
+
+
+def verify_pair(a, b, frames):
+    check(a["engine"] == "stock" and b["engine"] == "guillotine", "unexpected engine")
+    check(a["backend"] == "evm2" and b["backend"] == "evmc", "unexpected backend")
+    for event in (a, b):
+        check(type(event["system"]) is bool, "system flag")
+        for key in ("stack", "revision", "frames", "max_depth", "gas", "left", "refund"):
+            check(type(event[key]) is int, ("invalid execution field", key))
+        check(event["stack"] >= STACK, "worker stack")
+    check(b["fusion"] == "1" and b["revision"] == 13, "unexpected execution configuration")
+    check(b["frames"] == frames and b["max_depth"] == frames - 1, "frame")
+    # EVMC_SUCCESS has no discriminator for STOP vs RETURN with zero bytes.
+    if a["stop"] != b["stop"]:
+        check(a["stop"] == "Return" and b["stop"] == "Stop"
+              and a["status"] == "success" and a["output"] == "0x", "halt mismatch")
+    for field in ("system", "to", "gas", "left", "status", "output", "refund",
+                  "revision", "frames", "max_depth", "children"):
+        check(a[field] == b[field], (field, a[field], b[field]))
 
 
 def nested_checks(call, coverage):
@@ -177,9 +190,8 @@ def verify_nested(stock, candidate):
     check(all(x["calls"] == 1 for x in candidate), "call callback missing")
     check(candidate[0]["tstore"] and candidate[3]["logs"], "transient or log callback missing")
     for a, b in zip(stock, candidate):
-        check(a["backend"] == "evm2" and b["backend"] == "evmc", "nested backend")
-        for field in ("to", "gas", "left", "status", "refund", "output", "children"):
-            check(a[field] == b[field], ("nested", field))
+        verify_pair(a, b, frames=2)
+        check(b["system"] is False, "unexpected system invocation in nested probe")
 
 
 def run(args, rows, mode, tag, audit=False):
