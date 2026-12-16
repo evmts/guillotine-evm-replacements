@@ -1044,16 +1044,10 @@ func (h *stateHost) PrepareDirectCreate(req s.DirectCreateReq) s.DirectCreatePre
 	}
 	db.SetNonce(caller, nonce+1, tracing.NonceChangeContractCreator)
 	db.AddAddressToAccessList(contractAddr)
-	contractHash := db.GetCodeHash(contractAddr)
-	if db.GetNonce(contractAddr) != 0 || (contractHash != (common.Hash{}) && contractHash != types.EmptyCodeHash) {
+	jLen, revLen, ok := db.GuillotineBeginCreate(contractAddr)
+	if !ok {
 		return s.DirectCreatePrep{Mode: 4}
 	}
-	jLen, revLen := db.GuillotineJournalMark()
-	if !db.Exist(contractAddr) {
-		db.CreateAccount(contractAddr)
-	}
-	db.CreateContract(contractAddr)
-	db.SetNonce(contractAddr, 1, tracing.NonceChangeNewContract)
 	e.Context.Transfer(db, caller, contractAddr, valPtr, &e.chainRules)
 	h.ensureDirectFrames()
 	h.directFrames = append(h.directFrames, directFrame{

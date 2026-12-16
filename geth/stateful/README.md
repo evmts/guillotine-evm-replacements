@@ -20,6 +20,8 @@ Code metadata is local to a worker slot. A lookup checks all 32 bytes of the cod
 
 The worker cache test runs nested code on a second OS thread while the first stays pinned. It covers 23, 256, 257 and 16,384 byte contracts and delegated code. Append `--require-hashed` to the verification command for a frame library. A separate instrumented run requires both a cold retry and an omitted-code hit. The timing binary excludes these diagnostics.
 
+Direct creation uses a single destination lookup. The journal mark follows the creator nonce increment and address warming. Failed initcode rolls back the new contract flag, account creation and destination nonce. `TestCreateTargetJournal` compares fresh and prefunded destinations, failed initcode, and code and nonce collisions with stock Geth.
+
 ## Build & Verify
 
 Build the shared EVMC library (`control`, `reuse`, or `workspace`) using [`../../evmc/stateful/prepare.sh`](../../evmc/stateful/README.md), then prepare and verify Geth:
