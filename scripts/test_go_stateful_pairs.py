@@ -25,6 +25,21 @@ class GoPairs(unittest.TestCase):
         with self.assertRaises(ValueError):
             check("MultiInitcodeCreate", dict(stock=(12, 0), guillotine=(12, 0)), 10)
 
+    def test_exact_frame_counts_including_setup(self):
+        check = runner["checked_counts"]
+        for case, iters, roots, nested in [
+                ("ERC20Transfer", 1, 4, 0), ("ERC20Transfer", 10, 17, 0),
+                ("Repeated16KiB", 1, 2, 0), ("Repeated16KiB", 10, 13, 0),
+                ("NestedStorageD4", 10, 13, 52), ("Nested16KiBD4", 1, 2, 8),
+                ("MultiInitcodeCreate", 1, 3, 2), ("MultiInitcodeCreate", 10, 15, 13)]:
+            with self.subTest(case=case, iterations=iters):
+                pair = dict.fromkeys(("stock", "guillotine"), (roots, nested))
+                self.assertEqual(check(case, pair, iters), (roots, nested))
+                for delta in (-1, 1):
+                    for bad in ((roots + delta, nested), (roots, nested + delta)):
+                        with self.assertRaises(ValueError):
+                            check(case, dict.fromkeys(pair, bad), iters)
+
     def test_rejects_missing_mismatched_and_duplicate_timings(self):
         line = "BenchmarkStatefulWorkloads/Repeated16KiB-2 100 12.3 ns/op 10 B/op\n"
         self.assertEqual(runner["timing"](line, "Repeated16KiB", 100), 12.3)
