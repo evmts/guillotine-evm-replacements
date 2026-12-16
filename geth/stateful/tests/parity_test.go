@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 )
 
@@ -770,5 +772,107 @@ func TestAccessListVisibility(t *testing.T) {
 			t.Fatalf("revert=%t addressWarm=%t slotWarm=%t", revert, addressWarm, slotWarm)
 		}
 		t.Logf("parity access-list revert=%t gas=%d address=%t slot=%t", revert, gas, addressWarm, slotWarm)
+	}
+}
+
+// The metadata table belongs to a worker slot, but the engine's code cache
+// belongs to an OS thread. Reuse a slot across threads to force a cold retry.
+func TestWorkerCodeCache(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	cfg := newOsakaTestCfg(t)
+	parent := common.HexToAddress("0xbc11")
+	target := common.HexToAddress("0xbc12")
+	codeAddr := common.HexToAddress("0xbc13")
+	for _, addr := range []common.Address{parent, target, codeAddr} {
+		cfg.State.CreateAccount(addr)
+	}
+	call, err := hex.DecodeString(fmt.Sprintf("60205f5f5f5f73%x5af15060205ff3", target[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.State.SetCode(parent, call, tracing.CodeChangeUnspecified)
+	check := func(t *testing.T, size int, label string) {
+		t.Helper()
+		got, gas, err := Call(parent, nil, cfg)
+		want := common.BigToHash(big.NewInt(int64(size)))
+		if err != nil || !bytes.Equal(got, want[:]) {
+			t.Fatalf("%s size=%d out=%x err=%v", label, size, got, err)
+		}
+		t.Logf("parity worker-code %s size=%d gas=%d out=%x", label, size, gas, got)
+	}
+	// CODESIZE must describe the resolved code on both hits and misses.
+	for _, size := range []int{23, 256, 257, 16384} {
+		code := make([]byte, size)
+		copy(code, []byte{0x38, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3})
+		cfg.State.SetCode(target, code, tracing.CodeChangeUnspecified)
+		check(t, size, "first")
+		check(t, size, "warm")
+		if size == 16384 {
+			// The parent goroutine stays locked to its original thread.
+			t.Run("cold", func(t *testing.T) {
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
+				check(t, size, "new-thread")
+				check(t, size, "new-thread-warm")
+			})
+			cfg.State.SetCode(codeAddr, code, tracing.CodeChangeUnspecified)
+			cfg.State.SetCode(target, types.AddressToDelegation(codeAddr), tracing.CodeChangeUnspecified)
+			check(t, size, "delegated")
+		}
+	}
+}
+
+// A failed child CREATE retains the factory nonce and target warmth. A
+// prefunded destination must keep its balance on both success and failure.
+func TestCreateTargetJournal(t *testing.T) {
+	for _, name := range []string{"absent", "funded", "revert", "funded-revert", "nonce", "code"} {
+		cfg := newOsakaTestCfg(t)
+		factory := common.HexToAddress("0xe122")
+		target := crypto.CreateAddress(factory, 0)
+		db := cfg.State
+		db.CreateAccount(factory)
+		// Store initcode at the end of word zero, CREATE, return the result.
+		init := "6360015ff35f526004601c"
+		if strings.HasSuffix(name, "revert") {
+			init = "625f5ffd5f526003601d"
+		}
+		db.SetCode(factory, common.FromHex(init+"5ff05f5260205ff3"), tracing.CodeChangeUnspecified)
+		funded := name != "absent" && name != "revert"
+		var balance uint64
+		if funded {
+			balance = 37
+			db.CreateAccount(target)
+			db.SetBalance(target, uint256.NewInt(balance), tracing.BalanceChangeUnspecified)
+		}
+		if name == "nonce" {
+			db.SetNonce(target, 7, tracing.NonceChangeUnspecified)
+		}
+		if name == "code" {
+			db.SetCode(target, []byte{0xfe}, tracing.CodeChangeUnspecified)
+		}
+		out, left, err := Call(factory, nil, cfg)
+		success := name == "absent" || name == "funded"
+		var result common.Address
+		var nonce uint64
+		var code []byte
+		switch {
+		case success:
+			result, nonce, code = target, 1, []byte{0}
+		case name == "nonce":
+			nonce = 7
+		case name == "code":
+			code = []byte{0xfe}
+		}
+		if err != nil || len(out) != 32 || common.BytesToHash(out) != common.BytesToHash(result[:]) ||
+			db.GetNonce(factory) != 1 || !db.AddressInAccessList(target) ||
+			db.Exist(target) != (funded || success) || db.IsNewContract(target) != success ||
+			db.GetNonce(target) != nonce || !db.GetBalance(target).Eq(uint256.NewInt(balance)) ||
+			!bytes.Equal(db.GetCode(target), code) {
+			t.Fatalf("%s out=%x err=%v callerNonce=%d warm=%v exists=%v fresh=%v nonce=%d balance=%s code=%x",
+				name, out, err, db.GetNonce(factory), db.AddressInAccessList(target), db.Exist(target),
+				db.IsNewContract(target), db.GetNonce(target), db.GetBalance(target), db.GetCode(target))
+		}
+		t.Logf("parity create-target %s left=%d out=%x", name, left, out)
 	}
 }

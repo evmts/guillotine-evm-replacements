@@ -43,6 +43,7 @@ fi
     for f in evmc_guillotine.h profile.h tier2.h writeback.h worker.h host.h host.c; do
         cp "$shared/$f" "core/vm/stateful/$f"
     done
+    git apply --no-index --whitespace=error "$here/host.patch"
     cp "$here/host.go" core/vm/stateful/host.go
     cp "$here/receipt_linux.go" core/vm/stateful/receipt_linux.go
     if [[ "$with_tests" == "1" ]]; then

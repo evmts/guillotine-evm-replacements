@@ -217,3 +217,28 @@ func (s *StateDB) GuillotineWarmAndDirectCall(caller, target common.Address, nee
 	}
 	return warm, nil, false, 0, code23, 0
 }
+
+// GuillotineBeginCreate checks the collision rule and initializes the target
+// with one account lookup. The caller must journal its nonce increment and
+// warm the target before this mark. Those changes survive a failed creation.
+func (s *StateDB) GuillotineBeginCreate(addr common.Address) (journalLen, revLen int, ok bool) {
+	obj := s.getStateObject(addr)
+	if obj != nil {
+		hash := common.BytesToHash(obj.CodeHash())
+		if obj.Nonce() != 0 || (hash != (common.Hash{}) && hash != types.EmptyCodeHash) {
+			return 0, 0, false
+		}
+	}
+	journalLen, revLen = s.GuillotineJournalMark()
+	if obj == nil {
+		obj = s.createObject(addr)
+	}
+	// Preserve StateDB.CreateContract's EIP-6780 mark, including rollback
+	// for an existing account funded before deployment.
+	if !obj.newContract {
+		obj.newContract = true
+		s.journal.createContract(addr)
+	}
+	obj.SetNonce(1)
+	return journalLen, revLen, true
+}

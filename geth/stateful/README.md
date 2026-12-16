@@ -12,6 +12,16 @@ Reproducible, full-node stateful integration of Guillotine (`evmts/guillotine` p
 - `prepare.sh`: Exports a clean patched Geth tree from an upstream checkout or tarball without mutating the source tree.
 - `verify.sh` & `tests/`: Standalone CGO `-race` tests (`bridge_test.go`, `isolation_test.go`) and full `core/vm/runtime` differential parity & benchmark suites (`guillotine_host_test.go`, `deep_runtime_test.go`, `parity_test.go`).
 
+## Cached runtime calls
+
+The Geth-specific changes in `host.patch` apply after the shared host files are copied. With the hashed EVMC entry point available, the host can pass the code hash and size on repeat calls. A cold engine cache requests the resolved bytes before execution. A missing entry point keeps the bytecode path. Both paths use Guillotine.
+
+Code metadata is local to a worker slot. A lookup checks all 32 bytes of the code hash. The host reads 23-byte delegation designators from state and skips the metadata shortcut when collecting a witness. Geth's StateDB journals account and slot warming, including reverts. The verification suite checks that successful storage reads remain visible through the access list.
+
+The worker cache test runs nested code on a second OS thread while the first stays pinned. It covers 23, 256, 257 and 16,384 byte contracts and delegated code. Append `--require-hashed` to the verification command for a frame library. A separate instrumented run requires both a cold retry and an omitted-code hit. The timing binary excludes these diagnostics.
+
+Direct creation uses a single destination lookup. The journal mark follows the creator nonce increment and address warming. Failed initcode rolls back the new contract flag, account creation and destination nonce. `TestCreateTargetJournal` compares fresh and prefunded destinations, failed initcode, and code and nonce collisions with stock Geth.
+
 ## Build & Verify
 
 Build the shared EVMC library (`control`, `reuse`, or `workspace`) using [`../../evmc/stateful/prepare.sh`](../../evmc/stateful/README.md), then prepare and verify Geth:
