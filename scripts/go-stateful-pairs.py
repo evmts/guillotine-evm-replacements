@@ -93,16 +93,22 @@ def qualify(args):
 
 def checked_counts(name, counts, iterations):
     root, nested = counts["stock"]
-    if counts["guillotine"] != counts["stock"] or root < iterations:
-        raise ValueError(f"{name}: unmatched or incomplete execution {counts}")
+    if name not in WORKLOADS or counts["guillotine"] != counts["stock"]:
+        raise ValueError(f"{name}: unmatched or unknown workload {counts}")
+    # Go runs one calibration iteration, then N iterations unless N == 1.
+    # Each invocation also executes the fixture setup before ResetTimer.
+    runs = 1 if iterations == 1 else 2
+    timed = iterations + runs - 1
+    # ERC20 deploys, mints and transfers. The factory creates once and
+    # verifies its deployment separately. All other workloads warm up once.
+    setup = {"ERC20Transfer": 3, "MultiInitcodeCreate": 2}.get(name, 1)
+    expected_root = timed + runs * setup
+    if root != expected_root:
+        raise ValueError(f"{name}: expected {expected_root} root frames, got {root}")
     if name.startswith("Nested"):
         expected = int(name.rsplit("D", 1)[1]) * root
     elif name == "MultiInitcodeCreate":
-        # One nested create per factory invocation plus a separate deployment
-        # verification call in each benchmark calibration.
-        if nested < iterations:
-            raise ValueError(f"{name}: missing creates {counts}")
-        return root, nested
+        expected = timed + runs
     else:
         expected = 0
     if nested != expected:
