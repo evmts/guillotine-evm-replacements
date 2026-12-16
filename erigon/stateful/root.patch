@@ -1,6 +1,6 @@
 --- a/execution/vm/stateful/host.h
 +++ b/execution/vm/stateful/host.h
-@@ -1,12 +1,27 @@
+@@ -1,12 +1,28 @@
  #include "evmc_guillotine.h"
  #include <stdlib.h>
 +#define HOST_INLINE_IN 256
@@ -9,8 +9,10 @@
  #define HOST_WB_REC 96
  #define HOST_LOG_INLINE 16
  #define HOST_LOG_DATA_CAP 2048
-+#define EVMC_NEED_CODE (-98)
- #define EVMC_NEED_DEEP_STACK (-99)
+-#define EVMC_NEED_DEEP_STACK (-99)
++// Retry reasons are internal to the bridge and cannot alias engine statuses.
++#define RET_FLAG_NEED_CODE (1u << 4)
++#define RET_FLAG_NEED_DEEP_STACK (1u << 5)
  #define HOST_MAX_INLINE_DEPTH 64
 +#define EXEC_FLAG_STATIC       (1u << 0)
 +#define EXEC_FLAG_VALUE_ZERO   (1u << 1)
@@ -28,7 +30,7 @@
  typedef evmc_address A;
  typedef evmc_bytes32 W;
  typedef struct evmc_message Msg;
-@@ -38,25 +53,38 @@
+@@ -38,25 +54,38 @@
   W topics[4];
  } LogRec;
  typedef struct {
@@ -77,7 +79,7 @@
  } ExecArg;
  typedef struct {
   int op; A a,b; W k,v; uint64_t n; uint8_t *data; size_t len; W *topics;
-@@ -136,7 +164,7 @@
+@@ -136,7 +165,7 @@
   Res result;
  } FastCallCtx;
  enum { EXISTS=1,GET,SET,BALANCE,SIZE,HASH,COPY,DESTROY,CALL,BLOCKHASH,LOG,WARM,SLOT,TLOAD,TSTORE,FAST_CALL,TXCTX };
@@ -462,10 +464,11 @@
       dep_gas<=(uint64_t)cres.gas_left){
     cres.gas_left-=(int64_t)dep_gas;
 -   if(__builtin_expect(ts->logs.count>0,0)){
-+   if(__builtin_expect(ts->log_count>0,0)){
-     if(!flush_logs_c(h)){
+-    if(!flush_logs_c(h)){
 -     ts->wb.count=0;
 -     ts->wb.pre_commits=0;
++   if(__builtin_expect(ts->log_count>0,0)){
++    if(!flush_logs_c(h)){
 +     ts->wb_count=0;
 +     ts->wb_pre_commits=0;
       ts->commits=0;
@@ -653,7 +656,7 @@
    const char *jit=getenv("BENCH_JIT");
    if(!jit)jit="1";
    if(strcmp(jit,"0")&&strcmp(jit,"1"))abort();
-@@ -849,11 +868,224 @@
+@@ -849,11 +868,230 @@
    ts=(HostThread*)calloc(1,sizeof(HostThread));
    if(!ts||pthread_setspecific(key,ts))abort();
    ts->vm=vm;
@@ -665,6 +668,14 @@
 +  tls_host.ts=ts;
 + }
 + return ts;
++}
++// Validate the result before copying any VM-owned bytes into Go buffers.
++static inline int valid_host_result(const Res *r,const ExecArg *arg,int64_t gas){
++ if(r->gas_left<0 || r->gas_left>gas)return 0;
++ if(r->status_code!=EVMC_SUCCESS && r->gas_refund!=0)return 0;
++ if(!r->output_size)return 1;
++ if(r->status_code!=EVMC_SUCCESS && r->status_code!=EVMC_REVERT)return 0;
++ return r->output_data!=NULL && (r->output_data!=arg->out || r->output_size<=HOST_INLINE_OUT);
 +}
 +static __attribute__((noinline)) void finish_big_output_c(H *h,ExecArg *arg,Res *res){
 + if(res->output_data!=NULL){
@@ -785,8 +796,8 @@
 + if(can_inline_out){
 +  if(res->output_data!=arg->out){
 +   memcpy(arg->out,res->output_data,res->output_size);
-+   if(res->release)res->release(res);
 +  }
++  if(res->release)res->release(res);
 +  arg->ret_flags|=RET_FLAG_COPIED;
 + } else if(res->output_size>0){
 +  finish_big_output_c(h,arg,res);
@@ -802,13 +813,11 @@
 + int rev=arg->rev;
 + if(__builtin_expect((osaka_only && rev!=14) || (unsigned)(rev-12)>2u,0))abort();
 + if(__builtin_expect(!exec_into_hashed,0)){
-+  arg->ret_flags=RET_FLAG_NO_HASHED_API;
-+  arg->res_status=EVMC_NEED_CODE;
++  arg->ret_flags=RET_FLAG_NO_HASHED_API|RET_FLAG_NEED_CODE;
 +  return;
 + }
 + if(__builtin_expect(ts->invoke_depth!=0,0)){
-+  arg->ret_flags=0;
-+  arg->res_status=EVMC_NEED_CODE;
++  arg->ret_flags=RET_FLAG_NEED_CODE;
 +  return;
 + }
 + uint16_t ef=arg->exec_flags;
@@ -840,10 +849,10 @@
 + if(__builtin_expect(ts->root_cache_miss!=0,0)){
 +  if(res->release)res->release(res);
 +  ts->invoke_depth=0;
-+  arg->ret_flags=0;
-+  arg->res_status=EVMC_NEED_CODE;
++  arg->ret_flags=RET_FLAG_NEED_CODE;
 +  return;
 + }
++ if(__builtin_expect(!valid_host_result(res,arg,msg->gas),0))h->failed=1;
 + if(__builtin_expect(h->failed || res->status_code!=EVMC_SUCCESS || (ts->pending_lo | ts->pending_hi)!=0,0)){
 +  finish_root_slow(ts,h,arg,res);
 +  return;
@@ -859,8 +868,8 @@
 + } else if(__builtin_expect(osz<=HOST_INLINE_OUT && res->output_data!=NULL,1)){
 +  if(__builtin_expect(res->output_data!=arg->out,0)){
 +   memcpy(arg->out,res->output_data,osz);
-+   if(res->release)res->release(res);
 +  }
++  if(res->release)res->release(res);
 +  arg->ret_flags=RET_FLAG_COPIED;
 + } else {
 +  arg->ret_flags=0;
@@ -880,7 +889,7 @@
    root_tx=(Tx){
     .price=arg->tx.price,
     .origin=arg->tx.origin,
-@@ -877,49 +1109,51 @@
+@@ -877,141 +1115,163 @@
    root_tx.initcodes=NULL;
    root_tx.n=0;
   }
@@ -942,10 +951,11 @@
    .code_size=0,
   };
 - int no_inline=arg->no_inline;
-+ int no_inline=(ef&EXEC_FLAG_NO_INLINE)!=0;
-  Res result;
+- Res result;
 - if(exec_into_hashed && arg->has_code_hash){
 -  result=exec_into_hashed(ts->vm,&callbacks,&h,rev,&msg,code,len,&arg->code_hash,no_inline?NULL:arg->out,no_inline?0:HOST_INLINE_OUT,NULL);
++ int no_inline=(ef&EXEC_FLAG_NO_INLINE)!=0;
++ Res result;
 + if(exec_into_hashed && (ef&EXEC_FLAG_HAS_HASH)){
 +  result=exec_into_hashed(ts->vm,&callbacks,&h,rev,&msg,code,arg->code_len,&arg->code_hash,no_inline?NULL:arg->out,no_inline?0:HOST_INLINE_OUT,NULL);
   } else if(!no_inline && exec_into){
@@ -957,9 +967,10 @@
   }
   arg->wb_count=0;
   arg->log_count=0;
-@@ -927,91 +1161,110 @@
+  arg->log_data_len=0;
   arg->pre_commits=0;
   arg->pending_commits=0;
++ if(__builtin_expect(!valid_host_result(&result,arg,msg.gas),0))h.failed=1;
   if(h.failed){
 -  ts->wb.count=0;
 -  ts->wb.pre_commits=0;
@@ -1088,11 +1099,12 @@
   if(can_inline_out){
    if(result.output_data!=arg->out){
     memcpy(arg->out,result.output_data,result.output_size);
-    if(result.release)result.release(&result);
+-   if(result.release)result.release(&result);
    }
 -  result.output_data=NULL;
 -  result.release=NULL;
 -  arg->copied=1;
++  if(result.release)result.release(&result);
 +  arg->ret_flags|=RET_FLAG_COPIED;
 + } else if(result.output_size>0){
 +  finish_big_output_c(&h,arg,&result);
@@ -1112,7 +1124,7 @@
 
  // The Go entry point locks this foreign thread for its lifetime. All
  // jobs and results cross synchronized Go channels, never an async C pointer.
-@@ -1050,11 +1303,11 @@
+@@ -1050,11 +1310,11 @@
   }
  #endif
   if(lo!=0 && hi>lo && sp>lo && sp<hi){
@@ -1128,7 +1140,7 @@
   }
  }
 
-@@ -1066,15 +1319,15 @@
+@@ -1066,15 +1326,15 @@
   if(depth<3)return 0;
   volatile char probe=0;
   uintptr_t sp=(uintptr_t)&probe;
@@ -1149,7 +1161,7 @@
   goDeepWorker((uintptr_t)opaque);
   return NULL;
  }
-@@ -1089,13 +1342,16 @@
+@@ -1089,13 +1349,15 @@
   if(pthread_attr_destroy(&attr))abort();
   return err;
  }
@@ -1164,8 +1176,7 @@
 + HostThread *ts=tls_host.ts;
 + if(__builtin_expect(!ts,0))ts=ensure_host_thread();
 + if(__builtin_expect(arg->depth>0 && !tls_host.on_deep && needs_deep_stack(arg->depth),0)){
-+  arg->ret_flags=0;
-+  arg->res_status=EVMC_NEED_DEEP_STACK;
++  arg->ret_flags=RET_FLAG_NEED_DEEP_STACK;
 +  return;
   }
 - return invoke(id,arg,code,len,input,n,hashes,rev);

@@ -481,6 +481,7 @@ func (stack *HostStack) pop() {
 	stack.active = stack.active[:n]
 	if n == 0 {
 		if cap(stack.active) > len(stack.inlineActive) {
+			clear(stack.inlineActive[:])
 			stack.active = stack.inlineActive[:0]
 		}
 		if stack.pinned {
@@ -1663,6 +1664,7 @@ func executeLazyDeep(h Host, hashes []Word, reuse bool, m *Message, code []byte)
 func (stack *HostStack) AbortRoot() {
 	if n := len(stack.active); n > 0 {
 		if cap(stack.active) > len(stack.inlineActive) {
+			clear(stack.inlineActive[:])
 			clear(stack.active)
 			stack.active = stack.inlineActive[:0]
 		} else {
@@ -1698,6 +1700,7 @@ func (stack *HostStack) AbortRoot() {
 //go:noinline
 func (stack *HostStack) cleanupRootSlow() {
 	if cap(stack.active) > len(stack.inlineActive) {
+		clear(stack.inlineActive[:])
 		clear(stack.active)
 		stack.active = stack.inlineActive[:0]
 	} else {
@@ -1760,6 +1763,9 @@ func (stack *HostStack) takeBigOut(outBuf *[]byte) []byte {
 	out := stack.bigOut
 	stack.bigOut = nil
 	if outBuf != nil {
+		if len(out) > 0 && unsafe.SliceData(*outBuf) == unsafe.SliceData(out) {
+			return out
+		}
 		if buf := *outBuf; cap(buf) >= len(out) {
 			buf = buf[:len(out)]
 			copy(buf, out)
@@ -1910,17 +1916,23 @@ func ExecuteRoot(stack *HostStack, fh RootHost, rev int, from, to *Address, gas 
 	}
 	arg.exec_flags = C.uint16_t(ef)
 
+	if outBuf != nil {
+		stack.outBuf = outBuf
+	}
 	if hasCodeHash && inInline && len(hashes) == 0 && !stack.noHashed {
 		// Nested calls reuse this count even when the cache hits.
 		arg.hash_count = 0
 		C.execute_host_root(arg)
-		if arg.res_status == C.EVMC_NEED_CODE {
+		if arg.ret_flags&C.RET_FLAG_NEED_CODE != 0 {
 			stack.executeRootNeedCode(arg, code)
 		}
 	} else {
 		stack.executeRootFull(arg, code, input, hashes, inInline)
 	}
 
+	if outBuf != nil {
+		stack.outBuf = nil
+	}
 	status = int(arg.res_status)
 	rflags := uint16(arg.ret_flags)
 	if rflags&C.RET_FLAG_HAS_PENDING != 0 {
@@ -2095,7 +2107,7 @@ func executeNative(h Host, t *Tx, reuse bool, hashes []Word, m *Message, code []
 	stack.outBuf = prevOutBuf
 
 	status := int(arg.res_status)
-	if status == C.EVMC_NEED_DEEP_STACK {
+	if arg.ret_flags&C.RET_FLAG_NEED_DEEP_STACK != 0 {
 		return Result{}, true
 	}
 	rflags := uint16(arg.ret_flags)

@@ -94,3 +94,39 @@ func TestFirstBytecodeBelowBoundary(t *testing.T) {
 		t.Fatal(fault)
 	}
 }
+
+// Growing active copies pointers out of inlineActive. Releasing the new
+// slice alone leaves the original host references in the reusable stack.
+func TestHostStackSpillRelease(t *testing.T) {
+	for _, method := range []string{"pop", "abort", "cleanup"} {
+		t.Run(method, func(t *testing.T) {
+			var stack HostStack
+			for i := 0; i <= len(stack.inlineActive); i++ {
+				stack.push(&fakeHost{})
+			}
+			if cap(stack.active) <= len(stack.inlineActive) {
+				t.Fatal("expected spill")
+			}
+			switch method {
+			case "pop":
+				for len(stack.active) > 0 {
+					stack.pop()
+				}
+			case "abort":
+				defer releaseHandle(stack.id)
+				stack.AbortRoot()
+			case "cleanup":
+				defer releaseHandle(stack.id)
+				stack.cleanupRootSlow()
+			}
+			if len(stack.active) != 0 || cap(stack.active) != len(stack.inlineActive) {
+				t.Fatal("stack still active")
+			}
+			for i, e := range stack.inlineActive {
+				if e.fh != nil || e.ext != nil {
+					t.Fatalf("retained slot %d", i)
+				}
+			}
+		})
+	}
+}
