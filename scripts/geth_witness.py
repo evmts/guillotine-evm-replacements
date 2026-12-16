@@ -133,8 +133,10 @@ def block_stats(snapshot, previous, mode):
     return execution_stats(delta, mode, struct.pack("=12Q", *delta["frames"]))
 
 
-def verify_sequence(binary, library, inputs, tmp):
+def verify_sequence(binary, library, inputs, tmp, *, timed=False, reverse=False):
     args, rows = [binary], []
+    if timed:
+        args.append("--timed")
     for height, line, witness in inputs:
         p = json.loads(line)["params"][0]
         expected = dict(number=height, hash=p["blockHash"], stateRoot=p["stateRoot"],
@@ -145,7 +147,8 @@ def verify_sequence(binary, library, inputs, tmp):
         proof.write_bytes(witness.read_bytes())
         args.extend([block, proof])
         rows.append(dict(expected, witness_sha256=digest(proof), frames={}, stats={}))
-    for mode in ("stock", "guillotine"):
+    modes = ("stock", "guillotine")
+    for mode in reversed(modes) if reverse else modes:
         counter = tmp / (mode + ".cov")
         counter.write_bytes(bytes(96))
         env = dict(os.environ, BENCH_MODE=mode, COVERAGE=str(counter),
@@ -160,7 +163,14 @@ def verify_sequence(binary, library, inputs, tmp):
         for row, line in zip(rows, lines):
             actual = json.loads(line)
             receipt = actual.pop("stats", None) if isinstance(actual, dict) else None
-            target = {k: v for k, v in row.items() if k not in ("witness_sha256", "frames", "stats")}
+            if timed:
+                elapsed = actual.pop("timing", None) if isinstance(actual, dict) else None
+                if (not isinstance(elapsed, dict) or set(elapsed) != {"process_ns", "validate_ns"}
+                        or any(type(v) is not int or v <= 0 for v in elapsed.values())):
+                    raise ValueError(f"{row['number']} {mode} invalid timing")
+                row.setdefault("timing", {})[mode] = elapsed
+            target = {k: v for k, v in row.items()
+                      if k not in ("witness_sha256", "frames", "stats", "timing")}
             target["replacement"] = mode == "guillotine"
             if json.dumps(actual, sort_keys=True) != json.dumps(target, sort_keys=True):
                 raise ValueError(f"{row['number']} {mode} result mismatch")
@@ -178,6 +188,26 @@ def verify(binary, library, line, witness, height, tmp):
     return verify_sequence(binary, library, [(height, line, witness)], tmp)[0]
 
 
+def paired_replay(binary, library, inputs, tmp, pairs):
+    """Run both modes in fresh processes, keeping prior timings out of each ratio."""
+    if pairs < 2 or pairs % 2:
+        raise ValueError("pairs must be positive and even")
+    samples = []
+    for i in range(pairs):
+        *prior, block = verify_sequence(binary, library, inputs, tmp, timed=True, reverse=i % 2 == 1)
+        # Keep all checks and per-run receipts. Only compare identical input
+        # sequences, even when a witness file changes between pairs.
+        identity = [(r["witness_sha256"], r["frames"]) for r in [*prior, block]]
+        if i == 0:
+            expected = identity
+        elif identity != expected:
+            raise ValueError("witness or frame counts changed between pairs")
+        ns = {mode: sum(values.values()) for mode, values in block["timing"].items()}
+        samples.append(dict(first="guillotine" if i % 2 else "stock", prior_blocks=prior,
+                            block=block, stock_over_guillotine=ns["stock"] / ns["guillotine"]))
+    return dict(number=block["number"], pairs=samples)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "library", "payloads", "witness_dir"):
@@ -185,7 +215,10 @@ def main():
     parser.add_argument("height", type=int, nargs="+")
     parser.add_argument("--prior-payloads", type=Path)
     parser.add_argument("--prior-height", type=int, action="append", default=[])
+    parser.add_argument("--pairs", type=int, help="time a positive even number of matched pairs per height")
     args = parser.parse_args()
+    if args.pairs is not None and (args.pairs < 2 or args.pairs % 2):
+        parser.error("--pairs must be positive and even")
     if bool(args.prior_payloads) != bool(args.prior_height):
         parser.error("supply both --prior-payloads and --prior-height")
     if len(set(args.prior_height)) != len(args.prior_height):
@@ -207,6 +240,9 @@ def main():
         for height, line in blocks.items():
             inputs = [(n, data, args.witness_dir / f"{n}.rlp")
                       for n, data in [*priors.items(), (height, line)]]
+            if args.pairs is not None:
+                results.append(paired_replay(binary, library, inputs, Path(folder), args.pairs))
+                continue
             *warm, scored = verify_sequence(binary, library, inputs, Path(folder))
             if warm:
                 scored["prior_blocks"] = warm

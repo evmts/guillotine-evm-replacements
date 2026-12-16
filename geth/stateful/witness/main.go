@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/common"
@@ -93,7 +94,12 @@ func payload(data []byte) (*types.Block, error) {
 	return engine.ExecutableDataToBlock(p, hashes, parent, requests)
 }
 
-func verify(b *types.Block, w *stateless.Witness) error {
+type timings struct {
+	Process  int64 `json:"process_ns"`
+	Validate int64 `json:"validate_ns"`
+}
+
+func verify(b *types.Block, w *stateless.Witness, elapsed *timings) error {
 	if len(w.Headers) == 0 {
 		return errors.New("missing parent")
 	}
@@ -116,20 +122,33 @@ func verify(b *types.Block, w *stateless.Witness) error {
 	// The full validation path also checks the requests hash, gas used and
 	// bloom. No network reader or synthetic state is available here.
 	cfg := vm.Config{DisableParallelExecution: true}
+	var start time.Time
+	if elapsed != nil {
+		start = time.Now()
+	}
 	res, err := core.NewStateProcessor(c).Process(context.Background(), b, db, nil, nil, cfg, nil, nil)
 	if err != nil {
 		return err
 	}
+	if elapsed != nil {
+		elapsed.Process = time.Since(start).Nanoseconds()
+	}
 	if c.missing {
 		return errors.New("incomplete block history")
+	}
+	if elapsed != nil {
+		start = time.Now()
 	}
 	if err := core.NewBlockValidator(c.Config(), nil).ValidateState(b, db, res, false, nil); err != nil {
 		return err
 	}
+	if elapsed != nil {
+		elapsed.Validate = time.Since(start).Nanoseconds()
+	}
 	return db.Error()
 }
 
-func run(payloadPath, witnessPath string) error {
+func run(payloadPath, witnessPath string, timed bool) error {
 	data, err := os.ReadFile(payloadPath)
 	if err != nil {
 		return err
@@ -146,7 +165,11 @@ func run(payloadPath, witnessPath string) error {
 	if err := rlp.DecodeBytes(raw, &w); err != nil {
 		return err
 	}
-	if err := verify(b, &w); err != nil {
+	var elapsed *timings
+	if timed {
+		elapsed = new(timings)
+	}
+	if err := verify(b, &w, elapsed); err != nil {
 		return err
 	}
 	stats, err := stateful.ExecutionStats()
@@ -156,20 +179,28 @@ func run(payloadPath, witnessPath string) error {
 	// This legacy counter only covers the calling OS thread. Go may
 	// migrate between threads, so it cannot describe a whole block.
 	delete(stats, "tier1_entries")
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{
+	out := map[string]any{
 		"number": b.NumberU64(), "hash": b.Hash(), "transactions": len(b.Transactions()), "gasUsed": b.GasUsed(),
 		"stateRoot": b.Root(), "receiptsRoot": b.ReceiptHash(), "replacement": stateful.Replacement, "stats": stats,
-	})
+	}
+	if timed {
+		out["timing"] = elapsed
+	}
+	return json.NewEncoder(os.Stdout).Encode(out)
 }
 
 func main() {
 	args := os.Args[1:]
+	timed := len(args) > 0 && args[0] == "--timed"
+	if timed {
+		args = args[1:]
+	}
 	if len(args) == 0 || len(args)%2 != 0 {
-		fmt.Fprintln(os.Stderr, "usage: witness payload.json witness.rlp [payload.json witness.rlp ...]")
+		fmt.Fprintln(os.Stderr, "usage: witness [--timed] payload.json witness.rlp [payload.json witness.rlp ...]")
 		os.Exit(1)
 	}
 	for i := 0; i < len(args); i += 2 {
-		if err := run(args[i], args[i+1]); err != nil {
+		if err := run(args[i], args[i+1], timed); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

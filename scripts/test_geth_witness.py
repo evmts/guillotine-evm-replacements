@@ -46,7 +46,7 @@ class WitnessTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.coverage(data, "guillotine")
 
-    def pair(self, extra=0, **changes):
+    def pair(self, extra=0, *, pairs=None, order=None, **changes):
         witness = self.tmp / "42.rlp"
         witness.write_bytes(b"proof")
         line = json.dumps({"params": [dict(blockHash="h", stateRoot="s", receiptsRoot="r",
@@ -54,6 +54,9 @@ class WitnessTest(unittest.TestCase):
 
         def run(args, *, env, **kwargs):
             replacement = env["BENCH_MODE"] == "guillotine"
+            self.assertEqual("--timed" in args, pairs is not None)
+            if order is not None:
+                order.append(env["BENCH_MODE"])
             counter = Path(env["COVERAGE"])
             self.assertEqual(counter.read_bytes(), bytes(96))
             bank = [1, 2 + (extra if replacement else 0), 0, 0, 4, 0]
@@ -62,6 +65,8 @@ class WitnessTest(unittest.TestCase):
             counter.write_bytes(struct.pack("=12Q", *counts))
             result = dict(number=42, hash="h", stateRoot="s", receiptsRoot="r",
                           gasUsed=32, transactions=1, replacement=replacement)
+            if pairs is not None:
+                result["timing"] = dict(process_ns=2 if replacement else 5, validate_ns=1)
             result["stats"] = dict.fromkeys(runner.COUNTERS, 0)
             result["stats"].update(replacement=replacement, frames=counts)
             if replacement:
@@ -71,7 +76,47 @@ class WitnessTest(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, json.dumps(result).encode())
 
         with patch.object(runner.subprocess, "run", side_effect=run):
+            if pairs is not None:
+                return runner.paired_replay("bin", "lib", [(42, line, witness)], self.tmp, pairs)
             return runner.verify("bin", "lib", line, witness, 42, self.tmp)
+
+    def test_timed_orders_and_total(self):
+        order = []
+        results = self.pair(pairs=2, order=order)["pairs"]
+        self.assertEqual(order, ["stock", "guillotine", "guillotine", "stock"])
+        self.assertEqual([r["first"] for r in results], ["stock", "guillotine"])
+        for result in results:
+            self.assertEqual(result["stock_over_guillotine"], 2)
+            self.assertEqual(result["prior_blocks"], [])
+        self.assertNotIn("timing", self.pair())
+
+    def test_timed_rejects_bad_samples(self):
+        for pairs in (-2, 0, 1, 3):
+            with self.assertRaisesRegex(ValueError, "even"):
+                self.pair(pairs=pairs)
+        for bad in (None, {}, {"process_ns": 1}, {"process_ns": 1, "validate_ns": 2, "other": 3},
+                    *[dict(process_ns=v, validate_ns=1) for v in (0, True, -1, 1.2)]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "invalid timing"):
+                self.pair(pairs=2, timing=bad)
+        with self.assertRaisesRegex(ValueError, "result mismatch"):
+            self.pair(pairs=2, receiptsRoot="wrong")
+        with self.assertRaisesRegex(ValueError, "frame counts"):
+            self.pair(pairs=2, extra=1)
+
+    def test_only_evaluation_timed_and_stable(self):
+        def row(n, a, b, pin="proof"):
+            return dict(number=n, witness_sha256=pin, frames={},
+                        timing=dict(stock=dict(process_ns=a, validate_ns=1),
+                                    guillotine=dict(process_ns=b, validate_ns=1)))
+        one = [row(1, 9000, 3), row(2, 5, 2)]
+        with patch.object(runner, "verify_sequence", return_value=one):
+            samples = runner.paired_replay("bin", "lib", [], self.tmp, 2)["pairs"]
+            self.assertEqual(samples[0]["stock_over_guillotine"], 2)
+            self.assertEqual(samples[0]["prior_blocks"], one[:1])
+        changed = [row(1, 9000, 3, "other"), one[1]]
+        with patch.object(runner, "verify_sequence", side_effect=[one, changed]):
+            with self.assertRaisesRegex(ValueError, "between pairs"):
+                runner.paired_replay("bin", "lib", [], self.tmp, 2)
 
     def test_matched_nested(self):
         result = self.pair()

@@ -94,6 +94,27 @@ lists warmup separately under `prior_blocks`. Frame, compilation, and
 writeback counts are per block. Profile fields and the peak slot count are
 process-wide. This check reports coverage only. It does not time full nodes.
 
+### Timing paired witness replays
+
+Append `--pairs 12` to the preceding command to collect twelve pairs per
+evaluation height. Use an idle machine and the same CPU limits for both
+engines. Each pair runs two fresh processes. Stock runs first in the first
+pair, then the order alternates. The pair count must be positive and even.
+Without the flag the witness command keeps its original correctness output.
+
+Each entry in `blocks[].pairs[]` records the first engine, all prior blocks,
+the measured block and the ratio `stock_over_guillotine`. A ratio above one
+favors Guillotine. For each engine the denominator or numerator is the sum
+of `block.timing` fields `process_ns` and `validate_ns`, covering Geth's
+processor and state validator. Prior executions, witness decoding, database
+construction and reporting are outside that sum. Without prior blocks the
+first execution includes lazy initialization. Keep cold and warmed runs
+separate. Every pair must pass the same validation and coverage checks,
+and the driver checks witness hashes and frame counts across pairs.
+
+These are selected stateless replays. They cannot establish a full-node
+ranking or the throughput of a complete 1,000-block window.
+
 ### Diagnosing an interpreter-only replay
 
 Use a separate prepared Geth tree and the same engine library as the
