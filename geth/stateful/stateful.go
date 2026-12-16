@@ -3,7 +3,6 @@ package vm
 import (
 	"errors"
 	"math/big"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -24,10 +23,29 @@ var (
 
 const directPoolSlots = 64
 
+type codeHashMeta struct {
+	h0, h1, h2, h3 uint64
+	size           uint32
+}
+
+var (
+	emptyCodeHashWords = *(*[4]uint64)(unsafe.Pointer(&types.EmptyCodeHash))
+)
+
+func addrEq(a, b *common.Address) bool {
+	return *(*uint32)(unsafe.Pointer(&a[16])) == *(*uint32)(unsafe.Pointer(&b[16])) &&
+		*(*uint64)(unsafe.Pointer(&a[8])) == *(*uint64)(unsafe.Pointer(&b[8])) &&
+		*(*uint64)(unsafe.Pointer(&a[0])) == *(*uint64)(unsafe.Pointer(&b[0]))
+}
+
+func wordIsZero(w *s.Word) bool {
+	p := (*[4]uint64)(unsafe.Pointer(w))
+	return (p[0] | p[1] | p[2] | p[3]) == 0
+}
+
 type directPoolSlot struct {
-	inUse  uint32
-	_      [60]byte
-	frames [64]directFrame
+	frames   [64]directFrame
+	codeMeta [256]codeHashMeta
 }
 
 var (
@@ -35,11 +53,12 @@ var (
 )
 
 type directFrame struct {
-	prevCaller   common.Address
-	prevAddr     common.Address
-	prevVal      uint256.Int
-	jLen, revLen int
-	prevReadOnly bool
+	prevCaller     common.Address
+	prevAddr       common.Address
+	prevVal        uint256.Int
+	jLen, revLen   int
+	prevReadOnly   bool
+	prevAddrExists bool
 }
 
 type stateHost struct {
@@ -50,37 +69,19 @@ type stateHost struct {
 	val          uint256.Int
 	tmpVal       uint256.Int
 	directFrames []directFrame
-	directSlot   int32
+	codeMeta     *[256]codeHashMeta
+	addrExists   bool
 }
 
-func (h *stateHost) acquireDirectPool() {
-	if atomic.LoadUint32(&directPool[0].inUse) == 0 && atomic.CompareAndSwapUint32(&directPool[0].inUse, 0, 1) {
-		h.directSlot = 0
-		h.directFrames = directPool[0].frames[:0]
-		return
+func (h *stateHost) ensureDirectFrames() {
+	if cap(h.directFrames) == 0 {
+		h.directFrames = make([]directFrame, 0, 8)
 	}
-	h.acquireDirectPoolSlow()
 }
 
-//go:noinline
-func (h *stateHost) acquireDirectPoolSlow() {
-	start := uint64(uintptr(unsafe.Pointer(h)) >> 9)
-	for i := uint64(0); i < 8; i++ {
-		idx := 1 + ((start + i*17) % (directPoolSlots - 1))
-		if atomic.LoadUint32(&directPool[idx].inUse) == 0 && atomic.CompareAndSwapUint32(&directPool[idx].inUse, 0, 1) {
-			h.directSlot = int32(idx)
-			h.directFrames = directPool[idx].frames[:0]
-			return
-		}
-	}
-	h.directFrames = make([]directFrame, 0, 8)
-}
-
-func (h *stateHost) releaseDirectPool() {
-	slot := h.directSlot
-	h.directSlot = -1
-	h.directFrames = nil
-	atomic.StoreUint32(&directPool[slot].inUse, 0)
+func (h *stateHost) isPrecompile(target common.Address) bool {
+	_, ok := h.e.precompiles[target]
+	return ok
 }
 
 func (h *stateHost) Query(op int, a, b s.Address, k, v s.Word, n uint64, data []byte, topics []s.Word) (out s.Word, num uint64) {
@@ -215,6 +216,7 @@ func (h *stateHost) Call(m s.Message) (r s.Result) {
 	default:
 		panic("unsupported child message")
 	}
+
 	r.Left = budget.ExecutionGas
 	if err == nil {
 		r.Refund = e.frameRefund
@@ -265,110 +267,157 @@ func (e *EVM) Run(c *Contract, input []byte, readOnly bool) (out []byte, err err
 			}
 		}
 	} else {
-		if depth == 0 {
-			if !e.chainRules.IsCancun || e.chainRules.IsAmsterdam || e.Config.Tracer != nil || len(e.Config.ExtraEips) != 0 {
-				panic("unsupported fork or trace configuration")
-			}
+		out, r, err = e.runGuillotine(c, input, readOnly, depth, gas)
+	}
+	e.frameTrace.Record(depth, gas, e.Config.BenchmarkPrefetch, c.IsSystemCall, c.Address(), r)
+	return
+}
+
+func (e *EVM) runGuillotine(c *Contract, input []byte, readOnly bool, depth int, gas uint64) (out []byte, r s.Result, err error) {
+	if depth == 0 {
+		if !e.chainRules.IsCancun || e.chainRules.IsAmsterdam || e.Config.Tracer != nil || len(e.Config.ExtraEips) != 0 {
+			panic("unsupported fork or trace configuration")
 		}
-		db, ok := e.StateDB.(*state.StateDB)
-		if !ok {
-			panic("unsupported state hooks")
-		}
-		jLen, revLen := db.GuillotineJournalMark()
-		prev := e.readOnly
-		e.readOnly = prev || readOnly
-		e.returnData = nil
-		e.depth++
-		h := &e.host
-		prevCaller := h.caller
-		prevAddr := h.addr
-		prevVal := h.val
-		prevDB := h.db
-		h.e = e
-		h.db = db
-		h.caller = c.Caller()
-		h.addr = c.Address()
-		if cv := c.Value(); cv != nil {
-			h.val = *cv
+	}
+	db, ok := e.StateDB.(*state.StateDB)
+	if !ok {
+		panic("unsupported state hooks")
+	}
+	jLen, revLen := db.GuillotineJournalMark()
+	prev := e.readOnly
+	e.readOnly = prev || readOnly
+	e.returnData = nil
+	e.depth++
+	h := &e.host
+	prevCaller := h.caller
+	prevAddr := h.addr
+	prevVal := h.val
+	prevDB := h.db
+	prevAddrExists := h.addrExists
+	h.e = e
+	h.db = db
+	h.caller = c.Caller()
+	toRaw := c.Address()
+	h.addr = toRaw
+	if cv := c.Value(); cv != nil {
+		h.val = *cv
+	} else {
+		h.val.Clear()
+	}
+	ownPool := depth == 0
+	ownStack := depth == 0 && e.workerHosts == nil
+	if ownStack {
+		e.workerHosts = s.AcquireHostStackFor(uintptr(unsafe.Pointer(e)))
+	}
+	if ownPool {
+		if idx := e.workerHosts.PoolSlot(); idx >= 0 {
+			ps := &directPool[idx]
+			h.directFrames = ps.frames[:0]
+			h.codeMeta = &ps.codeMeta
 		} else {
-			h.val.Clear()
+			h.directFrames = nil
+			h.codeMeta = nil
 		}
-		ownPool := depth == 0
-		ownStack := depth == 0 && e.workerHosts == nil
+
+	}
+	defer func() {
 		if ownPool {
 			h.directFrames = nil
-			h.directSlot = -1
+			h.codeMeta = nil
 		}
-		if ownStack {
-			e.workerHosts = s.AcquireHostStackFor(uintptr(unsafe.Pointer(e)))
+		if ownStack && e.workerHosts != nil {
+			s.ReleaseHostStack(e.workerHosts)
+			e.workerHosts = nil
 		}
-		defer func() {
-			if ownPool && h.directSlot >= 0 {
-				h.releaseDirectPool()
+		h.caller = prevCaller
+		h.addr = prevAddr
+		h.val = prevVal
+		h.db = prevDB
+		h.addrExists = prevAddrExists
+		e.depth--
+		e.readOnly = prev
+		if x := recover(); x != nil {
+			db.GuillotineRevertMark(jLen, revLen)
+			panic(x)
+		}
+	}()
+	var hashes []s.Word
+	if depth == 0 {
+		hashes = blobHashView(e.BlobHashes)
+	}
+	var valWord s.Word
+	if !h.val.IsZero() {
+		valWord = h.val.Bytes32()
+	}
+	codeAddr := toRaw
+	if e.evmcDelegate != nil {
+		codeAddr = *e.evmcDelegate
+	}
+	var (
+		codeHash    s.Word
+		hasCodeHash bool
+	)
+	if !c.IsDeployment && len(c.Code) > 0 {
+		if c.CodeHash != (common.Hash{}) && c.CodeHash != types.EmptyCodeHash {
+			codeHash = c.CodeHash
+			hasCodeHash = true
+		} else {
+			hashAddr := codeAddr
+			raw := db.GetCode(codeAddr)
+			if e.evmcDelegate == nil && e.chainRules.IsPrague && len(raw) == 23 {
+				if delTarget, ok := types.ParseDelegation(raw); ok {
+					hashAddr = delTarget
+					raw = db.GetCode(delTarget)
+				}
 			}
-			if ownStack && e.workerHosts != nil {
-				s.ReleaseHostStack(e.workerHosts)
-				e.workerHosts = nil
-			}
-			h.caller = prevCaller
-			h.addr = prevAddr
-			h.val = prevVal
-			h.db = prevDB
-			e.depth--
-			e.readOnly = prev
-			if x := recover(); x != nil {
-				db.GuillotineRevertMark(jLen, revLen)
-				panic(x)
-			}
-		}()
-		var hashes []s.Word
-		if depth == 0 {
-			hashes = blobHashView(e.BlobHashes)
-		}
-		var valWord s.Word
-		if !h.val.IsZero() {
-			valWord = h.val.Bytes32()
-		}
-		toRaw := c.Address()
-		codeAddr := toRaw
-		if e.evmcDelegate != nil {
-			codeAddr = *e.evmcDelegate
-		}
-		rev := 12
-		if e.chainRules.IsOsaka {
-			rev = 14
-		} else if e.chainRules.IsPrague {
-			rev = 13
-		}
-		m := s.Message{
-			Stack:        e.workerHosts,
-			Revision:     rev,
-			From:         c.Caller(),
-			To:           toRaw,
-			CodeAddress:  codeAddr,
-			Value:        valWord,
-			Gas:          gas,
-			Static:       e.readOnly,
-			BorrowOutput: depth > 0 && !c.IsDeployment && e.Config.Tracer == nil,
-			Depth:        depth,
-			Input:        input,
-		}
-		r = s.ExecuteLazy(h, hashes, depth > 0, &m, c.Code)
-		if !c.Gas.ChargeExecutionOnly(gas - r.Left) {
-			panic("invalid gas")
-		}
-		out = r.Output
-		err = frameError(r.Status)
-		e.frameRefund = r.Refund
-		if depth == 0 && r.Status == 0 {
-			if r.Refund < 0 {
-				e.StateDB.SubRefund(uint64(-r.Refund))
-			} else if r.Refund > 0 {
-				e.StateDB.AddRefund(uint64(r.Refund))
+			if len(raw) == len(c.Code) && unsafe.SliceData(raw) == unsafe.SliceData(c.Code) {
+				if ch := db.GetCodeHash(hashAddr); ch != (common.Hash{}) && ch != types.EmptyCodeHash {
+					codeHash = ch
+					hasCodeHash = true
+				}
 			}
 		}
 	}
-	e.frameTrace.Record(depth, gas, e.Config.BenchmarkPrefetch, c.IsSystemCall, c.Address(), r)
+	if hasCodeHash && e.evmcDelegate == nil {
+		h.addrExists = true
+	} else {
+		h.addrExists = db.Exist(toRaw)
+	}
+	rev := 12
+	if e.chainRules.IsOsaka {
+		rev = 14
+	} else if e.chainRules.IsPrague {
+		rev = 13
+	}
+	m := s.Message{
+		Stack:        e.workerHosts,
+		Revision:     rev,
+		From:         c.Caller(),
+		To:           toRaw,
+		CodeAddress:  codeAddr,
+		Value:        valWord,
+		CodeHash:     codeHash,
+		HasCodeHash:  hasCodeHash,
+		Gas:          gas,
+		Static:       e.readOnly,
+		BorrowOutput: depth > 0 && !c.IsDeployment && e.Config.Tracer == nil,
+		Depth:        depth,
+		Input:        input,
+	}
+	r = s.ExecuteLazy(h, hashes, depth > 0, &m, c.Code)
+	if !c.Gas.ChargeExecutionOnly(gas - r.Left) {
+		panic("invalid gas")
+	}
+	out = r.Output
+	err = frameError(r.Status)
+	e.frameRefund = r.Refund
+	if depth == 0 && r.Status == 0 {
+		if r.Refund < 0 {
+			e.StateDB.SubRefund(uint64(-r.Refund))
+		} else if r.Refund > 0 {
+			e.StateDB.AddRefund(uint64(r.Refund))
+		}
+	}
 	return
 }
 
@@ -434,7 +483,74 @@ func (h *stateHost) PrepareFastCall(req *s.FastCallReq, prep *s.FastCallPrep) {
 	db := h.db
 	target := common.Address(req.CodeAddress)
 	needCallerExist := req.Kind == 0 && !req.Static && !isSystemCall(h.addr)
-	warm, fastCode, fastOK, codeSize, code23, hintState := db.GuillotineWarmAndDirectCall(h.addr, target, needCallerExist)
+	warm := db.GuillotineWarmAddress(target)
+	var (
+		fastCode    []byte
+		fastOK      bool
+		codeSize    int
+		code23      [23]byte
+		hintState   uint8
+		codeHash    common.Hash
+		hasCodeHash bool
+	)
+	if req.HasHashedExec && db.Witness() == nil {
+		codeHash = db.GetCodeHash(target)
+		hw := (*[4]uint64)(unsafe.Pointer(&codeHash))
+		if (hw[0]|hw[1]|hw[2]|hw[3]) != 0 && !(hw[0] == emptyCodeHashWords[0] && hw[1] == emptyCodeHashWords[1] && hw[2] == emptyCodeHashWords[2] && hw[3] == emptyCodeHashWords[3]) {
+			if h.codeMeta != nil {
+				idx := codeHash[0]
+				if cm := &h.codeMeta[idx]; cm.h0 == hw[0] && cm.h1 == hw[1] && cm.h2 == hw[2] && cm.h3 == hw[3] && cm.size > 0 {
+					codeSize = int(cm.size)
+					hasCodeHash = true
+					hintState = 1
+					fastOK = !needCallerExist || h.addrExists
+				}
+			}
+			if !hasCodeHash {
+				raw := db.GetCode(target)
+				n := len(raw)
+				if n == 23 {
+					copy(code23[:], raw)
+					codeSize = 23
+					hintState = 2
+				} else if n > 0 {
+					if h.codeMeta != nil {
+						h.codeMeta[codeHash[0]] = codeHashMeta{h0: hw[0], h1: hw[1], h2: hw[2], h3: hw[3], size: uint32(n)}
+					}
+					codeSize = n
+					fastCode = raw
+					hasCodeHash = true
+					hintState = 1
+					fastOK = !needCallerExist || h.addrExists
+				}
+			}
+		} else if hw[0] == emptyCodeHashWords[0] && hw[1] == emptyCodeHashWords[1] && hw[2] == emptyCodeHashWords[2] && hw[3] == emptyCodeHashWords[3] {
+			hintState = 1
+		}
+	} else {
+		exist, raw := db.GuillotineExistAndCode(target)
+		if exist {
+			n := len(raw)
+			if n == 23 {
+				copy(code23[:], raw)
+				codeSize = 23
+				hintState = 2
+			} else if n > 0 {
+				codeSize = n
+				fastCode = raw
+				hintState = 1
+				fastOK = !needCallerExist || h.addrExists
+				if fastOK && req.HasHashedExec {
+					if ch := db.GetCodeHash(target); ch != (common.Hash{}) && ch != types.EmptyCodeHash {
+						codeHash = ch
+						hasCodeHash = true
+					}
+				}
+			} else {
+				hintState = 1
+			}
+		}
+	}
 	var extraGas uint64
 	if !warm {
 		extraGas = req.ColdSurcharge
@@ -450,24 +566,31 @@ func (h *stateHost) PrepareFastCall(req *s.FastCallReq, prep *s.FastCallPrep) {
 		if fwd > maxFwd {
 			fwd = maxFwd
 		}
+		zeroVal := wordIsZero(&req.Value)
 		if req.TryDirect && e.Config.Tracer == nil && req.Kind <= 2 && len(h.directFrames) < 64 && e.depth <= int(params.CallCreateDepth) &&
-			(req.Value == (s.Word{}) || req.Kind == 1) {
-			if _, isPre := e.precompiles[target]; !isPre {
+			(zeroVal || req.Kind == 1) {
+			if !h.isPrecompile(target) {
 				jLen, revLen := db.GuillotineJournalMark()
 				caller := h.addr
 				var (
-					childCaller common.Address
-					childAddr   common.Address
-					childVal    uint256.Int
-					childStatic = e.readOnly
+					childCaller     common.Address
+					childAddr       common.Address
+					childVal        uint256.Int
+					childStatic     = e.readOnly
+					childAddrExists = h.addrExists
+					useReqAddr      = false
 				)
 				switch req.Kind {
 				case 0:
 					childCaller = caller
 					childAddr = target
+					childAddrExists = true
 					if req.Static {
 						childStatic = true
 					}
+					reqSender := common.Address(req.Sender)
+					reqTo := common.Address(req.To)
+					useReqAddr = zeroVal && addrEq(&reqSender, &caller) && addrEq(&reqTo, &target)
 				case 1:
 					childCaller = h.caller
 					childAddr = caller
@@ -476,34 +599,41 @@ func (h *stateHost) PrepareFastCall(req *s.FastCallReq, prep *s.FastCallPrep) {
 					childCaller = caller
 					childAddr = caller
 				}
-				if cap(h.directFrames) == 0 {
-					h.acquireDirectPool()
-				}
+				h.ensureDirectFrames()
 				h.directFrames = append(h.directFrames, directFrame{
-					prevCaller:   h.caller,
-					prevAddr:     h.addr,
-					prevVal:      h.val,
-					jLen:         jLen,
-					revLen:       revLen,
-					prevReadOnly: e.readOnly,
+					prevCaller:     h.caller,
+					prevAddr:       h.addr,
+					prevVal:        h.val,
+					jLen:           jLen,
+					revLen:         revLen,
+					prevReadOnly:   e.readOnly,
+					prevAddrExists: h.addrExists,
 				})
 				e.depth++
 				e.readOnly = childStatic
 				h.caller = childCaller
 				h.addr = childAddr
 				h.val = childVal
+				h.addrExists = childAddrExists
 				prep.OOG = false
 				prep.HasDelegate = false
 				prep.Mode = 1
 				prep.Static = childStatic
-				prep.Sender = childCaller
-				prep.Recipient = childAddr
-				prep.CodeAddress = childAddr
-				if childVal.IsZero() {
-					prep.Value = s.Word{}
-				} else {
-					prep.Value = childVal.Bytes32()
+				prep.HasCodeHash = hasCodeHash
+				prep.UseReqAddr = useReqAddr
+				if !useReqAddr {
+					prep.Sender = childCaller
+					prep.Recipient = childAddr
+					prep.CodeAddress = childAddr
+					prep.FetchAddr = target
+					if childVal.IsZero() {
+						prep.Value = s.Word{}
+					} else {
+						prep.Value = childVal.Bytes32()
+					}
 				}
+				prep.CodeHash = codeHash
+				prep.CodeLen = codeSize
 				prep.Code = fastCode
 				prep.ExtraGas = extraGas
 				prep.ForwardedGas = fwd
@@ -515,12 +645,13 @@ func (h *stateHost) PrepareFastCall(req *s.FastCallReq, prep *s.FastCallPrep) {
 		var dp s.DirectCallPrep
 		if req.TryDirect {
 			dp = h.PrepareDirectCall(s.DirectCallReq{
-				To:          req.To,
-				CodeAddress: req.CodeAddress,
-				Value:       req.Value,
-				Gas:         fwd,
-				Kind:        req.Kind,
-				Static:      req.Static,
+				To:            req.To,
+				CodeAddress:   req.CodeAddress,
+				Value:         req.Value,
+				Gas:           fwd,
+				Kind:          req.Kind,
+				Static:        req.Static,
+				HasHashedExec: req.HasHashedExec,
 			})
 		}
 		*prep = s.FastCallPrep{
@@ -578,13 +709,14 @@ func (h *stateHost) PrepareFastCall(req *s.FastCallReq, prep *s.FastCallPrep) {
 	var dp s.DirectCallPrep
 	if req.TryDirect {
 		dp = h.PrepareDirectCall(s.DirectCallReq{
-			To:          req.To,
-			CodeAddress: effCodeAddr,
-			Value:       req.Value,
-			Gas:         fwd,
-			Kind:        req.Kind,
-			Static:      req.Static,
-			Delegated:   delegated,
+			To:            req.To,
+			CodeAddress:   effCodeAddr,
+			Value:         req.Value,
+			Gas:           fwd,
+			Kind:          req.Kind,
+			Static:        req.Static,
+			Delegated:     delegated,
+			HasHashedExec: req.HasHashedExec,
 		})
 	}
 	*prep = s.FastCallPrep{
@@ -625,34 +757,108 @@ func (h *stateHost) PrepareDirectCall(req s.DirectCallReq) s.DirectCallPrep {
 		target = req.CodeAddress
 	}
 	if !req.Delegated {
-		if _, isPre := e.precompiles[target]; isPre {
+		if h.isPrecompile(target) {
 			return s.DirectCallPrep{}
 		}
 	}
 	var (
-		code                 []byte
-		jLen, revLen         int
-		childCaller          common.Address
-		childAddr            common.Address
-		childVal             uint256.Int
-		childStatic          = e.readOnly
+		code            []byte
+		codeLen         int
+		codeHash        common.Hash
+		hasCodeHash     bool
+		fetchAddr       = target
+		jLen, revLen    int
+		childCaller     common.Address
+		childAddr       common.Address
+		childVal        uint256.Int
+		childStatic     = e.readOnly
+		childAddrExists = h.addrExists
 	)
+	resolveHashed := func(addr common.Address, delegated bool) ([]byte, int, common.Hash, bool, common.Address) {
+		fa := addr
+		if req.HasHashedExec && db.Witness() == nil {
+			ch := db.GetCodeHash(fa)
+			if ch == (common.Hash{}) || ch == types.EmptyCodeHash {
+				return nil, 0, common.Hash{}, false, fa
+			}
+			if h.codeMeta != nil {
+				hw := (*[4]uint64)(unsafe.Pointer(&ch))
+				if cm := &h.codeMeta[ch[0]]; cm.h0 == hw[0] && cm.h1 == hw[1] && cm.h2 == hw[2] && cm.h3 == hw[3] && cm.size > 0 {
+					return nil, int(cm.size), ch, true, fa
+				}
+			}
+			raw := db.GetCode(fa)
+			if !delegated && e.chainRules.IsPrague && len(raw) == 23 {
+				if delTarget, ok := types.ParseDelegation(raw); ok {
+					fa = delTarget
+					ch = db.GetCodeHash(fa)
+					if ch == (common.Hash{}) || ch == types.EmptyCodeHash {
+						return nil, 0, common.Hash{}, false, fa
+					}
+					if h.codeMeta != nil {
+						hw := (*[4]uint64)(unsafe.Pointer(&ch))
+						if cm := &h.codeMeta[ch[0]]; cm.h0 == hw[0] && cm.h1 == hw[1] && cm.h2 == hw[2] && cm.h3 == hw[3] && cm.size > 0 {
+							return nil, int(cm.size), ch, true, fa
+						}
+					}
+					raw = db.GetCode(fa)
+				}
+			}
+			n := len(raw)
+			if n == 0 {
+				return nil, 0, common.Hash{}, false, fa
+			}
+			if h.codeMeta != nil && n != 23 {
+				hw := (*[4]uint64)(unsafe.Pointer(&ch))
+				h.codeMeta[ch[0]] = codeHashMeta{h0: hw[0], h1: hw[1], h2: hw[2], h3: hw[3], size: uint32(n)}
+			}
+			return raw, n, ch, true, fa
+		}
+		var raw []byte
+		if delegated {
+			raw = db.GetCode(fa)
+		} else {
+			raw = db.GetCode(fa)
+			if e.chainRules.IsPrague && len(raw) == 23 {
+				if delTarget, ok := types.ParseDelegation(raw); ok {
+					fa = delTarget
+					raw = db.GetCode(fa)
+				}
+			}
+		}
+		if len(raw) == 0 {
+			return nil, 0, common.Hash{}, false, fa
+		}
+		if req.HasHashedExec {
+			if ch := db.GetCodeHash(fa); ch != (common.Hash{}) && ch != types.EmptyCodeHash {
+				return raw, len(raw), ch, true, fa
+			}
+		}
+		return raw, len(raw), common.Hash{}, false, fa
+	}
 	switch req.Kind {
 	case 0:
 		if req.Static {
+			fa := target
 			if req.Delegated {
-				code = db.GetCode(req.CodeAddress)
-			} else {
-				code = e.resolveCode(target)
+				fa = req.CodeAddress
 			}
-			if len(code) == 0 {
+			code, codeLen, codeHash, hasCodeHash, fetchAddr = resolveHashed(fa, req.Delegated)
+			if codeLen == 0 {
 				return s.DirectCallPrep{}
 			}
 			jLen, revLen = db.GuillotineJournalMark()
-			db.AddBalance(target, zeroUint256, tracing.BalanceChangeTouchAccount)
+			if req.Delegated || !hasCodeHash {
+				db.AddBalance(target, zeroUint256, tracing.BalanceChangeTouchAccount)
+			}
 			childCaller = caller
 			childAddr = target
 			childStatic = true
+			if !req.Delegated {
+				childAddrExists = true
+			} else {
+				childAddrExists = db.Exist(target)
+			}
 		} else {
 			valPtr := zeroUint256
 			if req.Value != (s.Word{}) {
@@ -664,6 +870,24 @@ func (h *stateHost) PrepareDirectCall(req s.DirectCallReq) s.DirectCallPrep {
 			syscall := isSystemCall(caller)
 			if !syscall && valPtr != zeroUint256 && !e.Context.CanTransfer(db, caller, valPtr) {
 				return s.DirectCallPrep{}
+			}
+			if valPtr == zeroUint256 && !req.Delegated && (syscall || h.addrExists) && req.HasHashedExec && db.Witness() == nil {
+				ch := db.GetCodeHash(target)
+				hw := (*[4]uint64)(unsafe.Pointer(&ch))
+				if (hw[0]|hw[1]|hw[2]|hw[3]) != 0 && !(hw[0] == emptyCodeHashWords[0] && hw[1] == emptyCodeHashWords[1] && hw[2] == emptyCodeHashWords[2] && hw[3] == emptyCodeHashWords[3]) && h.codeMeta != nil {
+					if cm := &h.codeMeta[ch[0]]; cm.h0 == hw[0] && cm.h1 == hw[1] && cm.h2 == hw[2] && cm.h3 == hw[3] && cm.size > 0 {
+						jLen, revLen = db.GuillotineJournalMark()
+						code = nil
+						codeLen = int(cm.size)
+						codeHash = ch
+						hasCodeHash = true
+						fetchAddr = target
+						childCaller = caller
+						childAddr = target
+						childAddrExists = true
+						break
+					}
+				}
 			}
 			jLen, revLen = db.GuillotineJournalMark()
 			var exist bool
@@ -682,28 +906,44 @@ func (h *stateHost) PrepareDirectCall(req s.DirectCallReq) s.DirectCallPrep {
 				e.Context.Transfer(db, caller, target, valPtr, &e.chainRules)
 			}
 			if req.Delegated {
-				code = db.GetCode(req.CodeAddress)
-			} else if e.chainRules.IsPrague && len(code) == 23 {
-				if delegTarget, ok := types.ParseDelegation(code); ok {
-					code = db.GetCode(delegTarget)
+				code, codeLen, codeHash, hasCodeHash, fetchAddr = resolveHashed(req.CodeAddress, true)
+			} else {
+				fetchAddr = target
+				if e.chainRules.IsPrague && len(code) == 23 {
+					if delegTarget, ok := types.ParseDelegation(code); ok {
+						fetchAddr = delegTarget
+						code = db.GetCode(delegTarget)
+					}
+				}
+				codeLen = len(code)
+				if codeLen > 0 && req.HasHashedExec {
+					if ch := db.GetCodeHash(fetchAddr); ch != (common.Hash{}) && ch != types.EmptyCodeHash {
+						codeHash = ch
+						hasCodeHash = true
+						if h.codeMeta != nil && codeLen != 23 {
+							hw := (*[4]uint64)(unsafe.Pointer(&ch))
+							h.codeMeta[ch[0]] = codeHashMeta{h0: hw[0], h1: hw[1], h2: hw[2], h3: hw[3], size: uint32(codeLen)}
+						}
+					}
 				}
 			}
-			if len(code) == 0 {
+			if codeLen == 0 {
 				return s.DirectCallPrep{Mode: 2}
 			}
 			childCaller = caller
 			childAddr = target
+			childAddrExists = true
 			if valPtr != zeroUint256 {
 				childVal = *valPtr
 			}
 		}
 	case 1:
+		fa := target
 		if req.Delegated {
-			code = db.GetCode(req.CodeAddress)
-		} else {
-			code = e.resolveCode(target)
+			fa = req.CodeAddress
 		}
-		if len(code) == 0 {
+		code, codeLen, codeHash, hasCodeHash, fetchAddr = resolveHashed(fa, req.Delegated)
+		if codeLen == 0 {
 			return s.DirectCallPrep{}
 		}
 		jLen, revLen = db.GuillotineJournalMark()
@@ -721,12 +961,12 @@ func (h *stateHost) PrepareDirectCall(req s.DirectCallReq) s.DirectCallPrep {
 		if !e.Context.CanTransfer(db, caller, valPtr) {
 			return s.DirectCallPrep{}
 		}
+		fa := target
 		if req.Delegated {
-			code = db.GetCode(req.CodeAddress)
-		} else {
-			code = e.resolveCode(target)
+			fa = req.CodeAddress
 		}
-		if len(code) == 0 {
+		code, codeLen, codeHash, hasCodeHash, fetchAddr = resolveHashed(fa, req.Delegated)
+		if codeLen == 0 {
 			return s.DirectCallPrep{}
 		}
 		jLen, revLen = db.GuillotineJournalMark()
@@ -738,22 +978,22 @@ func (h *stateHost) PrepareDirectCall(req s.DirectCallReq) s.DirectCallPrep {
 	default:
 		return s.DirectCallPrep{}
 	}
-	if cap(h.directFrames) == 0 {
-		h.acquireDirectPool()
-	}
+	h.ensureDirectFrames()
 	h.directFrames = append(h.directFrames, directFrame{
-		prevCaller:   h.caller,
-		prevAddr:     h.addr,
-		prevVal:      h.val,
-		jLen:         jLen,
-		revLen:       revLen,
-		prevReadOnly: e.readOnly,
+		prevCaller:     h.caller,
+		prevAddr:       h.addr,
+		prevVal:        h.val,
+		jLen:           jLen,
+		revLen:         revLen,
+		prevReadOnly:   e.readOnly,
+		prevAddrExists: h.addrExists,
 	})
 	e.depth++
 	e.readOnly = childStatic
 	h.caller = childCaller
 	h.addr = childAddr
 	h.val = childVal
+	h.addrExists = childAddrExists
 	codeAddr := childAddr
 	if req.Delegated {
 		codeAddr = req.CodeAddress
@@ -761,10 +1001,14 @@ func (h *stateHost) PrepareDirectCall(req s.DirectCallReq) s.DirectCallPrep {
 	return s.DirectCallPrep{
 		Mode:        1,
 		Static:      childStatic,
+		HasCodeHash: hasCodeHash,
 		Sender:      childCaller,
 		Recipient:   childAddr,
 		CodeAddress: codeAddr,
+		FetchAddr:   fetchAddr,
 		Value:       childVal.Bytes32(),
+		CodeHash:    codeHash,
+		CodeLen:     codeLen,
 		Code:        code,
 	}
 }
@@ -800,32 +1044,26 @@ func (h *stateHost) PrepareDirectCreate(req s.DirectCreateReq) s.DirectCreatePre
 	}
 	db.SetNonce(caller, nonce+1, tracing.NonceChangeContractCreator)
 	db.AddAddressToAccessList(contractAddr)
-	contractHash := db.GetCodeHash(contractAddr)
-	if db.GetNonce(contractAddr) != 0 || (contractHash != (common.Hash{}) && contractHash != types.EmptyCodeHash) {
+	jLen, revLen, ok := db.GuillotineBeginCreate(contractAddr)
+	if !ok {
 		return s.DirectCreatePrep{Mode: 4}
 	}
-	jLen, revLen := db.GuillotineJournalMark()
-	if !db.Exist(contractAddr) {
-		db.CreateAccount(contractAddr)
-	}
-	db.CreateContract(contractAddr)
-	db.SetNonce(contractAddr, 1, tracing.NonceChangeNewContract)
 	e.Context.Transfer(db, caller, contractAddr, valPtr, &e.chainRules)
-	if cap(h.directFrames) == 0 {
-		h.acquireDirectPool()
-	}
+	h.ensureDirectFrames()
 	h.directFrames = append(h.directFrames, directFrame{
-		prevCaller:   h.caller,
-		prevAddr:     h.addr,
-		prevVal:      h.val,
-		jLen:         jLen,
-		revLen:       revLen,
-		prevReadOnly: e.readOnly,
+		prevCaller:     h.caller,
+		prevAddr:       h.addr,
+		prevVal:        h.val,
+		jLen:           jLen,
+		revLen:         revLen,
+		prevReadOnly:   e.readOnly,
+		prevAddrExists: h.addrExists,
 	})
 	e.depth++
 	e.readOnly = false
 	h.caller = caller
 	h.addr = contractAddr
+	h.addrExists = true
 	if valPtr != zeroUint256 {
 		h.val = *valPtr
 	} else {
@@ -859,6 +1097,7 @@ func (h *stateHost) CommitDirect(n int) {
 	h.addr = f.prevAddr
 	h.val = f.prevVal
 	h.e.readOnly = f.prevReadOnly
+	h.addrExists = f.prevAddrExists
 	h.e.depth -= n
 	h.e.frameTrace.RecordNested(uint64(n))
 	h.directFrames = h.directFrames[:idx]
@@ -874,6 +1113,7 @@ func (h *stateHost) RevertDirect(innerCommits int) {
 	h.addr = f.prevAddr
 	h.val = f.prevVal
 	h.e.readOnly = f.prevReadOnly
+	h.addrExists = f.prevAddrExists
 	h.e.depth -= total
 	h.e.frameTrace.RecordNested(uint64(total))
 	h.directFrames = h.directFrames[:idx]
@@ -890,6 +1130,7 @@ func (h *stateHost) UnwindDirect(baseDepth int) {
 	h.addr = f.prevAddr
 	h.val = f.prevVal
 	h.e.readOnly = f.prevReadOnly
+	h.addrExists = f.prevAddrExists
 	h.e.depth -= cur - baseDepth
 	h.directFrames = h.directFrames[:baseDepth]
 }
