@@ -111,3 +111,53 @@ class WitnessTest(unittest.TestCase):
         stats = dict(self.pair()["stats"]["stock"], replacement=False, frames=counts, native=1)
         with self.assertRaisesRegex(ValueError, "activity"):
             runner.execution_stats(stats, "stock", struct.pack("=12Q", *counts))
+
+    def test_distinct_prior_transactions(self):
+        def block(tx):
+            return json.dumps({"params": [{"transactions": [tx]}]})
+        a, b, c = map(block, ["0xaa", "0xbb", "0xcc"])
+        runner.check_split({1: a, 2: b}, {3: c})
+        for prior in ({}, {2: b, 1: a}, {4: a}, {3: a}, {1: a, 2: a}, {1: block("0xCC")}):
+            with self.subTest(prior=prior), self.assertRaises(ValueError):
+                runner.check_split(prior, {3: c})
+
+    def test_prior_pin_separate_from_evaluation(self):
+        path = self.tmp / "prior"
+        path.write_bytes(b"prior\n")
+        with patch.object(runner, "PRIORS", {runner.digest(path): 1}):
+            self.assertEqual(runner.select(path, [1], prior=True)[1], {1: b"prior\n"})
+            with self.assertRaisesRegex(ValueError, "unrecognized"):
+                runner.select(path, [1])
+
+    def test_sequence_deltas(self):
+        row = self.pair()
+        frames = [0] * 6 + list(row["frames"]["guillotine"])
+        first = dict(row["stats"]["guillotine"], frames=frames, replacement=True, peak_slots=5)
+        second = dict(first, native=2, interpreted=12, wb_frames=14, frames=[2*x for x in frames])
+        counts, values = runner.block_stats(second, first, "guillotine")
+        self.assertEqual(counts, row["frames"]["guillotine"])
+        self.assertEqual((values["native"], values["interpreted"], values["peak_slots"]), (1, 6, 5))
+        for changes in (dict(native=0, interpreted=14), dict(native=True), dict(wb_frames=13),
+                        dict(frames=frames), dict(frames=[0]*12), dict(frames=frames+[1])):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                runner.block_stats(dict(second, **changes), first, "guillotine")
+
+    def test_sequence_truncation_and_final_coverage(self):
+        line = json.dumps({"params": [dict(blockHash="h", stateRoot="s", receiptsRoot="r",
+                                           gasUsed="0x20", transactions=[])]}).encode()
+        proof = self.tmp / "proof"
+        proof.write_bytes(b"rlp")
+        inputs = [(1, line, proof), (2, line, proof)]
+        with patch.object(runner.subprocess, "run") as proc:
+            proc.return_value.stdout = b"{}\n"
+            with self.assertRaisesRegex(ValueError, "block count"):
+                runner.verify_sequence("bin", "lib", inputs, self.tmp)
+            records = []
+            for i in (1, 2):
+                stats = dict.fromkeys(runner.COUNTERS, 0)
+                stats.update(replacement=False, frames=[0]*4 + [4*i] + [0]*7)
+                records.append(json.dumps(dict(number=i, hash="h", stateRoot="s", receiptsRoot="r",
+                                               gasUsed=32, transactions=0, replacement=False, stats=stats)))
+            proc.return_value.stdout = "\n".join(records).encode()
+            with self.assertRaisesRegex(ValueError, "coverage file"):
+                runner.verify_sequence("bin", "lib", inputs, self.tmp)

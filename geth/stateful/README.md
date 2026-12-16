@@ -71,3 +71,25 @@ process-wide JIT sentinel is not an enablement flag. Use the native and
 interpreted counts to see which paths ran. Each block starts a new process,
 so these results cannot establish long-running cache hit rates or full-node
 performance.
+
+### Replaying distinct prior blocks
+
+To measure how much compiled code survives into a different block, supply
+the pinned 100-block stream immediately before the evaluation window. Give
+each selected prior height once, in increasing order, with its own witness.
+
+```sh
+python3 scripts/geth_witness.py "$out/witness" /path/to/libguillotine_evmc.so \
+  /path/to/expb-26608029-1000/payloads.jsonl /path/to/witnesses 26608340 26608802 \
+  --prior-payloads /path/to/prior/payloads.jsonl \
+  --prior-height 26607954 --prior-height 26608018
+```
+
+Each engine starts a fresh process per evaluation height and first executes
+the same prior sequence. Each payload reconstructs its own parent state.
+The process can reuse compiled code. The driver rejects repeated transaction
+bytes across all selected blocks, validates every intermediate result, and
+checks cumulative frame totals against the final coverage file. The output
+lists warmup separately under `prior_blocks`. Frame, compilation, and
+writeback counts are per block. Profile fields and the peak slot count are
+process-wide. This check reports coverage only. It does not time full nodes.

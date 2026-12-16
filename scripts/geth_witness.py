@@ -16,6 +16,11 @@ WINDOWS = {
     "cf8d81440b661edd566fa6b610bc36b8c0f3fa53b255796c65edd772d84d6e4c": 26608030,
 }
 
+PRIORS = {
+    "c8cb7dcc6bd5a9a93608b5fc90bd1365a17290d93abd5d20dc89d5579e42c37d": 26599502,
+    "751bb74f0b0b937715c7ee759e7253adf97ae7c8bf6e6127c1b1ab436ae504e0": 26607930,
+}
+
 
 def digest(path):
     h = hashlib.sha256()
@@ -25,19 +30,20 @@ def digest(path):
     return h.hexdigest()
 
 
-def select(path, heights):
+def select(path, heights, *, prior=False):
+    windows = PRIORS if prior else WINDOWS
     h = hashlib.sha256()
     wanted = set(heights)
     selected = {}
     with path.open("rb") as stream:
         for index, line in enumerate(stream):
             h.update(line)
-            if any(index + start in wanted for start in WINDOWS.values()):
+            if any(index + start in wanted for start in windows.values()):
                 selected[index] = line
     pin = h.hexdigest()
-    if pin not in WINDOWS:
+    if pin not in windows:
         raise ValueError("unrecognized payload stream")
-    start = WINDOWS[pin]
+    start = windows[pin]
     if not heights or any(n - start not in selected for n in heights):
         raise ValueError("height outside the pinned window")
     return pin, {n: selected[n - start] for n in heights}
@@ -93,33 +99,83 @@ def execution_stats(stats, mode, raw):
     return bank, values
 
 
-def verify(binary, library, line, witness, height, tmp):
-    p = json.loads(line)["params"][0]
-    expected = dict(number=height, hash=p["blockHash"], stateRoot=p["stateRoot"],
-                    receiptsRoot=p["receiptsRoot"], gasUsed=int(p["gasUsed"], 16),
-                    transactions=len(p["transactions"]))
-    block = tmp / "block.json"
-    proof = tmp / "witness.rlp"
-    block.write_bytes(line)
-    proof.write_bytes(witness.read_bytes())
-    frames, stats = {}, {}
+def check_split(priors, blocks):
+    if not priors or not blocks or list(priors) != sorted(priors) or max(priors) >= min(blocks):
+        raise ValueError("expected chronological prior blocks before evaluation")
+    seen = set()
+    for stream in (priors, blocks):
+        for line in stream.values():
+            for tx in json.loads(line)["params"][0]["transactions"]:
+                raw = bytes.fromhex(tx.removeprefix("0x"))
+                if raw in seen:
+                    raise ValueError("repeated transaction in replay")
+                seen.add(raw)
+
+
+def block_stats(snapshot, previous, mode):
+    """Subtract monotonic totals. Profile fields and peak_slots stay process-wide."""
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("frames"), list):
+        raise ValueError("missing frame snapshot")
+    frames = snapshot["frames"]
+    if len(frames) != 12 or any(type(v) is not int or not 0 <= v < 2**64 for v in frames):
+        raise ValueError("invalid frame snapshot")
+    delta = dict(snapshot)
+    delta["frames"] = [v - u for v, u in zip(frames, previous.get("frames", [0] * 12))]
+    if min(delta["frames"]) < 0:
+        raise ValueError("frame counter decreased")
+    for key in COUNTERS:
+        value = snapshot.get(key)
+        if type(value) is not int or not 0 <= value < 2**64:
+            raise ValueError("invalid counter snapshot")
+        if key not in ("jit_supported", "jit_enabled_total_sentinel", "keccak_cache",
+                       "threshold", "enabled_total", "batched_total", "peak_slots"):
+            delta[key] -= previous.get(key, 0)
+    return execution_stats(delta, mode, struct.pack("=12Q", *delta["frames"]))
+
+
+def verify_sequence(binary, library, inputs, tmp):
+    args, rows = [binary], []
+    for height, line, witness in inputs:
+        p = json.loads(line)["params"][0]
+        expected = dict(number=height, hash=p["blockHash"], stateRoot=p["stateRoot"],
+                        receiptsRoot=p["receiptsRoot"], gasUsed=int(p["gasUsed"], 16),
+                        transactions=len(p["transactions"]))
+        block, proof = tmp / f"{height}.json", tmp / f"{height}.rlp"
+        block.write_bytes(line)
+        proof.write_bytes(witness.read_bytes())
+        args.extend([block, proof])
+        rows.append(dict(expected, witness_sha256=digest(proof), frames={}, stats={}))
     for mode in ("stock", "guillotine"):
         counter = tmp / (mode + ".cov")
         counter.write_bytes(bytes(96))
         env = dict(os.environ, BENCH_MODE=mode, COVERAGE=str(counter),
                    GUILLOTINE_EVMC_LIB=str(library), BENCH_JIT="1", FUSION="1",
                    GUILLOTINE_OSAKA_ONLY="1")
-        result = subprocess.run([binary, block, proof], env=env, check=True,
-                                stdout=subprocess.PIPE, timeout=120)
-        actual = json.loads(result.stdout)
-        receipt = actual.pop("stats", None) if isinstance(actual, dict) else None
-        target = dict(expected, replacement=mode == "guillotine")
-        if json.dumps(actual, sort_keys=True) != json.dumps(target, sort_keys=True):
-            raise ValueError(f"{height} {mode} result mismatch")
-        frames[mode], stats[mode] = execution_stats(receipt, mode, counter.read_bytes())
-    if frames["stock"] != frames["guillotine"]:
-        raise ValueError(f"{height} frame counts differ: {frames}")
-    return dict(expected, witness_sha256=digest(proof), frames=frames, stats=stats)
+        result = subprocess.run(args, env=env, check=True,
+                                stdout=subprocess.PIPE, timeout=120 * len(rows))
+        lines = result.stdout.splitlines()
+        if len(lines) != len(rows):
+            raise ValueError("unexpected block count")
+        previous = {}
+        for row, line in zip(rows, lines):
+            actual = json.loads(line)
+            receipt = actual.pop("stats", None) if isinstance(actual, dict) else None
+            target = {k: v for k, v in row.items() if k not in ("witness_sha256", "frames", "stats")}
+            target["replacement"] = mode == "guillotine"
+            if json.dumps(actual, sort_keys=True) != json.dumps(target, sort_keys=True):
+                raise ValueError(f"{row['number']} {mode} result mismatch")
+            row["frames"][mode], row["stats"][mode] = block_stats(receipt, previous, mode)
+            previous = receipt
+        if struct.pack("=12Q", *previous["frames"]) != counter.read_bytes():
+            raise ValueError("last snapshot disagrees with coverage file")
+    for row in rows:
+        if row["frames"]["stock"] != row["frames"]["guillotine"]:
+            raise ValueError(f"{row['number']} frame counts differ: {row['frames']}")
+    return rows
+
+
+def verify(binary, library, line, witness, height, tmp):
+    return verify_sequence(binary, library, [(height, line, witness)], tmp)[0]
 
 
 def main():
@@ -127,19 +183,38 @@ def main():
     for name in ("binary", "library", "payloads", "witness_dir"):
         parser.add_argument(name, type=Path)
     parser.add_argument("height", type=int, nargs="+")
+    parser.add_argument("--prior-payloads", type=Path)
+    parser.add_argument("--prior-height", type=int, action="append", default=[])
     args = parser.parse_args()
+    if bool(args.prior_payloads) != bool(args.prior_height):
+        parser.error("supply both --prior-payloads and --prior-height")
+    if len(set(args.prior_height)) != len(args.prior_height):
+        parser.error("duplicate prior height")
     if len(set(args.height)) != len(args.height):
         parser.error("duplicate height")
     binary, library = args.binary.resolve(), args.library.resolve()
     pins = (digest(binary), digest(library))
     pin, blocks = select(args.payloads, args.height)
+    priors, metadata = {}, {}
+    if args.prior_height:
+        prior_pin, priors = select(args.prior_payloads, args.prior_height, prior=True)
+        if PRIORS[prior_pin] + 100 != WINDOWS[pin]:
+            parser.error("prior stream does not precede this evaluation window")
+        check_split(priors, blocks)
+        metadata["prior_sha256"] = prior_pin
+    results = []
     with tempfile.TemporaryDirectory() as folder:
-        results = [verify(binary, library, line, args.witness_dir / f"{n}.rlp", n, Path(folder))
-                   for n, line in blocks.items()]
+        for height, line in blocks.items():
+            inputs = [(n, data, args.witness_dir / f"{n}.rlp")
+                      for n, data in [*priors.items(), (height, line)]]
+            *warm, scored = verify_sequence(binary, library, inputs, Path(folder))
+            if warm:
+                scored["prior_blocks"] = warm
+            results.append(scored)
     if pins != (digest(binary), digest(library)):
         raise ValueError("binary or library changed during replay")
     print(json.dumps(dict(binary_sha256=pins[0], library_sha256=pins[1],
-                          payloads_sha256=pin, blocks=results), indent=2))
+                          payloads_sha256=pin, blocks=results, **metadata), indent=2))
 
 
 if __name__ == "__main__":

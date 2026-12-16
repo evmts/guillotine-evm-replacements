@@ -1,4 +1,4 @@
-// Command witness executes one Osaka Engine payload against a Geth RLP
+// Command witness executes Osaka Engine payloads, each with its own Geth RLP
 // witness. Build it from the prepared Geth module, then use the pair driver.
 package main
 
@@ -129,11 +129,8 @@ func verify(b *types.Block, w *stateless.Witness) error {
 	return db.Error()
 }
 
-func run() error {
-	if len(os.Args) != 3 {
-		return errors.New("usage: witness payload.json witness.rlp")
-	}
-	data, err := os.ReadFile(os.Args[1])
+func run(payloadPath, witnessPath string) error {
+	data, err := os.ReadFile(payloadPath)
 	if err != nil {
 		return err
 	}
@@ -141,7 +138,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(os.Args[2])
+	raw, err := os.ReadFile(witnessPath)
 	if err != nil {
 		return err
 	}
@@ -164,9 +161,17 @@ func run() error {
 		"stateRoot": b.Root(), "receiptsRoot": b.ReceiptHash(), "replacement": stateful.Replacement, "stats": stats,
 	})
 }
+
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	args := os.Args[1:]
+	if len(args) == 0 || len(args)%2 != 0 {
+		fmt.Fprintln(os.Stderr, "usage: witness payload.json witness.rlp [payload.json witness.rlp ...]")
 		os.Exit(1)
+	}
+	for i := 0; i < len(args); i += 2 {
+		if err := run(args[i], args[i+1]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	}
 }
