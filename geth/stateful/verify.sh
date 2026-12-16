@@ -5,7 +5,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 shared="$(cd "$here/../../go-stateful" && pwd)"
-tree="${1:?usage: verify.sh <prepared-geth-dir> <libguillotine_evmc.so|dylib>}"
+tree="${1:?usage: verify.sh <prepared-geth-dir> <libguillotine_evmc.so|dylib> [--require-hashed]}"
 lib="${2:?provide path to libguillotine_evmc.so or .dylib}"
 jobs="${BUILD_JOBS:-2}"
 
@@ -39,12 +39,25 @@ for mode in stock guillotine; do
     dd if=/dev/zero of="$tmp/$mode.cov" bs=96 count=1 2>/dev/null
     GOMAXPROCS="$jobs" BENCH_MODE="$mode" COVERAGE="$tmp/$mode.cov" \
         go test -p "$jobs" -mod=readonly -race -count=1 -v \
-        -run '^(TestStatefulBridge|TestLiveAccounts|TestNestedWorkerJournal|TestDifferentialStateParity|TestAccessListVisibility)$' \
+        -run '^(TestStatefulBridge|TestLiveAccounts|TestNestedWorkerJournal|TestDifferentialStateParity|TestAccessListVisibility|TestWorkerCodeCache)$' \
         ./core/vm/runtime > "$tmp/$mode.log" 2>&1 || { tail -40 "$tmp/$mode.log"; exit 1; }
     grep -q -- '--- PASS: TestAccessListVisibility ' "$tmp/$mode.log"
+    grep -q -- '--- PASS: TestWorkerCodeCache ' "$tmp/$mode.log"
     grep -E 'deep | => |live (commit|child-revert|parent-revert)|parity ' "$tmp/$mode.log" > "$tmp/$mode.logic"
     echo "  $mode: $(wc -l < "$tmp/$mode.logic" | tr -d ' ') matched logic records"
 done
 
 diff -u "$tmp/stock.logic" "$tmp/guillotine.logic"
+if [[ ${3:-} == --require-hashed ]]; then
+    dd if=/dev/zero of="$tmp/hash.cov" bs=96 count=1 2>/dev/null
+    GOMAXPROCS="$jobs" BENCH_MODE=guillotine COVERAGE="$tmp/hash.cov" \
+        go test -p "$jobs" -mod=readonly -tags guillotine_hash_audit -race -count=1 -v \
+        -run '^TestWorkerCodeCache$' ./core/vm/runtime > "$tmp/hash.log" 2>&1 || {
+            tail -40 "$tmp/hash.log"; exit 1;
+        }
+    for event in 'hashed cold retry succeeded' 'hashed omitted-code hit'; do
+        grep -Fxq "$event" "$tmp/hash.log" || { echo "Missing $event" >&2; exit 1; }
+        echo "Observed $event"
+    done
+fi
 echo "PASS: Geth stateful bridge + differential parity matched ($(wc -l < "$tmp/stock.logic" | tr -d ' ') records)"

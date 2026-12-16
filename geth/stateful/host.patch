@@ -195,7 +195,7 @@
    if(!is_create){
 -   if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
 -   saved_code_used=ts->code_used;
-+   if(!exec_into_hashed && !ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
++   if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
     if(ts->code_buf && ts->code_used<HOST_CODE_BUF_CAP){
      q.code_dst=ts->code_buf+ts->code_used;
      q.code_cap=HOST_CODE_BUF_CAP-ts->code_used;
@@ -244,7 +244,7 @@
   if(try_direct){
 -  if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
 -  saved_code_used=ts->code_used;
-+  if(!exec_into_hashed && !ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
++  if(!ts->code_buf)ts->code_buf=(uint8_t*)malloc(HOST_CODE_BUF_CAP);
    if(ts->code_buf && ts->code_used<HOST_CODE_BUF_CAP){
     fc.code_dst=ts->code_buf+ts->code_used;
     fc.code_cap=HOST_CODE_BUF_CAP-ts->code_used;

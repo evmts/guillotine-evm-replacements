@@ -1,6 +1,7 @@
 package stateful
 
 /*
+#cgo guillotine_hash_audit CFLAGS: -DGUILLOTINE_HASH_AUDIT
 #cgo linux LDFLAGS: -ldl -pthread
 #include "host.h"
 */
@@ -401,10 +402,10 @@ func Storage(original, current, next Word) uint64 {
 
 var emptyBytes = []byte{}
 
-func a(v Address) C.A         { return *(*C.A)(unsafe.Pointer(&v)) }
-func w(v Word) C.W            { return *(*C.W)(unsafe.Pointer(&v)) }
-func address(v C.A) Address   { return *(*Address)(unsafe.Pointer(&v)) }
-func word(v C.W) Word         { return *(*Word)(unsafe.Pointer(&v)) }
+func a(v Address) C.A       { return *(*C.A)(unsafe.Pointer(&v)) }
+func w(v Word) C.W          { return *(*C.W)(unsafe.Pointer(&v)) }
+func address(v C.A) Address { return *(*Address)(unsafe.Pointer(&v)) }
+func word(v C.W) Word       { return *(*Word)(unsafe.Pointer(&v)) }
 func ptr(b []byte) *C.uint8_t {
 	if len(b) == 0 {
 		return nil
@@ -644,16 +645,14 @@ func (stack *HostStack) guardQuery(q *C.Query, prevBorrow uint16, isCall bool) {
 	}
 }
 
-func (stack *HostStack) guardFastCall(fc *C.FastCallCtx, prevBorrow uint16, borrowed, wbPhase *bool) {
+func (stack *HostStack) guardFastCall(fc *C.FastCallCtx, prevBorrow uint16, wbPhase *bool) {
 	if x := recover(); x != nil && stack.fault == nil {
 		stack.fault = x
 	}
-	if *borrowed {
-		if n := len(stack.active); n > 0 && n <= 0xffff && stack.borrowOwner == uint16(n) {
-			stack.borrowOwner = 0
-		}
-		stack.borrowDepth = prevBorrow
+	if n := len(stack.active); n > 0 && n <= 0xffff && stack.borrowOwner == uint16(n) {
+		stack.borrowOwner = 0
 	}
+	stack.borrowDepth = prevBorrow
 	if stack.fault != nil {
 		if *wbPhase {
 			fc.wb_failed = 1
@@ -668,9 +667,8 @@ func (stack *HostStack) guardFastCall(fc *C.FastCallCtx, prevBorrow uint16, borr
 func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCallCtx) {
 	stack := lookupHandle(uintptr(id))
 	prevBorrow := stack.borrowDepth
-	borrowed := false
 	wbPhase := false
-	defer stack.guardFastCall(fc, prevBorrow, &borrowed, &wbPhase)
+	defer stack.guardFastCall(fc, prevBorrow, &wbPhase)
 	if stack.fault != nil {
 		return
 	}
@@ -680,7 +678,7 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 	active := &stack.active[len(stack.active)-1]
 	fh := active.fh
 	if fh == nil {
-		stack.goFastCallNonFull(active, req, fc, &borrowed, &wbPhase)
+		stack.goFastCallNonFull(active, req, fc, &wbPhase)
 		return
 	}
 	if fc.pre_commits != 0 {
@@ -763,11 +761,11 @@ func goFastCall(id C.uintptr_t, req *C.guillotine_fast_call_req_v1, fc *C.FastCa
 		fc.direct_ready = 1
 		return
 	}
-	stack.goFastCallFinishSlow(active, fh, req, fc, prep, &borrowed)
+	stack.goFastCallFinishSlow(active, fh, req, fc, prep)
 }
 
 //go:noinline
-func (stack *HostStack) goFastCallNonFull(active *activeEntry, req *C.guillotine_fast_call_req_v1, fc *C.FastCallCtx, borrowed, wbPhase *bool) {
+func (stack *HostStack) goFastCallNonFull(active *activeEntry, req *C.guillotine_fast_call_req_v1, fc *C.FastCallCtx, wbPhase *bool) {
 	if fc.pre_commits != 0 {
 		dc := active.ext.dc
 		if dc == nil {
@@ -839,11 +837,11 @@ func (stack *HostStack) goFastCallNonFull(active *activeEntry, req *C.guillotine
 	}
 	req.forwarded_gas = C.uint64_t(prep.ForwardedGas)
 	req.oog = 0
-	stack.goFastCallFinishSlow(active, nil, req, fc, prep, borrowed)
+	stack.goFastCallFinishSlow(active, nil, req, fc, prep)
 }
 
 //go:noinline
-func (stack *HostStack) goFastCallFinishSlow(active *activeEntry, fh fullHost, req *C.guillotine_fast_call_req_v1, fc *C.FastCallCtx, prep *FastCallPrep, borrowed *bool) {
+func (stack *HostStack) goFastCallFinishSlow(active *activeEntry, fh fullHost, req *C.guillotine_fast_call_req_v1, fc *C.FastCallCtx, prep *FastCallPrep) {
 	if prep.HintState != 0 {
 		fc.hint_len = C.size_t(prep.HintLen)
 		fc.hint_state = C.uint8_t(prep.HintState)
@@ -932,7 +930,6 @@ func (stack *HostStack) goFastCallFinishSlow(active *activeEntry, fh fullHost, r
 		fc.result.gas_left = C.int64_t(prep.ForwardedGas)
 		return
 	}
-	*borrowed = true
 	canBorrowCall := req.kind == C.EVMC_CALL || req.kind == C.EVMC_DELEGATECALL || req.kind == C.EVMC_CALLCODE
 	if canBorrowCall && len(stack.active) <= 0xffff {
 		stack.borrowDepth = uint16(len(stack.active))

@@ -62,18 +62,15 @@ type directFrame struct {
 }
 
 type stateHost struct {
-	e                 *EVM
-	db                *state.StateDB
-	caller            common.Address
-	addr              common.Address
-	val               uint256.Int
-	tmpVal            uint256.Int
-	directFrames      []directFrame
-	codeMeta          *[256]codeHashMeta
-	addrExists        bool
-	stdPrecompiles    bool
-	maxLowPrecompile  byte
-	hasP256Precompile bool
+	e            *EVM
+	db           *state.StateDB
+	caller       common.Address
+	addr         common.Address
+	val          uint256.Int
+	tmpVal       uint256.Int
+	directFrames []directFrame
+	codeMeta     *[256]codeHashMeta
+	addrExists   bool
 }
 
 func (h *stateHost) ensureDirectFrames() {
@@ -83,17 +80,6 @@ func (h *stateHost) ensureDirectFrames() {
 }
 
 func (h *stateHost) isPrecompile(target common.Address) bool {
-	if h.stdPrecompiles {
-		if *(*uint64)(unsafe.Pointer(&target[0])) != 0 ||
-			*(*uint64)(unsafe.Pointer(&target[8])) != 0 ||
-			*(*uint16)(unsafe.Pointer(&target[16])) != 0 {
-			return false
-		}
-		if target[18] == 0 {
-			return target[19] >= 1 && target[19] <= h.maxLowPrecompile
-		}
-		return h.hasP256Precompile && target[18] == 1 && target[19] == 0
-	}
 	_, ok := h.e.precompiles[target]
 	return ok
 }
@@ -332,19 +318,7 @@ func (e *EVM) runGuillotine(c *Contract, input []byte, readOnly bool, depth int,
 			h.directFrames = nil
 			h.codeMeta = nil
 		}
-		h.stdPrecompiles = *(*unsafe.Pointer)(unsafe.Pointer(&e.precompiles)) == *(*unsafe.Pointer)(unsafe.Pointer(activePrecompiledContracts(e.chainRules)))
-		if h.stdPrecompiles {
-			if e.chainRules.IsOsaka {
-				h.maxLowPrecompile = 0x11
-				h.hasP256Precompile = true
-			} else if e.chainRules.IsPrague {
-				h.maxLowPrecompile = 0x11
-				h.hasP256Precompile = false
-			} else {
-				h.maxLowPrecompile = 0x0a
-				h.hasP256Precompile = false
-			}
-		}
+
 	}
 	defer func() {
 		if ownPool {

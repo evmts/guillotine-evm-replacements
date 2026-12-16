@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -770,5 +771,53 @@ func TestAccessListVisibility(t *testing.T) {
 			t.Fatalf("revert=%t addressWarm=%t slotWarm=%t", revert, addressWarm, slotWarm)
 		}
 		t.Logf("parity access-list revert=%t gas=%d address=%t slot=%t", revert, gas, addressWarm, slotWarm)
+	}
+}
+
+// The metadata table belongs to a worker slot, but the engine's code cache
+// belongs to an OS thread. Reuse a slot across threads to force a cold retry.
+func TestWorkerCodeCache(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	cfg := newOsakaTestCfg(t)
+	parent := common.HexToAddress("0xbc11")
+	target := common.HexToAddress("0xbc12")
+	codeAddr := common.HexToAddress("0xbc13")
+	for _, addr := range []common.Address{parent, target, codeAddr} {
+		cfg.State.CreateAccount(addr)
+	}
+	call, err := hex.DecodeString(fmt.Sprintf("60205f5f5f5f73%x5af15060205ff3", target[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.State.SetCode(parent, call, tracing.CodeChangeUnspecified)
+	check := func(t *testing.T, size int, label string) {
+		t.Helper()
+		got, gas, err := Call(parent, nil, cfg)
+		want := common.BigToHash(big.NewInt(int64(size)))
+		if err != nil || !bytes.Equal(got, want[:]) {
+			t.Fatalf("%s size=%d out=%x err=%v", label, size, got, err)
+		}
+		t.Logf("parity worker-code %s size=%d gas=%d out=%x", label, size, gas, got)
+	}
+	// CODESIZE must describe the resolved code on both hits and misses.
+	for _, size := range []int{23, 256, 257, 16384} {
+		code := make([]byte, size)
+		copy(code, []byte{0x38, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3})
+		cfg.State.SetCode(target, code, tracing.CodeChangeUnspecified)
+		check(t, size, "first")
+		check(t, size, "warm")
+		if size == 16384 {
+			// The parent goroutine stays locked to its original thread.
+			t.Run("cold", func(t *testing.T) {
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
+				check(t, size, "new-thread")
+				check(t, size, "new-thread-warm")
+			})
+			cfg.State.SetCode(codeAddr, code, tracing.CodeChangeUnspecified)
+			cfg.State.SetCode(target, types.AddressToDelegation(codeAddr), tracing.CodeChangeUnspecified)
+			check(t, size, "delegated")
+		}
 	}
 }
