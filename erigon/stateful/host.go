@@ -28,6 +28,10 @@ const (
 	handleMask     = handleSlots - 1
 	handleGenMask  = (uint64(1) << (63 - handleBits)) - 1
 	handleFallback = uintptr(1) << 63
+
+	slotInUse    uint64 = 1
+	slotActive   uint64 = 2
+	slotGenShift        = 2
 )
 
 type handleEntry struct {
@@ -41,16 +45,22 @@ var (
 	handleGen    atomic.Uint64
 )
 
+func init() {
+	for i := range hostStackPool {
+		st := &hostStackPool[i].stack
+		st.active = st.inlineActive[:0]
+	}
+}
+
 func acquireHandle(st *HostStack) uintptr {
 	if st.poolSlot > 0 {
 		poolIdx := uint64(st.poolSlot - 1)
-		slot := &hostStackPool[poolIdx]
-		gen := (slot.gen + 1) & handleGenMask
+		gen := (st.slotGen + 1) & handleGenMask
 		if gen == 0 {
 			gen = 1
 		}
-		slot.gen = gen
-		atomic.StoreUint64(&slot.activeGen, gen)
+		st.slotGen = gen
+		atomic.StoreUint64(&hostStackPool[poolIdx].state, (gen<<slotGenShift)|slotInUse|slotActive)
 		return uintptr((gen << handleBits) | poolIdx)
 	}
 	return acquireHandleSlow(st)
@@ -82,9 +92,9 @@ func acquireHandleSlow(st *HostStack) uintptr {
 func lookupHandle(id uintptr) *HostStack {
 	if id != 0 && id&handleFallback == 0 {
 		if idx := id & handleMask; idx < hostStackPoolSlots {
-			slot := &hostStackPool[idx]
-			if atomic.LoadUint64(&slot.activeGen) == uint64(id)>>handleBits {
-				return &slot.stack
+			want := ((uint64(id) >> handleBits) << slotGenShift) | slotInUse | slotActive
+			if atomic.LoadUint64(&hostStackPool[idx].state) == want {
+				return &hostStackPool[idx].stack
 			}
 		}
 	}
@@ -114,7 +124,8 @@ func lookupHandleSlow(id uintptr) *HostStack {
 func releaseHandle(id uintptr) {
 	if id != 0 {
 		if idx := id & handleMask; id&handleFallback == 0 && idx < hostStackPoolSlots {
-			atomic.StoreUint64(&hostStackPool[idx].activeGen, 0)
+			gen := uint64(id) >> handleBits
+			atomic.StoreUint64(&hostStackPool[idx].state, (gen<<slotGenShift)|slotInUse)
 			return
 		}
 		releaseHandleSlow(id)
@@ -180,24 +191,28 @@ type HostStack struct {
 	id           uintptr
 	slotGen      uint64
 	poolSlot     int32
-	active       []activeEntry
-	inlineActive [4]activeEntry
-	arg          C.ExecArg
-	fcReq        FastCallReq
-	fcPrep       FastCallPrep
-	hashes       []Word
-	pinner       runtime.Pinner
-	pinned       bool
-	deep         bool
-	wbPhase      bool
 	borrowDepth  uint16
 	borrowOwner  uint16
+	pinned       bool
+	boundRoot    bool
+	noHashed     bool
+	deep         bool
+	wbPhase      bool
+	Cancelled    bool
+	active       []activeEntry
+	inlineActive [4]activeEntry
 	// The active native call is synchronous. No sibling can run concurrently.
 	// A panic (including a versioned state conflict) poisons the complete tree.
 	// Re-raise it in Go on each return, after native cleanup and synchronous return.
-	fault     any
-	Cancelled bool
-	turn      cancellation
+	fault  any
+	hashes []Word
+	outBuf *[]byte
+	bigOut []byte
+	pinner runtime.Pinner
+	turn   cancellation
+	arg    C.ExecArg
+	fcReq  FastCallReq
+	fcPrep FastCallPrep
 }
 
 // HostStackPoolSlots sizes both the stack pool and its paired state hosts.
@@ -206,12 +221,9 @@ const HostStackPoolSlots = 64
 const hostStackPoolSlots = HostStackPoolSlots
 
 type hostStackPoolSlot struct {
-	inUse     uint32
-	_         [4]byte
-	activeGen uint64
-	gen       uint64
-	_         [40]byte
-	stack     HostStack
+	state uint64 // bit 0 = inUse, bit 1 = handle active, bits 54..2 = generation
+	_     [56]byte
+	stack HostStack
 }
 
 var (
@@ -219,10 +231,139 @@ var (
 	hostStackPoolCursor atomic.Uint64
 )
 
+// PooledHostStack returns the static HostStack for a pool slot (0..HostStackPoolSlots-1).
+func PooledHostStack(slot int) *HostStack {
+	return &hostStackPool[slot].stack
+}
+
+// BindPooledRootHost permanently associates a static pooled RootHost with its
+// paired HostStack slot so depth-0 ExecuteRoot avoids per-call interface writes.
+func BindPooledRootHost(slot int, fh RootHost) {
+	st := &hostStackPool[slot].stack
+	st.inlineActive[0] = activeEntry{fh: fh}
+	st.active = st.inlineActive[:0]
+	st.boundRoot = true
+}
+
+// AcquireRootHostStack claims a HostStack slot and activates its handle in one
+// atomic compare-and-swap, returning the stack and pool slot index (-1 for heap).
+func AcquireRootHostStack(hint uintptr) (*HostStack, int) {
+	slot := &hostStackPool[0]
+	if old := atomic.LoadUint64(&slot.state); old&slotInUse == 0 {
+		nextGen := ((old >> slotGenShift) + 1) & handleGenMask
+		if nextGen == 0 {
+			nextGen = 1
+		}
+		if atomic.CompareAndSwapUint64(&slot.state, old, (nextGen<<slotGenShift)|slotInUse|slotActive) {
+			st := &slot.stack
+			st.poolSlot = 1
+			st.slotGen = nextGen
+			st.id = uintptr(nextGen << handleBits)
+			return st, 0
+		}
+	}
+	return acquireRootHostStackSlow(hint)
+}
+
+//go:noinline
+func acquireRootHostStackSlow(hint uintptr) (*HostStack, int) {
+	start := uint64(hint >> 9)
+	for i := uint64(0); i < 8; i++ {
+		idx := 1 + ((start + i*17) % (hostStackPoolSlots - 1))
+		slot := &hostStackPool[idx]
+		old := atomic.LoadUint64(&slot.state)
+		if old&slotInUse == 0 {
+			nextGen := ((old >> slotGenShift) + 1) & handleGenMask
+			if nextGen == 0 {
+				nextGen = 1
+			}
+			if atomic.CompareAndSwapUint64(&slot.state, old, (nextGen<<slotGenShift)|slotInUse|slotActive) {
+				st := &slot.stack
+				st.poolSlot = int32(idx) + 1
+				st.slotGen = nextGen
+				st.id = uintptr((nextGen << handleBits) | idx)
+				return st, int(idx)
+			}
+		}
+	}
+	st := new(HostStack)
+	st.active = st.inlineActive[:0]
+	st.id = acquireHandleSlow(st)
+	return st, -1
+}
+
+// ReleaseRootHostStack deactivates the handle and returns the HostStack slot to
+// the pool in a single atomic store.
+func ReleaseRootHostStack(st *HostStack) {
+	if st != nil && st.poolSlot > 0 && !st.Cancelled && st.fault == nil {
+		idx := st.poolSlot - 1
+		gen := st.slotGen
+		st.id = 0
+		st.poolSlot = 0
+		atomic.StoreUint64(&hostStackPool[idx].state, gen<<slotGenShift)
+		return
+	}
+	releaseRootHostStackSlow(st)
+}
+
+//go:noinline
+func releaseRootHostStackSlow(st *HostStack) {
+	if st == nil {
+		return
+	}
+	if st.poolSlot > 0 {
+		idx := st.poolSlot - 1
+		gen := st.slotGen
+		st.id = 0
+		st.poolSlot = 0
+		if st.Cancelled {
+			st.Cancelled = false
+			st.turn = cancellation{}
+		}
+		if st.fault != nil {
+			st.fault = nil
+		}
+		if st.hashes != nil {
+			st.hashes = nil
+		}
+		if st.bigOut != nil {
+			st.bigOut = nil
+		}
+		if st.outBuf != nil {
+			st.outBuf = nil
+		}
+		atomic.StoreUint64(&hostStackPool[idx].state, gen<<slotGenShift)
+		return
+	}
+	if id := st.id; id != 0 {
+		st.id = 0
+		releaseHandleSlow(id)
+	}
+}
+
+// DeactivateRootHandle invalidates the live handle while retaining pool ownership
+// (used when a cancelled OCC stack stays attached until RecordDependencyAbort).
+func (st *HostStack) DeactivateRootHandle() {
+	id := st.id
+	if id == 0 {
+		return
+	}
+	st.id = 0
+	if st.poolSlot > 0 {
+		idx := st.poolSlot - 1
+		atomic.StoreUint64(&hostStackPool[idx].state, (st.slotGen<<slotGenShift)|slotInUse)
+		return
+	}
+	releaseHandleSlow(id)
+}
+
 func AcquireHostStackFor(hint uintptr) *HostStack {
-	if atomic.LoadUint32(&hostStackPool[0].inUse) == 0 && atomic.CompareAndSwapUint32(&hostStackPool[0].inUse, 0, 1) {
-		st := &hostStackPool[0].stack
+	slot := &hostStackPool[0]
+	old := atomic.LoadUint64(&slot.state)
+	if old&slotInUse == 0 && atomic.CompareAndSwapUint64(&slot.state, old, old|slotInUse) {
+		st := &slot.stack
 		st.poolSlot = 1
+		st.slotGen = old >> slotGenShift
 		return st
 	}
 	return acquireHostStackSlow(hint)
@@ -233,9 +374,12 @@ func acquireHostStackSlow(hint uintptr) *HostStack {
 	start := uint64(hint >> 9)
 	for i := uint64(0); i < 8; i++ {
 		idx := 1 + ((start + i*17) % (hostStackPoolSlots - 1))
-		if atomic.LoadUint32(&hostStackPool[idx].inUse) == 0 && atomic.CompareAndSwapUint32(&hostStackPool[idx].inUse, 0, 1) {
-			st := &hostStackPool[idx].stack
+		slot := &hostStackPool[idx]
+		old := atomic.LoadUint64(&slot.state)
+		if old&slotInUse == 0 && atomic.CompareAndSwapUint64(&slot.state, old, old|slotInUse) {
+			st := &slot.stack
 			st.poolSlot = int32(idx) + 1
+			st.slotGen = old >> slotGenShift
 			return st
 		}
 	}
@@ -263,6 +407,8 @@ func ReleaseHostStack(st *HostStack) {
 		return
 	}
 	idx := st.poolSlot - 1
+	gen := st.slotGen
+	st.id = 0
 	st.poolSlot = 0
 	if st.Cancelled {
 		st.Cancelled = false
@@ -274,7 +420,13 @@ func ReleaseHostStack(st *HostStack) {
 	if st.hashes != nil {
 		st.hashes = nil
 	}
-	atomic.StoreUint32(&hostStackPool[idx].inUse, 0)
+	if st.bigOut != nil {
+		st.bigOut = nil
+	}
+	if st.outBuf != nil {
+		st.outBuf = nil
+	}
+	atomic.StoreUint64(&hostStackPool[idx].state, gen<<slotGenShift)
 }
 
 func (stack *HostStack) push(h Host) uintptr {
@@ -328,6 +480,9 @@ func (stack *HostStack) pop() {
 	}
 	stack.active = stack.active[:n]
 	if n == 0 {
+		if cap(stack.active) > len(stack.inlineActive) {
+			stack.active = stack.inlineActive[:0]
+		}
 		if stack.pinned {
 			stack.pinner.Unpin()
 			stack.pinned = false
@@ -337,6 +492,12 @@ func (stack *HostStack) pop() {
 		}
 		if stack.hashes != nil {
 			stack.hashes = nil
+		}
+		if stack.bigOut != nil {
+			stack.bigOut = nil
+		}
+		if stack.outBuf != nil {
+			stack.outBuf = nil
 		}
 		stack.borrowDepth = 0
 		stack.borrowOwner = 0
@@ -439,10 +600,10 @@ func Storage(original, current, next Word) uint64 {
 
 var emptyBytes = []byte{}
 
-func a(v Address) C.A         { return *(*C.A)(unsafe.Pointer(&v)) }
-func w(v Word) C.W            { return *(*C.W)(unsafe.Pointer(&v)) }
-func address(v C.A) Address   { return *(*Address)(unsafe.Pointer(&v)) }
-func word(v C.W) Word         { return *(*Word)(unsafe.Pointer(&v)) }
+func a(v Address) C.A       { return *(*C.A)(unsafe.Pointer(&v)) }
+func w(v Word) C.W          { return *(*C.W)(unsafe.Pointer(&v)) }
+func address(v C.A) Address { return *(*Address)(unsafe.Pointer(&v)) }
+func word(v C.W) Word       { return *(*Word)(unsafe.Pointer(&v)) }
 func ptr(b []byte) *C.uint8_t {
 	if len(b) == 0 {
 		return nil
@@ -570,6 +731,10 @@ type directCreator interface {
 	PrepareDirectCreate(DirectCreateReq) DirectCreatePrep
 	FinishDirectCreate(code []byte)
 }
+
+// RootHost is the full host interface satisfied by Erigon's *stateHost,
+// allowing root execution without per-call interface type assertions.
+type RootHost = fullHost
 
 type fullHost interface {
 	Host
@@ -1459,25 +1624,6 @@ func executeDeep(j *deepJob) Result {
 	return answer.result
 }
 
-//go:noinline
-func releaseOnly(r C.Res) {
-	C.release_host(&r)
-}
-
-//go:noinline
-func takeBigOutput(r C.Res, dst *[]byte) []byte {
-	if r.release != nil {
-		defer C.release_host(&r)
-	}
-	if dst != nil && r.output_size > 0 && r.output_size <= 0x7fffffff {
-		n := int(r.output_size)
-		buf := append((*dst)[:0], unsafe.Slice((*byte)(unsafe.Pointer(r.output_data)), n)...)
-		*dst = buf
-		return buf[:n:n]
-	}
-	return copyCBytes(r.output_data, r.output_size)
-}
-
 func Execute(h Host, t Tx, m Message, code []byte) Result {
 	res, needDeep := executeNative(h, &t, false, nil, &m, code)
 	if needDeep {
@@ -1511,6 +1657,320 @@ func executeLazyDeep(h Host, hashes []Word, reuse bool, m *Message, code []byte)
 	return executeDeep(&deepJob{h: h, tx: Tx{Reuse: reuse, Lazy: !reuse, Hashes: hashes}, msg: *m, code: code})
 }
 
+// AbortRoot cleans up HostStack state when an ExecuteRoot call unwinds via panic.
+//
+//go:noinline
+func (stack *HostStack) AbortRoot() {
+	if n := len(stack.active); n > 0 {
+		if cap(stack.active) > len(stack.inlineActive) {
+			clear(stack.active)
+			stack.active = stack.inlineActive[:0]
+		} else {
+			if n > 1 {
+				clear(stack.active[1:n])
+			}
+			if !stack.boundRoot {
+				stack.inlineActive[0] = activeEntry{}
+			}
+			stack.active = stack.active[:0]
+		}
+	}
+	if stack.pinned {
+		stack.pinner.Unpin()
+		stack.pinned = false
+	}
+	if stack.fault != nil {
+		stack.fault = nil
+	}
+	if stack.hashes != nil {
+		stack.hashes = nil
+	}
+	if stack.bigOut != nil {
+		stack.bigOut = nil
+	}
+	if stack.outBuf != nil {
+		stack.outBuf = nil
+	}
+	stack.borrowDepth = 0
+	stack.borrowOwner = 0
+}
+
+//go:noinline
+func (stack *HostStack) cleanupRootSlow() {
+	if cap(stack.active) > len(stack.inlineActive) {
+		clear(stack.active)
+		stack.active = stack.inlineActive[:0]
+	} else {
+		if n := len(stack.active); n > 1 {
+			clear(stack.active[1:n])
+		}
+		if !stack.boundRoot {
+			stack.inlineActive[0] = activeEntry{}
+		}
+		stack.active = stack.active[:0]
+	}
+	if stack.pinned {
+		stack.pinner.Unpin()
+		stack.pinned = false
+	}
+	stack.borrowDepth = 0
+	stack.borrowOwner = 0
+}
+
+//go:noinline
+func (stack *HostStack) executeRootNeedCode(arg *C.ExecArg, code []byte) {
+	if arg.ret_flags&C.RET_FLAG_NO_HASHED_API != 0 {
+		stack.noHashed = true
+	}
+	arg.hash_count = 0
+	C.execute_host_full(arg, ptr(code), nil, nil)
+}
+
+//go:noinline
+func (stack *HostStack) executeRootFull(arg *C.ExecArg, code, input []byte, hashes []Word, inInline bool) {
+	var inPtr *C.uint8_t
+	if !inInline {
+		inPtr = ptr(input)
+	}
+	var hashesPtr *C.W
+	arg.hash_count = C.size_t(len(hashes))
+	if len(hashes) > 0 {
+		stack.hashes = hashes
+		hashesPtr = (*C.W)(unsafe.Pointer(unsafe.SliceData(hashes)))
+	}
+	C.execute_host_full(arg, ptr(code), inPtr, hashesPtr)
+	if len(hashes) > 0 {
+		stack.hashes = nil
+	}
+}
+
+//go:noinline
+func allocOutBuf(outBuf *[]byte, src *C.uint8_t, n int) []byte {
+	buf := make([]byte, n)
+	copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(src)), n))
+	if outBuf != nil {
+		*outBuf = buf
+		return buf[:n:n]
+	}
+	return buf
+}
+
+//go:noinline
+func (stack *HostStack) takeBigOut(outBuf *[]byte) []byte {
+	out := stack.bigOut
+	stack.bigOut = nil
+	if outBuf != nil {
+		if buf := *outBuf; cap(buf) >= len(out) {
+			buf = buf[:len(out)]
+			copy(buf, out)
+			*outBuf = buf
+			return buf[:len(out):len(out)]
+		}
+		*outBuf = out
+	}
+	return out
+}
+
+//go:noinline
+func (stack *HostStack) finishRootNonZero(fh fullHost, arg *C.ExecArg, gas uint64, status int, gasLeft, gasRefund int64, outSize C.size_t, copied, bigOut bool, outBuf *[]byte) []byte {
+	if status < 0 || status > 17 || status == 15 || status == 16 ||
+		(!copied && !bigOut && outSize != 0) ||
+		(copied && (outSize == 0 || outSize > C.HOST_INLINE_OUT)) ||
+		(bigOut && (copied || outSize == 0)) ||
+		gasLeft < 0 || uint64(gasLeft) > gas ||
+		(status != 0 && gasRefund != 0) ||
+		(status != 0 && status != 2 && (gasLeft != 0 || outSize != 0)) {
+		stack.panicRootInvalid(fh, status, gasLeft)
+	}
+	if outSize == 0 {
+		return emptyBytes
+	}
+	if copied {
+		n := int(outSize)
+		if outBuf != nil {
+			buf := *outBuf
+			if cap(buf) >= n {
+				if len(buf) != n {
+					buf = buf[:n]
+					*outBuf = buf
+				}
+				copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(&arg.out[0])), n))
+				return buf[:n:n]
+			}
+		}
+		return allocOutBuf(outBuf, &arg.out[0], n)
+	}
+	return stack.takeBigOut(outBuf)
+}
+
+//go:noinline
+func (stack *HostStack) flushRootPending(fh fullHost, arg *C.ExecArg, status *int) {
+	if stack.fault == nil && *status == 0 && arg.pre_commits != 0 {
+		pre := int(arg.pre_commits)
+		arg.pre_commits = 0
+		fh.CommitDirect(pre)
+	}
+	if stack.fault == nil && *status == 0 && arg.wb_count != 0 {
+		off := int(arg.wb_off)
+		cnt := int(arg.wb_count)
+		arg.wb_count = 0
+		if off < 0 || cnt <= 0 || cnt > C.HOST_WB_INLINE || off+cnt*C.HOST_WB_REC > C.HOST_INLINE_OUT ||
+			!stack.flushWBSlice(address(arg.wb_addr), &arg.out[off], cnt) {
+			*status = -1
+		}
+	}
+	if stack.fault == nil && *status >= 0 && arg.pending_commits != 0 {
+		pc := int(arg.pending_commits)
+		arg.pending_commits = 0
+		fh.CommitDirect(pc)
+	}
+	if stack.fault == nil && *status == 0 && arg.log_count != 0 {
+		loff := int(arg.log_off)
+		lcnt := int(arg.log_count)
+		ldlen := int(arg.log_data_len)
+		arg.log_count = 0
+		hdrBytes := lcnt * int(C.sizeof_LogRec)
+		var dptr *C.uint8_t
+		if ldlen > 0 && loff+hdrBytes+ldlen <= C.HOST_INLINE_OUT {
+			dptr = &arg.out[loff+hdrBytes]
+		}
+		if loff < 0 || lcnt <= 0 || lcnt > C.HOST_LOG_INLINE || ldlen < 0 || loff+hdrBytes+ldlen > C.HOST_INLINE_OUT ||
+			!stack.flushLogsSlice((*C.LogRec)(unsafe.Pointer(&arg.out[loff])), lcnt, dptr, ldlen) {
+			*status = -1
+		}
+	}
+}
+
+//go:noinline
+func (stack *HostStack) panicRootFault(fh fullHost, codeLen int, gas uint64, status int) {
+	if fh.DirectDepth() > 0 {
+		fh.UnwindDirect(0, stack)
+	}
+	stack.turn.Frames = append(stack.turn.Frames, abortedFrame{codeLen, gas, 1, status, location()})
+	atomic.AddUint64(&poisonedFrames, 1)
+	if status == -1 {
+		atomic.AddUint64(&cancelledInternal, 1)
+	} else if status < 0 {
+		atomic.AddUint64(&cancelledOther, 1)
+	}
+	panic(stack.fault)
+}
+
+//go:noinline
+func (stack *HostStack) panicRootInvalid(fh fullHost, status int, gasLeft int64) {
+	if fh.DirectDepth() > 0 {
+		fh.UnwindDirect(0, stack)
+	}
+	panic(fmt.Sprintf("invalid EVMC result %d gas %d", status, gasLeft))
+}
+
+// ExecuteRoot executes a depth-0 root CALL using a pre-activated pooled
+// HostStack and concrete RootHost without intermediate Message boxing or
+// interface type assertions. Callers must unwind stack via stack.AbortRoot()
+// on panic.
+func ExecuteRoot(stack *HostStack, fh RootHost, rev int, from, to *Address, gas uint64, readOnly bool, input, code []byte, codeHash *Word, hasCodeHash bool, hashes []Word, outBuf *[]byte) (out []byte, left uint64, refund int64, status int) {
+	if rev < 12 || rev > 14 {
+		panic("unsupported EVMC revision")
+	}
+	if gas > 1<<63-1 {
+		panic("unrepresentable message")
+	}
+	if !stack.boundRoot || stack.inlineActive[0].fh == nil {
+		stack.inlineActive[0] = activeEntry{fh: fh}
+	}
+	if cap(stack.active) == 0 {
+		stack.active = stack.inlineActive[:1]
+	} else {
+		stack.active = stack.active[:1]
+	}
+
+	arg := &stack.arg
+	arg.id = C.uintptr_t(stack.id)
+	arg.gas = C.int64_t(gas)
+	arg.code_len = C.size_t(len(code))
+	arg.input_len = C.size_t(len(input))
+	arg.rev = C.int32_t(rev)
+	arg.depth = 0
+	arg.kind = 0
+	arg.recipient = a(*to)
+	arg.sender = a(*from)
+
+	ef := uint16(C.EXEC_FLAG_VALUE_ZERO | C.EXEC_FLAG_CODE_EQ_TO | C.EXEC_FLAG_ALLOW_DIRECT | C.EXEC_FLAG_ALLOW_LOGS | C.EXEC_FLAG_LAZY_TX)
+	if readOnly {
+		ef |= C.EXEC_FLAG_STATIC
+	}
+	if hasCodeHash {
+		ef |= C.EXEC_FLAG_HAS_HASH
+		arg.code_hash = w(*codeHash)
+	}
+	inInline := len(input) <= C.HOST_INLINE_IN
+	if inInline && len(input) > 0 {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(&arg.in[0])), len(input)), input)
+		ef |= C.EXEC_FLAG_IN_INLINE
+	}
+	arg.exec_flags = C.uint16_t(ef)
+
+	if hasCodeHash && inInline && len(hashes) == 0 && !stack.noHashed {
+		// Nested calls reuse this count even when the cache hits.
+		arg.hash_count = 0
+		C.execute_host_root(arg)
+		if arg.res_status == C.EVMC_NEED_CODE {
+			stack.executeRootNeedCode(arg, code)
+		}
+	} else {
+		stack.executeRootFull(arg, code, input, hashes, inInline)
+	}
+
+	status = int(arg.res_status)
+	rflags := uint16(arg.ret_flags)
+	if rflags&C.RET_FLAG_HAS_PENDING != 0 {
+		stack.flushRootPending(fh, arg, &status)
+	}
+	if stack.fault != nil {
+		stack.panicRootFault(fh, len(code), gas, status)
+	}
+	gasLeft := int64(arg.res_gas_left)
+	gasRefund := int64(arg.res_gas_refund)
+	outSize := arg.res_output_size
+	copied := rflags&C.RET_FLAG_COPIED != 0
+	bigOut := rflags&C.RET_FLAG_BIG_OUT != 0
+	if status == 0 && uint64(gasLeft) <= gas {
+		if copied && outSize > 0 && outSize <= C.HOST_INLINE_OUT {
+			n := int(outSize)
+			if outBuf != nil {
+				buf := *outBuf
+				if cap(buf) >= n {
+					if len(buf) != n {
+						buf = buf[:n]
+						*outBuf = buf
+					}
+					copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(&arg.out[0])), n))
+					out = buf[:n:n]
+				} else {
+					out = allocOutBuf(outBuf, &arg.out[0], n)
+				}
+			} else {
+				out = allocOutBuf(nil, &arg.out[0], n)
+			}
+		} else if outSize == 0 && !copied && !bigOut {
+			out = emptyBytes
+		} else if bigOut && !copied && outSize > 0 {
+			out = stack.takeBigOut(outBuf)
+		} else {
+			stack.panicRootInvalid(fh, status, gasLeft)
+		}
+	} else {
+		out = stack.finishRootNonZero(fh, arg, gas, status, gasLeft, gasRefund, outSize, copied, bigOut, outBuf)
+	}
+
+	if !stack.boundRoot || len(stack.active) != 1 || cap(stack.active) > len(stack.inlineActive) || stack.pinned || stack.borrowDepth != 0 {
+		stack.cleanupRootSlow()
+	} else {
+		stack.active = stack.active[:0]
+	}
+	return out, uint64(gasLeft), gasRefund, status
+}
+
 func executeNative(h Host, t *Tx, reuse bool, hashes []Word, m *Message, code []byte) (Result, bool) {
 	if m.Revision < 12 || m.Revision > 14 {
 		panic("unsupported EVMC revision")
@@ -1536,10 +1996,12 @@ func executeNative(h Host, t *Tx, reuse bool, hashes []Word, m *Message, code []
 	if m.Gas > 1<<63-1 || m.Depth < 0 || m.Depth > 1024 {
 		panic("unrepresentable message")
 	}
+	arg := &stack.arg
+	ef := uint16(arg.exec_flags) & C.EXEC_FLAG_LAZY_TX
 	if t == nil {
 		if !reuse || len(stack.active) == 1 {
-			stack.arg.lazy_tx = 1
-			stack.arg.hash_count = C.size_t(len(hashes))
+			ef |= C.EXEC_FLAG_LAZY_TX
+			arg.hash_count = C.size_t(len(hashes))
 			if len(hashes) > 0 || stack.hashes != nil {
 				stack.hashes = hashes
 			}
@@ -1547,15 +2009,15 @@ func executeNative(h Host, t *Tx, reuse bool, hashes []Word, m *Message, code []
 	} else if !t.Reuse || len(stack.active) == 1 {
 		hasTP := active.fh != nil || active.ext.tp != nil
 		if t.Lazy && hasTP {
-			stack.arg.lazy_tx = 1
-			stack.arg.hash_count = C.size_t(len(t.Hashes))
+			ef |= C.EXEC_FLAG_LAZY_TX
+			arg.hash_count = C.size_t(len(t.Hashes))
 			stack.hashes = t.Hashes
 		} else {
 			if t.Number > 1<<63-1 || t.Time > 1<<63-1 || t.Limit > 1<<63-1 {
 				panic("EVMC block context exceeds int64")
 			}
-			stack.arg.lazy_tx = 0
-			stack.arg.tx = C.TxVal{
+			ef &^= C.EXEC_FLAG_LAZY_TX
+			arg.tx = C.TxVal{
 				price:  w(t.Price),
 				origin: a(t.Origin),
 				miner:  a(t.Miner),
@@ -1568,120 +2030,134 @@ func executeNative(h Host, t *Tx, reuse bool, hashes []Word, m *Message, code []
 				blob:   w(t.Blob),
 				count:  C.size_t(len(t.Hashes)),
 			}
-			stack.arg.hash_count = C.size_t(len(t.Hashes))
+			arg.hash_count = C.size_t(len(t.Hashes))
 			stack.hashes = t.Hashes
 		}
 	}
 	// Client creation owns code deposit. Execute initcode as a funded frame.
-	stack.arg.msg = C.MsgVal{
-		code_address: a(m.CodeAddress),
-		sender:       a(m.From),
-		recipient:    a(m.To),
-		value:        w(m.Value),
-		gas:          C.int64_t(m.Gas),
-		depth:        C.int32_t(m.Depth),
-		flags:        C.uint32_t(Bool(m.Static)),
-	}
-	stack.arg.copied = 0
-	stack.arg.wb_count = 0
-	stack.arg.log_count = 0
-	stack.arg.log_data_len = 0
-	stack.arg.pre_commits = 0
-	stack.arg.pending_commits = 0
-	if m.HasCodeHash {
-		stack.arg.has_code_hash = 1
-		stack.arg.code_hash = w(m.CodeHash)
+	arg.id = C.uintptr_t(id)
+	arg.gas = C.int64_t(m.Gas)
+	arg.code_len = C.size_t(len(code))
+	arg.input_len = C.size_t(len(m.Input))
+	arg.rev = C.int32_t(m.Revision)
+	arg.depth = C.int32_t(m.Depth)
+	arg.kind = 0
+	arg.recipient = a(m.To)
+	arg.sender = a(m.From)
+	if m.CodeAddress == m.To {
+		ef |= C.EXEC_FLAG_CODE_EQ_TO
 	} else {
-		stack.arg.has_code_hash = 0
+		arg.code_address = a(m.CodeAddress)
+	}
+	if m.Value == (Word{}) {
+		ef |= C.EXEC_FLAG_VALUE_ZERO
+	} else {
+		arg.value = w(m.Value)
+	}
+	if m.Static {
+		ef |= C.EXEC_FLAG_STATIC
+	}
+	if m.HasCodeHash {
+		ef |= C.EXEC_FLAG_HAS_HASH
+		arg.code_hash = w(m.CodeHash)
 	}
 	if fh != nil {
 		if fh.AllowsDirectCall() {
-			stack.arg.allow_direct = 1
-			stack.arg.allow_logs = 1
-		} else {
-			stack.arg.allow_direct = 0
-			stack.arg.allow_logs = 0
+			ef |= C.EXEC_FLAG_ALLOW_DIRECT | C.EXEC_FLAG_ALLOW_LOGS
 		}
 	} else if dc != nil && dc.AllowsDirectCall() {
-		stack.arg.allow_direct = 1
+		ef |= C.EXEC_FLAG_ALLOW_DIRECT
 		if active.ext.lb != nil {
-			stack.arg.allow_logs = 1
-		} else {
-			stack.arg.allow_logs = 0
+			ef |= C.EXEC_FLAG_ALLOW_LOGS
 		}
-	} else {
-		stack.arg.allow_direct = 0
-		stack.arg.allow_logs = 0
 	}
 	if stack.borrowOwner != 0 {
-		stack.arg.no_inline = 1
-	} else {
-		stack.arg.no_inline = 0
+		ef |= C.EXEC_FLAG_NO_INLINE
 	}
+	var inPtr *C.uint8_t
+	if len(m.Input) > 0 {
+		// A suspended parent may still read its inline calldata.
+		if len(stack.active) == 1 && len(m.Input) <= C.HOST_INLINE_IN {
+			copy(unsafe.Slice((*byte)(unsafe.Pointer(&arg.in[0])), len(m.Input)), m.Input)
+			ef |= C.EXEC_FLAG_IN_INLINE
+		} else {
+			inPtr = ptr(m.Input)
+		}
+	}
+	arg.exec_flags = C.uint16_t(ef)
 	var hashesPtr *C.W
 	if len(stack.hashes) > 0 {
 		hashesPtr = (*C.W)(unsafe.Pointer(unsafe.SliceData(stack.hashes)))
 	}
-	r := C.execute_host(C.uintptr_t(id), &stack.arg, ptr(code), C.size_t(len(code)), ptr(m.Input), C.size_t(len(m.Input)), hashesPtr, C.int(m.Revision))
-	if r.status_code == C.EVMC_NEED_DEEP_STACK {
+	prevOutBuf := stack.outBuf
+	stack.outBuf = m.OutputBuf
+	C.execute_host_full(arg, ptr(code), inPtr, hashesPtr)
+	stack.outBuf = prevOutBuf
+
+	status := int(arg.res_status)
+	if status == C.EVMC_NEED_DEEP_STACK {
 		return Result{}, true
 	}
-	if stack.fault == nil && r.status_code == 0 && stack.arg.pre_commits != 0 {
-		pre := int(stack.arg.pre_commits)
-		stack.arg.pre_commits = 0
-		if fh != nil {
-			fh.CommitDirect(pre)
-		} else {
-			if dc == nil {
-				panic("unexpected direct commit")
-			}
-			dc.CommitDirect(pre)
-		}
-	}
-	if stack.fault == nil && r.status_code == 0 && stack.arg.wb_count != 0 {
-		off := int(stack.arg.wb_off)
-		cnt := int(stack.arg.wb_count)
-		stack.arg.wb_count = 0
-		if off < 0 || cnt <= 0 || cnt > C.HOST_WB_INLINE || off+cnt*C.HOST_WB_REC > C.HOST_INLINE_OUT ||
-			!stack.flushWBSlice(address(stack.arg.wb_addr), &stack.arg.out[off], cnt) {
-			r.status_code = -1
-			if stack.fault == nil && len(stack.active) > 1 {
-				stack.poison(fmt.Sprintf("invalid EVMC result -1 gas %d", r.gas_left), "apply")
-				atomic.AddUint64(&poisonedStorage, 1)
+	rflags := uint16(arg.ret_flags)
+	if rflags&C.RET_FLAG_HAS_PENDING != 0 {
+		if stack.fault == nil && status == 0 && arg.pre_commits != 0 {
+			pre := int(arg.pre_commits)
+			arg.pre_commits = 0
+			if fh != nil {
+				fh.CommitDirect(pre)
+			} else {
+				if dc == nil {
+					panic("unexpected direct commit")
+				}
+				dc.CommitDirect(pre)
 			}
 		}
-	}
-	if stack.fault == nil && r.status_code >= 0 && stack.arg.pending_commits != 0 {
-		pc := int(stack.arg.pending_commits)
-		stack.arg.pending_commits = 0
-		if fh != nil {
-			fh.CommitDirect(pc)
-		} else {
-			if dc == nil {
-				panic("unexpected direct commit")
-			}
-			dc.CommitDirect(pc)
-		}
-	}
-	if stack.fault == nil && r.status_code == 0 && stack.arg.log_count != 0 {
-		loff := int(stack.arg.log_off)
-		lcnt := int(stack.arg.log_count)
-		ldlen := int(stack.arg.log_data_len)
-		stack.arg.log_count = 0
-		hdrBytes := lcnt * int(C.sizeof_LogRec)
-		var dptr *C.uint8_t
-		if ldlen > 0 && loff+hdrBytes+ldlen <= C.HOST_INLINE_OUT {
-			dptr = &stack.arg.out[loff+hdrBytes]
-		}
-		if loff < 0 || lcnt <= 0 || lcnt > C.HOST_LOG_INLINE || ldlen < 0 || loff+hdrBytes+ldlen > C.HOST_INLINE_OUT ||
-			!stack.flushLogsSlice((*C.LogRec)(unsafe.Pointer(&stack.arg.out[loff])), lcnt, dptr, ldlen) {
-			r.status_code = -1
-			if stack.fault == nil && len(stack.active) > 1 {
-				stack.poison(fmt.Sprintf("invalid EVMC result -1 gas %d", r.gas_left), "query_11")
+		if stack.fault == nil && status == 0 && arg.wb_count != 0 {
+			off := int(arg.wb_off)
+			cnt := int(arg.wb_count)
+			arg.wb_count = 0
+			if off < 0 || cnt <= 0 || cnt > C.HOST_WB_INLINE || off+cnt*C.HOST_WB_REC > C.HOST_INLINE_OUT ||
+				!stack.flushWBSlice(address(arg.wb_addr), &arg.out[off], cnt) {
+				status = -1
+				if stack.fault == nil && len(stack.active) > 1 {
+					stack.poison(fmt.Sprintf("invalid EVMC result -1 gas %d", int64(arg.res_gas_left)), "apply")
+					atomic.AddUint64(&poisonedStorage, 1)
+				}
 			}
 		}
+		if stack.fault == nil && status >= 0 && arg.pending_commits != 0 {
+			pc := int(arg.pending_commits)
+			arg.pending_commits = 0
+			if fh != nil {
+				fh.CommitDirect(pc)
+			} else {
+				if dc == nil {
+					panic("unexpected direct commit")
+				}
+				dc.CommitDirect(pc)
+			}
+		}
+		if stack.fault == nil && status == 0 && arg.log_count != 0 {
+			loff := int(arg.log_off)
+			lcnt := int(arg.log_count)
+			ldlen := int(arg.log_data_len)
+			arg.log_count = 0
+			hdrBytes := lcnt * int(C.sizeof_LogRec)
+			var dptr *C.uint8_t
+			if ldlen > 0 && loff+hdrBytes+ldlen <= C.HOST_INLINE_OUT {
+				dptr = &arg.out[loff+hdrBytes]
+			}
+			if loff < 0 || lcnt <= 0 || lcnt > C.HOST_LOG_INLINE || ldlen < 0 || loff+hdrBytes+ldlen > C.HOST_INLINE_OUT ||
+				!stack.flushLogsSlice((*C.LogRec)(unsafe.Pointer(&arg.out[loff])), lcnt, dptr, ldlen) {
+				status = -1
+				if stack.fault == nil && len(stack.active) > 1 {
+					stack.poison(fmt.Sprintf("invalid EVMC result -1 gas %d", int64(arg.res_gas_left)), "query_11")
+				}
+			}
+		}
 	}
-	copied := stack.arg.copied != 0
+	copied := rflags&C.RET_FLAG_COPIED != 0
+	bigOut := rflags&C.RET_FLAG_BIG_OUT != 0
 	if stack.fault != nil {
 		if fh != nil {
 			if fh.DirectDepth() > baseDirect {
@@ -1690,24 +2166,25 @@ func executeNative(h Host, t *Tx, reuse bool, hashes []Word, m *Message, code []
 		} else if dc != nil && dc.DirectDepth() > baseDirect {
 			dc.UnwindDirect(baseDirect, stack)
 		}
-		if r.release != nil {
-			releaseOnly(r)
-		}
-		stack.turn.Frames = append(stack.turn.Frames, abortedFrame{len(code), m.Gas, m.Depth + 1, int(r.status_code), location()})
+		stack.bigOut = nil
+		stack.turn.Frames = append(stack.turn.Frames, abortedFrame{len(code), m.Gas, m.Depth + 1, status, location()})
 		atomic.AddUint64(&poisonedFrames, 1)
-		if r.status_code == -1 {
+		if status == -1 {
 			atomic.AddUint64(&cancelledInternal, 1)
-		} else if r.status_code < 0 {
+		} else if status < 0 {
 			atomic.AddUint64(&cancelledOther, 1)
 		}
 		panic(stack.fault)
 	}
-	if r.status_code < 0 || r.status_code > 17 || r.status_code == 15 || r.status_code == 16 ||
-		(!copied && r.output_size != 0 && r.output_data == nil) ||
-		(copied && (r.output_size == 0 || r.output_size > C.HOST_INLINE_OUT)) ||
-		r.gas_left < 0 || uint64(r.gas_left) > m.Gas ||
-		(r.status_code != 0 && r.gas_refund != 0) ||
-		(r.status_code != 0 && r.status_code != 2 && (r.gas_left != 0 || r.output_size != 0)) {
+	gasLeft := int64(arg.res_gas_left)
+	gasRefund := int64(arg.res_gas_refund)
+	outSize := arg.res_output_size
+	if status < 0 || status > 17 || status == 15 || status == 16 ||
+		(!copied && !bigOut && outSize != 0) ||
+		(copied && (outSize == 0 || outSize > C.HOST_INLINE_OUT)) ||
+		gasLeft < 0 || uint64(gasLeft) > m.Gas ||
+		(status != 0 && gasRefund != 0) ||
+		(status != 0 && status != 2 && (gasLeft != 0 || outSize != 0)) {
 		if fh != nil {
 			if fh.DirectDepth() > baseDirect {
 				fh.UnwindDirect(baseDirect, stack)
@@ -1715,35 +2192,42 @@ func executeNative(h Host, t *Tx, reuse bool, hashes []Word, m *Message, code []
 		} else if dc != nil && dc.DirectDepth() > baseDirect {
 			dc.UnwindDirect(baseDirect, stack)
 		}
-		if r.release != nil {
-			releaseOnly(r)
-		}
-		panic(fmt.Sprintf("invalid EVMC result %d gas %d", r.status_code, r.gas_left))
+		stack.bigOut = nil
+		panic(fmt.Sprintf("invalid EVMC result %d gas %d", status, gasLeft))
 	}
 	var out []byte
-	if r.output_size == 0 {
-		if r.release != nil {
-			releaseOnly(r)
-		}
+	if outSize == 0 {
 		out = emptyBytes
 	} else if copied {
-		n := int(r.output_size)
+		n := int(outSize)
 		if m.BorrowOutput && len(stack.active) > 1 && len(stack.active)-1 <= 0xffff &&
 			stack.borrowDepth == uint16(len(stack.active)-1) && stack.borrowOwner == 0 {
 			stack.borrowOwner = uint16(len(stack.active) - 1)
-			out = unsafe.Slice((*byte)(unsafe.Pointer(&stack.arg.out[0])), n)
+			out = unsafe.Slice((*byte)(unsafe.Pointer(&arg.out[0])), n)
 		} else if m.OutputBuf != nil {
-			buf := append((*m.OutputBuf)[:0], unsafe.Slice((*byte)(unsafe.Pointer(&stack.arg.out[0])), n)...)
-			*m.OutputBuf = buf
-			out = buf[:n:n]
+			buf := *m.OutputBuf
+			if cap(buf) >= n {
+				if len(buf) != n {
+					buf = buf[:n]
+					*m.OutputBuf = buf
+				}
+				copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(&arg.out[0])), n))
+				out = buf[:n:n]
+			} else {
+				buf = make([]byte, n)
+				copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(&arg.out[0])), n))
+				*m.OutputBuf = buf
+				out = buf[:n:n]
+			}
 		} else {
 			out = make([]byte, n)
-			copy(out, unsafe.Slice((*byte)(unsafe.Pointer(&stack.arg.out[0])), n))
+			copy(out, unsafe.Slice((*byte)(unsafe.Pointer(&arg.out[0])), n))
 		}
 	} else {
-		out = takeBigOutput(r, m.OutputBuf)
+		out = stack.bigOut
+		stack.bigOut = nil
 	}
-	return Result{Status: int(r.status_code), Left: uint64(r.gas_left), Refund: int64(r.gas_refund), Output: out}, false
+	return Result{Status: status, Left: uint64(gasLeft), Refund: gasRefund, Output: out}, false
 }
 
 var Replacement = func() bool {
@@ -2054,6 +2538,44 @@ func goDirectCreateCommit(id C.uintptr_t, wbAddr, wbData *C.uint8_t, wbCount, pr
 	}
 	active.fh.FinishDirectCreate(deployed)
 	done = true
+	return 1
+}
+
+//export goBigOutput
+func goBigOutput(id C.uintptr_t, data *C.uint8_t, n C.size_t) (ok C.int) {
+	if data == nil || n == 0 || n > 0x7fffffff {
+		return 0
+	}
+	var stack *HostStack
+	defer func() {
+		if x := recover(); x != nil {
+			if stack != nil {
+				stack.poison(x, "output")
+			}
+			ok = 0
+		}
+	}()
+	stack = lookupHandle(uintptr(id))
+	if stack.fault != nil {
+		return 0
+	}
+	sz := int(n)
+	src := unsafe.Slice((*byte)(unsafe.Pointer(data)), sz)
+	if dst := stack.outBuf; dst != nil {
+		buf := *dst
+		if cap(buf) >= sz {
+			buf = buf[:sz]
+		} else {
+			buf = make([]byte, sz)
+		}
+		copy(buf, src)
+		*dst = buf
+		stack.bigOut = buf[:sz:sz]
+	} else {
+		out := make([]byte, sz)
+		copy(out, src)
+		stack.bigOut = out
+	}
 	return 1
 }
 

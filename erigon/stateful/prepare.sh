@@ -43,6 +43,7 @@ fi
     for f in evmc_guillotine.h profile.h tier2.h writeback.h worker.h host.h host.c; do
         cp "$shared/$f" "execution/vm/stateful/$f"
     done
+    git apply --no-index --whitespace=error "$here/root.patch"
     cp "$here/host.go" execution/vm/stateful/host.go
     cp "$here/receipt_linux.go" execution/vm/stateful/receipt_linux.go
     if [[ "$with_tests" == "1" ]]; then
@@ -53,6 +54,7 @@ fi
         cp "$here/tests/guillotine_host_test.go" execution/vm/runtime/guillotine_host_test.go
         cp "$here/tests/deep_runtime_test.go" execution/vm/runtime/deep_runtime_test.go
         cp "$here/tests/guillotine_largecode_test.go" execution/vm/runtime/
+        cp "$here/tests/guillotine_root_test.go" execution/vm/runtime/
         cp "$here/tests/parity_test.go" execution/vm/runtime/guillotine_parity_test.go
     fi
 )
