@@ -1,0 +1,165 @@
+// Command witness executes one Osaka Engine payload against a Geth RLP
+// witness. Build it from the prepared Geth module, then use the pair driver.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+
+	"github.com/ethereum/go-ethereum/beacon/engine"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/beacon"
+	"github.com/ethereum/go-ethereum/consensus/ethash"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/stateless"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/core/vm/stateful"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/triedb"
+)
+
+// An incomplete BLOCKHASH lookup must fail the replay even if the EVM
+// happened to ignore the returned zero.
+type history struct {
+	headers []*types.Header
+	engine  consensus.Engine
+	missing bool
+}
+
+func (c *history) Config() *params.ChainConfig  { return params.MainnetChainConfig }
+func (c *history) Engine() consensus.Engine     { return c.engine }
+func (c *history) CurrentHeader() *types.Header { return c.headers[0] }
+func (c *history) GetHeaderByNumber(n uint64) *types.Header {
+	top := c.CurrentHeader().Number.Uint64()
+	if n <= top && top-n < uint64(len(c.headers)) {
+		return c.headers[top-n]
+	}
+	c.missing = true
+	return nil
+}
+func (c *history) GetHeaderByHash(h common.Hash) *types.Header {
+	for _, v := range c.headers {
+		if v.Hash() == h {
+			return v
+		}
+	}
+	c.missing = true
+	return nil
+}
+func (c *history) GetHeader(h common.Hash, n uint64) *types.Header {
+	v := c.GetHeaderByNumber(n)
+	if v != nil && v.Hash() == h {
+		return v
+	}
+	c.missing = true
+	return nil
+}
+
+func payload(data []byte) (*types.Block, error) {
+	var call struct {
+		Method string
+		Params []json.RawMessage
+	}
+	if err := json.Unmarshal(data, &call); err != nil {
+		return nil, err
+	}
+	if call.Method != "engine_newPayloadV4" || len(call.Params) != 4 {
+		return nil, errors.New("expected newPayloadV4")
+	}
+	var p engine.ExecutableData
+	var hashes []common.Hash
+	var parent *common.Hash
+	var wire []hexutil.Bytes
+	for i, dst := range []any{&p, &hashes, &parent, &wire} {
+		if err := json.Unmarshal(call.Params[i], dst); err != nil {
+			return nil, fmt.Errorf("parameter %d: %w", i, err)
+		}
+	}
+	if hashes == nil || parent == nil || wire == nil {
+		return nil, errors.New("missing versioned hashes, beacon root or requests")
+	}
+	requests := make([][]byte, len(wire))
+	for i, v := range wire {
+		requests[i] = v
+	}
+	return engine.ExecutableDataToBlock(p, hashes, parent, requests)
+}
+
+func verify(b *types.Block, w *stateless.Witness) error {
+	if len(w.Headers) == 0 {
+		return errors.New("missing parent")
+	}
+	child := b.Header()
+	for _, h := range w.Headers {
+		if h == nil || h.Number == nil || !h.Number.IsUint64() || child.Number.Sign() == 0 || child.Number.Uint64()-1 != h.Number.Uint64() || child.ParentHash != h.Hash() {
+			return errors.New("witness ancestry mismatch")
+		}
+		child = h
+	}
+	c := &history{headers: w.Headers, engine: beacon.New(ethash.NewFaker())}
+	mem := w.MakeHashDB()
+	defer mem.Close()
+	nodes := triedb.NewDatabase(mem, triedb.HashDefaults)
+	defer nodes.Close()
+	db, err := state.New(w.Root(), state.NewDatabase(nodes, state.NewCodeDB(mem)))
+	if err != nil {
+		return err
+	}
+	// The full validation path also checks the requests hash, gas used and
+	// bloom. No network reader or synthetic state is available here.
+	cfg := vm.Config{DisableParallelExecution: true}
+	res, err := core.NewStateProcessor(c).Process(context.Background(), b, db, nil, nil, cfg, nil, nil)
+	if err != nil {
+		return err
+	}
+	if c.missing {
+		return errors.New("incomplete block history")
+	}
+	if err := core.NewBlockValidator(c.Config(), nil).ValidateState(b, db, res, false, nil); err != nil {
+		return err
+	}
+	return db.Error()
+}
+
+func run() error {
+	if len(os.Args) != 3 {
+		return errors.New("usage: witness payload.json witness.rlp")
+	}
+	data, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		return err
+	}
+	b, err := payload(data)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(os.Args[2])
+	if err != nil {
+		return err
+	}
+	var w stateless.Witness
+	if err := rlp.DecodeBytes(raw, &w); err != nil {
+		return err
+	}
+	if err := verify(b, &w); err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"number": b.NumberU64(), "hash": b.Hash(), "transactions": len(b.Transactions()), "gasUsed": b.GasUsed(),
+		"stateRoot": b.Root(), "receiptsRoot": b.ReceiptHash(), "replacement": stateful.Replacement,
+	})
+}
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

@@ -36,3 +36,28 @@ geth/stateful/verify.sh "$out/geth" /path/to/libguillotine_evmc.so
 ```
 
 Runtime environment variables are documented in [`../../go-stateful/README.md`](../../go-stateful/README.md). Set `GUILLOTINE_OSAKA_ONLY=1` for strict Osaka-only mainnet replay.
+
+### Offline witness checks
+
+To check selected blocks without a full local node, use the prepared Geth
+module above and a complete frozen Osaka EXPB payload stream. Supply a Geth
+RLP stateless witness named `<height>.rlp` for each selected height. Each
+witness needs the parent header, any further required ancestors in descending
+order, bytecode and MPT nodes for the block. Keep evaluation data out of
+training and outside the checkout.
+
+```bash
+tool="$PWD/geth/stateful/witness/main.go"
+(cd "$out/geth" && CGO_ENABLED=1 go build -mod=readonly -o "$out/witness" "$tool")
+python3 scripts/geth_witness.py "$out/witness" /path/to/libguillotine_evmc.so \
+  /path/to/expb-26608029-1000/payloads.jsonl /path/to/witnesses 26608802 26608976 26609001
+```
+
+The driver pins the entire input by SHA-256, then starts separate stock and
+Guillotine processes per block. Each uses sequential execution and Geth's
+state validator with no network reader. The output includes artifact hashes
+and matched host frame counts (user, nested, speculative, speculative nested,
+system, system nested). The opposite engine bank and speculative counters
+must be zero, with four Osaka system calls. These counters do not distinguish
+JIT from interpreted execution inside the library. This is a subset
+correctness check and cannot be used as a full-node performance result.
