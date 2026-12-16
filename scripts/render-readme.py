@@ -161,6 +161,67 @@ def go_results(directory):
     return lines
 
 
+GO_M3_RESULTS = Path("go-stateful/results/m3-max-20261216")
+
+
+def go_m3_results(directory):
+    runner = runpy.run_path(str(ROOT / "scripts/go-stateful-pairs.py"))
+    orders = list(permutations(("stock", "base", "new")))
+    orders += orders[::-1]
+    clients = ("Geth", "Erigon")
+    records = {}
+    with (directory / "samples.csv").open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            client, name, i = row["client"], row["workload"], int(row["round"])
+            mode, build = row["mode"], row["build"]
+            ns = float(row["ns"])
+            arm = "stock" if mode == "stock" else build
+            key = client, name, i, arm
+            if (client not in clients or name not in runner["WORKLOADS"]
+                    or not 0 <= i < len(orders) or key in records
+                    or build not in ("new", "base") or mode not in runner["MODES"]
+                    or not math.isfinite(ns) or ns <= 0):
+                raise ValueError(f"invalid M3 sample {key}")
+            if mode == "stock" and build != ("base" if i % 2 else "new"):
+                raise ValueError(f"unexpected stock binary {key}")
+            if orders[i].index(arm) != int(row["position"]):
+                raise ValueError(f"unexpected launch order {key}")
+            raw = bytes.fromhex(row["coverage_hex"])
+            if len(raw) != 96:
+                raise ValueError(f"incomplete M3 coverage {key}")
+            records[key] = ns, runner["coverage"](raw, mode)
+
+    lines = [
+        "## Stateful Geth and Erigon calls",
+        "",
+        "Apple M3 Max, 30,000 timed in-memory calls per sample. Times are medians in ns/call. "
+        "Speedup uses all 12 paired ratios. Stock alternated between two adapter builds. "
+        "The last column uses only the six pairs where both engines ran the same binary. "
+        f"[Method and samples]({GO_M3_RESULTS}/README.md) · [Earlier M5 run]({GO_RESULTS}/README.md)",
+        "",
+        "| Client | Workload | Stock | Guillotine | Speedup | Pairs won | Same binary |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for client in clients:
+        for name in runner["WORKLOADS"]:
+            pairs = []
+            for i, order in enumerate(orders):
+                try:
+                    trial = {a: records[client, name, i, a] for a in order}
+                except KeyError as exc:
+                    raise ValueError(f"missing M3 sample {exc}") from exc
+                for arm in ("base", "new"):
+                    counts = dict(stock=trial["stock"][1], guillotine=trial[arm][1])
+                    runner["checked_counts"](name, counts, 30000)
+                pairs.append((trial["stock"][0], trial["new"][0]))
+            stock, new = zip(*pairs)
+            ratios = [a / b for a, b in pairs]
+            lines.append(f"| {client} | {name} | {median(stock):,.1f} | {median(new):,.1f} | "
+                         f"{median(ratios):.4f}× | {sum(x > 1 for x in ratios)}/12 | "
+                         f"{median(ratios[::2]):.4f}× |")
+    return lines
+
+
 def render():
     lines = [
         "# Guillotine EVM replacements",
@@ -205,7 +266,7 @@ def render():
             "Compare timings within each row.",
         ])
     lines.extend(["", *ethrex_results(ROOT / ETHREX_RESULTS)])
-    lines.extend(["", *go_results(ROOT / GO_RESULTS)])
+    lines.extend(["", *go_m3_results(ROOT / GO_M3_RESULTS)])
     forks = json.loads((ROOT / "forks.json").read_text())
     links = [
         f"[{name} fork]({forks[directory]['repository'].removesuffix('.git')}/tree/{forks[directory]['commit']})"

@@ -1,0 +1,18 @@
+{
+  "Geth": {
+    "go.py": "63a882738e9a15f524b509c0b0b2caab2e8f28b0c6b816fe8acf3f07bcda8742",
+    "base.test": "90e0fec056c95402ff72326c2eab593ae0d61913f3a9e427626c9a812c216fab",
+    "create.test": "3eab71b3071b02370e7ff3e47ca1f669589b827f106e9d113ca9f5bf30bf7754",
+    "m3.dylib": "01bc6b200e3fe2261f811a4bda893b2a1cd5f2655f7e648ecc8ed9ff62db397f",
+    "erc20_bytecode.hex": "138698cbfef55a9ccb6d03beb61024f6a25632ba27709c5fa545f8c72e36267b",
+    "go-stateful-pairs.py": "90943e817fcc688a4e45a05401f34c4ec5213a0f6292faff0395520486ba3e38"
+  },
+  "Erigon": {
+    "go.py": "defef3bfdd1aaa5f4474d6de64d329d08417e389e890329ad9ecde6d838a7e5b",
+    "prior17.test": "9d42cb336fe07992013e3563d9b71b77d9e060c1c7b0c9d7a1adc1075b634b4c",
+    "checked17.test": "21bb986d481f72dda0dccdf4a49aeb3dbbceeff6a2eaa4fb9795c99d6d3d28dc",
+    "m3.dylib": "01bc6b200e3fe2261f811a4bda893b2a1cd5f2655f7e648ecc8ed9ff62db397f",
+    "erc20_bytecode.hex": "138698cbfef55a9ccb6d03beb61024f6a25632ba27709c5fa545f8c72e36267b",
+    "go-stateful-pairs.py": "90943e817fcc688a4e45a05401f34c4ec5213a0f6292faff0395520486ba3e38"
+  }
+}

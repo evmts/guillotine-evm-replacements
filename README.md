@@ -49,23 +49,23 @@ Times are medians in ns/transaction. Speedup is the median of the twelve paired 
 
 ## Stateful Geth and Erigon calls
 
-Each Apple M5 sample timed 10,000 in-memory calls. Times are medians in ns/call. Speedup is the median of eight paired stock-to-Guillotine ratios. [Method, build hashes and samples](go-stateful/results/m5-20261215/README.md)
+Apple M3 Max, 30,000 timed in-memory calls per sample. Times are medians in ns/call. Speedup uses all 12 paired ratios. Stock alternated between two adapter builds. The last column uses only the six pairs where both engines ran the same binary. [Method and samples](go-stateful/results/m3-max-20261216/README.md) · [Earlier M5 run](go-stateful/results/m5-20261215/README.md)
 
-| Client | Workload | Stock | Guillotine | Speedup | Pairs won |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Geth | ERC20Transfer | 5,454.5 | 2,270.0 | 2.420× | 8/8 |
-| Geth | Repeated16KiB | 4,905.5 | 1,696.5 | 2.865× | 8/8 |
-| Geth | NestedStorageD2 | 5,332.0 | 3,108.0 | 1.715× | 8/8 |
-| Geth | NestedStorageD4 | 6,268.0 | 4,325.5 | 1.437× | 8/8 |
-| Geth | NestedStorageD8 | 9,718.5 | 7,809.5 | 1.230× | 8/8 |
-| Geth | Nested16KiBD4 | 6,388.5 | 6,211.5 | 1.021× | 5/8 |
-| Geth | MultiInitcodeCreate | 6,331.5 | 4,144.5 | 1.519× | 8/8 |
-| Erigon | ERC20Transfer | 1,546.0 | 990.2 | 1.553× | 8/8 |
-| Erigon | Repeated16KiB | 446.2 | 515.5 | 0.866× | 0/8 |
-| Erigon | NestedStorageD2 | 1,565.0 | 1,446.5 | 1.093× | 8/8 |
-| Erigon | NestedStorageD4 | 2,629.0 | 2,369.5 | 1.102× | 8/8 |
-| Erigon | NestedStorageD8 | 5,342.5 | 4,188.0 | 1.286× | 8/8 |
-| Erigon | Nested16KiBD4 | 2,621.5 | 2,483.5 | 1.055× | 8/8 |
-| Erigon | MultiInitcodeCreate | 2,761.0 | 2,573.5 | 1.061× | 7/8 |
+| Client | Workload | Stock | Guillotine | Speedup | Pairs won | Same binary |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Geth | ERC20Transfer | 8,872.5 | 3,811.0 | 2.3234× | 12/12 | 2.3063× |
+| Geth | Repeated16KiB | 7,042.0 | 2,341.5 | 3.0031× | 12/12 | 2.9869× |
+| Geth | NestedStorageD2 | 7,841.5 | 4,998.5 | 1.5682× | 12/12 | 1.5450× |
+| Geth | NestedStorageD4 | 9,972.0 | 7,172.5 | 1.3873× | 12/12 | 1.3815× |
+| Geth | NestedStorageD8 | 15,620.5 | 12,550.0 | 1.2557× | 12/12 | 1.2557× |
+| Geth | Nested16KiBD4 | 9,971.5 | 7,439.5 | 1.3344× | 12/12 | 1.3380× |
+| Geth | MultiInitcodeCreate | 9,991.0 | 6,374.0 | 1.5722× | 12/12 | 1.5749× |
+| Erigon | ERC20Transfer | 2,781.0 | 1,501.5 | 1.8510× | 12/12 | 1.8494× |
+| Erigon | Repeated16KiB | 771.1 | 767.2 | 1.0068× | 8/12 | 1.0068× |
+| Erigon | NestedStorageD2 | 2,935.5 | 1,899.0 | 1.5368× | 12/12 | 1.5368× |
+| Erigon | NestedStorageD4 | 4,435.5 | 3,264.5 | 1.3517× | 12/12 | 1.3423× |
+| Erigon | NestedStorageD8 | 9,517.0 | 5,667.0 | 1.6899× | 12/12 | 1.6986× |
+| Erigon | Nested16KiBD4 | 4,500.5 | 3,473.0 | 1.2995× | 12/12 | 1.2881× |
+| Erigon | MultiInitcodeCreate | 5,454.0 | 4,759.5 | 1.1471× | 12/12 | 1.1493× |
 
 [Geth fork](https://github.com/roninjin10/go-ethereum-guillotine/tree/dda80f11f66d0ad3437454bd90863ab6aca6e829) · [Foundry fork](https://github.com/roninjin10/foundry/tree/555d17060b27f905e6c07a512be86889c6696f23) · [Erigon fork](https://github.com/evmts/erigon/tree/2c36b4da4254ea52d47878e9a9edad7e98abf5dd) · [ethrex fork](https://github.com/evmts/ethrex/tree/d2773095a552db559c447dea387f3b7611cbdb41)
