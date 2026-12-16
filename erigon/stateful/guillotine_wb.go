@@ -106,6 +106,11 @@ func (u *GuillotineTxUndo) HasEntries() bool {
 	return len(u.access) > 0 || len(u.state) > 0
 }
 
+// IsClean reports whether both slices are empty and bound to their inline buffers.
+func (u *GuillotineTxUndo) IsClean() bool {
+	return len(u.access) == 0 && len(u.state) == 0 && cap(u.access) == len(u.accessBuf) && cap(u.state) == len(u.stateBuf)
+}
+
 // Clear drops references held by the inline arrays even when append spilled
 // onto the heap and a subsequent revert truncated the heap slices to zero.
 func (u *GuillotineTxUndo) Clear() {
