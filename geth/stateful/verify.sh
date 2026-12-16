@@ -39,11 +39,12 @@ for mode in stock guillotine; do
     dd if=/dev/zero of="$tmp/$mode.cov" bs=96 count=1 2>/dev/null
     GOMAXPROCS="$jobs" BENCH_MODE="$mode" COVERAGE="$tmp/$mode.cov" \
         go test -p "$jobs" -mod=readonly -race -count=1 -v \
-        -run '^(TestStatefulBridge|TestLiveAccounts|TestNestedWorkerJournal|TestDifferentialStateParity|TestAccessListVisibility|TestWorkerCodeCache|TestCreateTargetJournal)$' \
+        -run '^(TestStatefulBridge|TestLiveAccounts|TestNestedWorkerJournal|TestDifferentialStateParity|TestAccessListVisibility|TestWorkerCodeCache|TestCreateTargetJournal|TestTransientSameTransaction)$' \
         ./core/vm/runtime > "$tmp/$mode.log" 2>&1 || { tail -40 "$tmp/$mode.log"; exit 1; }
     grep -q -- '--- PASS: TestAccessListVisibility ' "$tmp/$mode.log"
     grep -q -- '--- PASS: TestWorkerCodeCache ' "$tmp/$mode.log"
     grep -q -- '--- PASS: TestCreateTargetJournal ' "$tmp/$mode.log"
+    grep -q -- '--- PASS: TestTransientSameTransaction ' "$tmp/$mode.log"
     grep -E 'deep | => |live (commit|child-revert|parent-revert)|parity ' "$tmp/$mode.log" > "$tmp/$mode.logic"
     echo "  $mode: $(wc -l < "$tmp/$mode.logic" | tr -d ' ') matched logic records"
 done

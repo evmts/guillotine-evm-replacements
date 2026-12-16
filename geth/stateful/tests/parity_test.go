@@ -876,3 +876,30 @@ func TestCreateTargetJournal(t *testing.T) {
 		t.Logf("parity create-target %s left=%d out=%x", name, left, out)
 	}
 }
+
+// Two calls at depth zero can share a transaction. Transient storage resets
+// at transaction preparation, even when the host reuses an execution worker.
+func TestTransientSameTransaction(t *testing.T) {
+	cfg := newOsakaTestCfg(t)
+	dst := common.HexToAddress("0x8765")
+	cfg.State.CreateAccount(dst)
+	// With calldata, store 42 in transient slot zero. Always return that slot.
+	cfg.State.SetCode(dst, common.FromHex("3615600957602a5f5d5b5f5c5f5260205ff3"), tracing.CodeChangeUnspecified)
+	ev := NewEnv(cfg)
+	rules := cfg.ChainConfig.Rules(ev.Context.BlockNumber, ev.Context.Random != nil, ev.Context.Time)
+	prepare := func() {
+		cfg.State.Prepare(rules, cfg.Origin, cfg.Coinbase, &dst, vm.ActivePrecompiles(rules), nil)
+	}
+	call := func(input []byte, want byte) {
+		t.Helper()
+		out, _, err := ev.Call(cfg.Origin, dst, input, vm.NewGasBudget(100000, 0), new(uint256.Int))
+		if err != nil || !bytes.Equal(out, common.LeftPadBytes([]byte{want}, 32)) {
+			t.Fatalf("transient slot returned %x, %v, want %d", out, err, want)
+		}
+	}
+	prepare()
+	call([]byte{1}, 42)
+	call(nil, 42)
+	prepare()
+	call(nil, 0)
+}
