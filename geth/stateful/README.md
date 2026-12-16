@@ -93,3 +93,31 @@ checks cumulative frame totals against the final coverage file. The output
 lists warmup separately under `prior_blocks`. Frame, compilation, and
 writeback counts are per block. Profile fields and the peak slot count are
 process-wide. This check reports coverage only. It does not time full nodes.
+
+### Diagnosing an interpreter-only replay
+
+Use a separate prepared Geth tree and the same engine library as the
+control. Run the preceding distinct-prior check with the normal binary,
+saving stdout to `control.json`. Apply the diagnostic patch only to the
+second tree, then build its witness binary.
+
+```sh
+patchfile="$PWD/geth/stateful/witness/work.patch"
+(cd "$out/diagnostic" && git apply --no-index "$patchfile" &&
+  CGO_ENABLED=1 go build -mod=readonly -o "$out/traced" "$tool")
+python3 scripts/geth_witness.py "$out/traced" /path/to/libguillotine_evmc.so \
+  /path/to/expb-26608029-1000/payloads.jsonl /path/to/witnesses 26608340 26608802 \
+  --prior-payloads /path/to/prior/payloads.jsonl \
+  --prior-height 26607954 --prior-height 26608018 >traced.json 2>frames.log
+python3 scripts/geth_admission.py control.json traced.json frames.log
+```
+
+The patch logs one record per finished Guillotine frame. Never time this
+build. The audit requires matching reports apart from the executable hash.
+It bounds the synchronous self-gas policy in the pinned worker profile.
+Code shorter than 256 bytes is ineligible. For longer code, it credits the
+entire gas spent by each frame, including children, to the full code hash.
+It pools all workers without eviction and processes returns in completion
+order. This can overstate available credit, including for recursive calls.
+A zero count rules out enough credit for promotion on the observed sequence.
+A positive count alone cannot establish that compilation would have paid off.

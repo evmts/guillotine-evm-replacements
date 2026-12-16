@@ -1,0 +1,35 @@
+--- a/core/vm/stateful/host.c
++++ b/core/vm/stateful/host.c
+@@ -6,7 +6,12 @@
+ #include <dlfcn.h>
+ #include <string.h>
+-#ifdef GUILLOTINE_HASH_AUDIT
+ #include <stdio.h>
+-#endif
++static void report_work(const W *key,size_t len,int64_t gas,int64_t left){
++ if(left<0 || gas<left)abort();
++ const unsigned char *b=(const unsigned char*)key;
++ char out[65];
++ for(int i=0;i<32;i++)sprintf(out+i*2,"%02x",b?b[i]:0);
++ fprintf(stderr,"WORK %s %zu %lld\n",out,len,(long long)(gas-left));
++}
+ #define HOST_CODE_BUF_CAP (256u * 1024u)
+ typedef struct {
+@@ -348,4 +353,5 @@
+    : ts->vm->execute(ts->vm,&callbacks,&ch,h->rev,&cmsg,child_code,child_code_len);
+  }
++ report_work(ds->has_code_hash?ds->code_hash:NULL,child_code_len,gas,cres.gas_left);
+  if(ds->code_heap)free(child_code);
+  else if(!ds->code_pinned && child_code!=NULL)ts->code_used=saved_code_used;
+@@ -448,4 +454,5 @@
+   ? exec_into(ts->vm,&callbacks,&ch,h->rev,&cmsg,m->input_data,m->input_size,h->call_out,HOST_INLINE_OUT)
+   : ts->vm->execute(ts->vm,&callbacks,&ch,h->rev,&cmsg,m->input_data,m->input_size);
++ report_work(NULL,m->input_size,m->gas,cres.gas_left);
+  if(ch.failed){
+   ts->wb.count=0;
+@@ -998,4 +1005,5 @@
+   result=ts->vm->execute(ts->vm,&callbacks,&h,rev,&msg,code,len);
+  }
++ report_work(arg->has_code_hash?&arg->code_hash:NULL,len,msg.gas,result.gas_left);
+  arg->wb_count=0;
+  arg->log_count=0;
