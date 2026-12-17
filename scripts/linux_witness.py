@@ -104,7 +104,8 @@ def render(root):
             full = effect(data, client, arm, "all")[0]
             lines.append(f"| {name} | {count} | {change:+.2f}% | {lo:+.2f} to {hi:+.2f}% "
                          f"| {wins}/12 | {full:+.2f}% |")
-    lines.extend(["", "[Linux process records, controls and exclusions](results/epyc-witness-20261217/README.md)"])
+    lines.extend(["", "[Linux process records, controls and exclusions](results/epyc-witness-20261217/README.md)",
+                  "", "[Follow-up with deferred ethrex jump maps and unchanged controls](results/epyc-deferred-20261217/README.md)"])
     return lines
 
 

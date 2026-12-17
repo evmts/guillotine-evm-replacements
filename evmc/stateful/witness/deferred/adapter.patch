@@ -1,0 +1,11 @@
+--- a/crates/common/types/block_execution_witness.rs
++++ b/crates/common/types/block_execution_witness.rs
+@@ -1734,7 +1734,7 @@
+     }
+     // Build the padded execution allocation once. No one can observe this
+     // private Code until its digest is installed. Never hash the STOP padding.
+-    let mut code = Code::from_bytecode_unchecked(bytes, H256::zero());
++    let mut code = Code::from_witness(&bytes, H256::zero());
+     let bytes = code.code();
+     let mut digest = [0u8; 32];
+     if mode == 4 || mode == 5 {

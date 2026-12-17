@@ -1,0 +1,31 @@
+{
+  "binaries": {
+    "lazy-stock": "53580c8668f27500417a0e8b5ea73e5e09109995801932f81665188963fd086c",
+    "lazy-ethrex26": "1c523e8f2e50df36e833ade452e7fb78d9320f4a39ae99eebcd55dc6d40bef7d",
+    "adapter-iso": "0b1a7e4e3f96e181e627f2c6854877676981108e58bf666d5ac15ddd1cc57d9f",
+    "stock-probe": "c734942288fceba3438512b17e9c6876b9a8a0c77be3f4cc72b59bb967c0646b",
+    "common.so": "2be7da993727584c179f912cee31ab7bfa5e22c4fbdb6a4c596e03d23480c0cd"
+  },
+  "plans": {
+    "sequence": {
+      "data": "22564c9bb686c661ad42f08d41b9d064148225213742f28339cab57229d1d9be",
+      "pins": "da99a475b9ee4d11fa8ee24f66f004f3abe8741531d76bf978600d542281410f",
+      "raw": "387dcef5fbe51a755d2239d1f5cd8d0f1a5fc33adb2a0ce1b9c8c29cdac1e5d0"
+    },
+    "mixed": {
+      "data": "b54f7af3abefd11b8c49cbf9d0aabaa861aae8d4b2f8ad31dce5fd3b7b60c11d",
+      "pins": "e9d6b82d3c228b2ab952a78fbed74a970114ff625eda4c96d344615b4c9a9e9a",
+      "raw": "68650fa3a6cc11c8ca8c1d4bda698c77b3beeb899bd2bd2726f1595e9995ea74"
+    },
+    "fresh": {
+      "data": "79a3dee9c97f39ed2827f330975a43bc21053bbfb5f0747ce09fa18e6979041d",
+      "pins": "516e7575a60ac590e7e720fd712278e911352e4f77d07b17865d6d8a47bee06c",
+      "raw": "46170983eb625ce87dbb23d54e8269f1be664bb42ac153eebbad44b9e3fb9b86"
+    }
+  },
+  "patches": {
+    "account.patch": "ba8ed1ff5f5f56db21236fdb0c99bf09e623199e53d8a6c3f4b78e0757f3fdec",
+    "adapter.patch": "ae5c204b5ee49c7b7756b178f118dd4a4c02cb7e0cdd8116dbf16346279087dd",
+    "stock.patch": "19b612828130513773588cb2bfa23057e5c7a0a18e35a58db0816bd75bb01b3d"
+  }
+}

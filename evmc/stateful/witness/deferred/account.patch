@@ -1,0 +1,225 @@
+--- a/crates/common/types/account.rs
++++ b/crates/common/types/account.rs
+@@ -131,7 +131,13 @@
+ /// padding regardless of which opcode sits at the last real byte.
+ pub const BYTECODE_PADDING: usize = 33;
+
+-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
++#[derive(Clone, Debug)]
++enum JumpMap {
++    Ready(Arc<[u8]>),
++    Witness(Arc<std::sync::OnceLock<Arc<[u8]>>>),
++}
++
++#[derive(Clone, Debug)]
+ pub struct Code {
+     // hash is only used for bytecodes stored in the DB, either for reading it from the DB
+     // or with the CODEHASH opcode, which needs an account address as argument and
+@@ -154,10 +160,29 @@
+     /// built by [`Code::from_initcode_buffer`] is the exception: it keeps the bitmap it was
+     /// built in, which can be all zero, or longer than `ceil(len / 8)` and zero past it.
+     //
+-    // `Arc<[u8]>` so cloning `Code` (hot: every message-call resolves and clones
+-    // the callee's code) is a refcount bump instead of deep-copying the bitmap.
+-    // Serializes via serde's `rc` feature (enabled workspace-wide).
+-    jumpdests: Arc<[u8]>,
++    // Clones share the same immutable bitmap or the same initialization cell.
++    jumpdests: JumpMap,
++}
++
++// Materialization state is not part of the logical identity of a Code.
++impl PartialEq for Code {
++    fn eq(&self, rhs: &Self) -> bool {
++        self.hash == rhs.hash
++            && self.bytecode == rhs.bytecode
++            && self.bytecode_len == rhs.bytecode_len
++            && self.jumpdests() == rhs.jumpdests()
++    }
++}
++
++impl Eq for Code {}
++
++impl std::hash::Hash for Code {
++    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++        self.hash.hash(state);
++        self.bytecode.hash(state);
++        self.bytecode_len.hash(state);
++        self.jumpdests().hash(state);
++    }
+ }
+
+ impl Code {
+@@ -188,6 +213,16 @@
+     /// `bytecode_len`. Never pass a pre-padded buffer, or the logical length and
+     /// every `JUMPDEST`/`PUSH` offset derived from it would be wrong.
+     pub fn from_parts_unchecked(hash: H256, code: &[u8], jumpdests: Arc<[u8]>) -> Self {
++        Self::padded(hash, code, JumpMap::Ready(jumpdests))
++    }
++
++    // The witness loader installs the actual digest before publishing the code.
++    // Only a consumer of the host bitmap should pay for constructing it.
++    pub(crate) fn from_witness(code: &[u8], hash: H256) -> Self {
++        Self::padded(hash, code, JumpMap::Witness(Arc::default()))
++    }
++
++    fn padded(hash: H256, code: &[u8], jumpdests: JumpMap) -> Self {
+         let bytecode_len = code.len();
+         let mut padded_code = Vec::with_capacity(bytecode_len + BYTECODE_PADDING);
+         padded_code.extend_from_slice(code);
+@@ -225,7 +260,7 @@
+             hash: H256::zero(),
+             bytecode: bytecode.freeze(),
+             bytecode_len,
+-            jumpdests,
++            jumpdests: JumpMap::Ready(jumpdests),
+         }
+     }
+
+@@ -235,7 +270,12 @@
+     pub fn into_initcode_buffer(self) -> InitcodeBuffer {
+         let mut bytecode = self.bytecode.try_into_mut().unwrap_or_default();
+         bytecode.clear();
+-        let mut jumpdests = self.jumpdests;
++        let JumpMap::Ready(mut jumpdests) = self.jumpdests else {
++            return InitcodeBuffer {
++                bytecode,
++                jumpdests: None,
++            };
++        };
+         let unique = Arc::get_mut(&mut jumpdests).is_some();
+         InitcodeBuffer {
+             bytecode,
+@@ -269,7 +309,7 @@
+     /// not part of a `PUSH` immediate. Offsets past the bytecode are not valid.
+     #[inline]
+     pub fn is_valid_jumpdest(&self, offset: usize) -> bool {
+-        self.jumpdests
++        self.jumpdests()
+             .get(offset / 8)
+             .is_some_and(|byte| byte & (1 << (offset % 8)) != 0)
+     }
+@@ -277,7 +317,10 @@
+     /// The raw [`Code::jumpdests`] bitmap, for persisting it alongside the bytecode.
+     #[inline]
+     pub fn jumpdests(&self) -> &[u8] {
+-        &self.jumpdests
++        match &self.jumpdests {
++            JumpMap::Ready(bits) => bits,
++            JumpMap::Witness(cell) => cell.get_or_init(|| Self::compute_jumpdests(self.code())),
++        }
+     }
+
+     #[inline]
+@@ -321,7 +364,13 @@
+     pub fn size(&self) -> usize {
+         let hash_size = size_of::<H256>();
+         let bytes_size = size_of::<Bytes>() + self.bytecode.len();
+-        let bitmap_size = size_of::<Arc<[u8]>>() + self.jumpdests.len();
++        let bitmap_size = size_of::<JumpMap>()
++            + match &self.jumpdests {
++                JumpMap::Ready(bits) => bits.len(),
++                JumpMap::Witness(_) => {
++                    size_of::<std::sync::OnceLock<Arc<[u8]>>>() + self.bytecode_len.div_ceil(8)
++                }
++            };
+         hash_size + bytes_size + bitmap_size
+     }
+ }
+@@ -800,7 +849,7 @@
+             bytecode: Bytes::from_static(&[0u8; BYTECODE_PADDING]),
+             bytecode_len: 0,
+             hash: *EMPTY_KECCAK_HASH,
+-            jumpdests: empty_jumpdests(),
++            jumpdests: JumpMap::Ready(empty_jumpdests()),
+         }
+     }
+ }
+@@ -1335,3 +1384,88 @@
+         assert!(rebuilt.is_empty());
+     }
+ }
++#[cfg(test)]
++mod witness_jump_tests {
++    use super::*;
++    use std::hash::{DefaultHasher, Hash, Hasher};
++
++    fn digest(code: &Code) -> u64 {
++        let mut hasher = DefaultHasher::new();
++        code.hash(&mut hasher);
++        hasher.finish()
++    }
++
++    #[test]
++    fn witness_matches_eager_for_push_data_and_truncated_immediates() {
++        for push in 0..=32usize {
++            for data in 0..=33usize {
++                let mut raw = vec![0x5b, 0x5f + push as u8];
++                raw.resize(2 + data, 0x5b);
++                let eager =
++                    Code::from_bytecode_unchecked(Bytes::copy_from_slice(&raw), H256::zero());
++                let deferred = Code::from_witness(&raw, H256::zero());
++                let JumpMap::Witness(cell) = &deferred.jumpdests else {
++                    panic!()
++                };
++                let size = deferred.size();
++                assert_eq!(deferred.code(), raw.as_slice());
++                assert_eq!(deferred.dispatch_buf(), eager.dispatch_buf());
++                assert_eq!(
++                    serde_json::to_vec(&deferred).unwrap(),
++                    serde_json::to_vec(&eager).unwrap()
++                );
++                assert!(cell.get().is_none());
++                for i in 0..raw.len() + BYTECODE_PADDING {
++                    assert_eq!(
++                        deferred.is_valid_jumpdest(i),
++                        i == 0 || (i >= push + 2 && i < raw.len())
++                    );
++                }
++                assert!(!deferred.is_valid_jumpdest(usize::MAX));
++                assert_eq!(deferred.jumpdests(), eager.jumpdests());
++                assert_eq!(deferred, eager);
++                assert_eq!(digest(&deferred), digest(&eager));
++                assert_eq!(deferred.size(), size);
++            }
++        }
++    }
++
++    #[test]
++    fn concurrent_clones_share_one_map() {
++        let raw = vec![0x5b; 24576];
++        let code = Code::from_witness(&raw, H256::zero());
++        let barrier = std::sync::Barrier::new(4);
++        std::thread::scope(|s| {
++            let handles = (0..4)
++                .map(|_| {
++                    let clone = code.clone();
++                    let barrier = &barrier;
++                    s.spawn(move || {
++                        barrier.wait();
++                        assert!(clone.is_valid_jumpdest(24575));
++                        clone.jumpdests().as_ptr() as usize
++                    })
++                })
++                .collect::<Vec<_>>();
++            for h in handles {
++                let ptr = h.join().unwrap();
++                assert_eq!(ptr, code.jumpdests().as_ptr() as usize);
++            }
++        });
++    }
++
++    #[test]
++    fn recycling_a_witness_never_reuses_jump_bits() {
++        for raw in [vec![], vec![0x7f, 0x5b], vec![0x5b; 64]] {
++            let code = Code::from_witness(&raw, H256::zero());
++            let clone = code.clone();
++            let mut buf = code.into_initcode_buffer();
++            buf.set(&[0x60, 0x5b]);
++            let init = Code::from_initcode_buffer(buf);
++            assert!((0..64).all(|i| !init.is_valid_jumpdest(i)));
++            assert_eq!(clone.code(), raw.as_slice());
++            assert_eq!(clone.is_valid_jumpdest(0), raw.len() == 64);
++            assert_eq!(clone.jumpdests().is_empty(), raw.len() != 64);
++        }
++    }
++}

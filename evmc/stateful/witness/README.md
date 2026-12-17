@@ -19,6 +19,8 @@ Each thread owns at most 1,024 entries representing up to 8 MiB of logical code.
 
 Only a trusted in-process adapter can make the immutable transfer. The Rust constructor builds the final padded Code privately. It passes the unpadded logical slice of that allocation to the engine, which computes Keccak itself. Only then does Rust publish the Code with its digest. The engine returns 2 when taking ownership of a boxed Bytes clone. On any other return Rust drops the clone immediately. The VM checks address and length only while that particular immutable allocation has a live strong owner. It detaches the table before releasing each reference once at block end. Arbitrary buffers, including Go and mutable VM memory, must use the copying path. The extension accepts no supplied code hashes. Do not expose its ownership callback across a process boundary.
 
+The [optional ethrex experiment](deferred/README.md) delays construction of each host jump map until its first reader. It includes a matched LEVM control.
+
 ## Build and check
 
 From this directory, provide upstream checkouts in VM, GETH and ETHREX and use a new absolute directory OUT. Each preparation command calls the corresponding pinned benchmark exporter. The upstream trees remain untouched. The commands below target the measured arm64 macOS configuration with Zig 0.17.1, Go 1.27.4 and Rust 1.100.0.
