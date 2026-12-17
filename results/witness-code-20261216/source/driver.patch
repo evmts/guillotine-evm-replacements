@@ -1,0 +1,53 @@
+--- a/main.go
++++ b/main.go
+@@ -4,0 +5,4 @@
++/*
++#include "lookup.h"
++*/
++import "C"
+@@ -9,0 +14 @@
++	"github.com/ethereum/go-ethereum/crypto"
+@@ -10,0 +16 @@
++	"runtime"
+@@ -11,0 +18 @@
++	"unsafe"
+@@ -97,0 +105,5 @@
++	Create   int64
++	Done     int64
++	Whole    int64
++	Count    int
++	Checks   [5]uint64
+@@ -114 +126,29 @@
+-	mem := w.MakeHashDB()
++	before := time.Now()
++	mode := int(C.begin105())
++	var h func([]byte, []byte)
++	recheck := mode == 2 || os.Getenv("RECHECK106") == "1"
++	if mode != 0 {
++		h = func(data, dst []byte) {
++			if len(dst) != 32 {
++				panic("digest length")
++			}
++			C.hash105((*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)), (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(dst))))
++			if recheck && string(crypto.Keccak256(data)) != string(dst) {
++				panic("code digest mismatch")
++			}
++		}
++	}
++	mem := w.MakeHashDB105(h)
++	buildTime := time.Since(before).Nanoseconds()
++	defer func() {
++		ending := time.Now()
++		var counts [5]uint64
++		C.end105((*C.uint64_t)(unsafe.Pointer(&counts[0])))
++		if elapsed != nil {
++			elapsed.Create = buildTime
++			elapsed.Count = len(w.Codes)
++			elapsed.Checks = counts
++			elapsed.Done = time.Since(ending).Nanoseconds()
++			elapsed.Whole = time.Since(before).Nanoseconds()
++		}
++	}()
+@@ -192,0 +233,2 @@
++	runtime.LockOSThread()
++	defer runtime.UnlockOSThread()

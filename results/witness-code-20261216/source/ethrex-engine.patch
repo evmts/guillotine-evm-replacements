@@ -1,0 +1,49 @@
+--- a/src/evmc_c_api.zig
++++ b/src/evmc_c_api.zig
+@@ -279,6 +279,37 @@
+ }
+ const CodeDigests = @import("evmc_digest.zig");
+
++const Lookup104 = *const fn([*]const u8,usize,*[32]u8)callconv(.c)c_int;
++threadlocal var look104:?Lookup104=null;
++threadlocal var check104:c_int=0;
++threadlocal var counts104:[5]u64=@splat(0);
++pub export fn open104(mode:c_int,lookup:Lookup104)callconv(.c)void{
++    if(look104!=null or check104!=0 or mode<1 or mode>3)@panic("invalid block start");
++    counts104=@splat(0);
++    check104=mode;
++    look104=lookup;
++}
++pub export fn close104(out:*[5]u64)callconv(.c)void{
++    if(look104==null or check104==0)@panic("invalid block end");
++    out.*=counts104;
++    check104=0;
++    look104=null;
++}
++inline fn verified104(code:[]const u8)?[32]u8{
++    const lookup=look104 orelse return null;
++    counts104[0]+=1;
++    counts104[3]+=1;
++    var digest:[32]u8=undefined;
++    if(check104==3 or code.len==0 or lookup(code.ptr,code.len,&digest)!=1){
++        counts104[2]+=1;
++        return null;
++    }
++    if(check104==2 and !std.mem.eql(u8,&digest,&fullDigest(code))) @panic("code identity mismatch");
++    counts104[1]+=1;
++    counts104[4]+=code.len;
++    return digest;
++}
++
+ fn fullDigest(code: []const u8) [32]u8 {
+     var out: [32]u8 = undefined;
+     @import("crypto").keccak_fast.keccak256Bytes(code, &out);
+@@ -896,7 +927,7 @@
+                 code_hash = hr.code_hash.bytes;
+             }
+         } else {
+-            code_hash = if (reusable)
++            code_hash = verified104(code_slice) orelse if (reusable)
+                 inst.cache.?.digests.resolve(code_slice, fullDigest)
+             else
+                 fullDigest(code_slice);

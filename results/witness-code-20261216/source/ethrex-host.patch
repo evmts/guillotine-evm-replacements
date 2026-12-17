@@ -1,0 +1,48 @@
+--- a/crates/common/types/block_execution_witness.rs
++++ b/crates/common/types/block_execution_witness.rs
+@@ -701,4 +701,5 @@
+             .map(|code| {
+                 let code = Code::from_bytecode(code.into(), crypto);
++                note104(&code);
+                 (code.hash, code)
+             })
+@@ -1704,2 +1705,39 @@
+     }
+ }
++
++// Scratch validation, only the witness constructor below populates the table.
++type Book104 = std::collections::HashMap<usize,(Bytes,[u8;32])>;
++thread_local! {
++ static BOOK104: std::cell::RefCell<Option<Book104>> = const {std::cell::RefCell::new(None)};
++}
++pub unsafe extern "C" fn lookup104(ptr:*const u8,n:usize,out:*mut u8)->i32{
++ if n==0 || n>24576 || ptr.is_null() || out.is_null(){return 0;}
++ BOOK104.with_borrow(|slot|{
++  let Some(book)=slot else{return 0};
++  let Some((stored,digest))=book.get(&(ptr as usize)) else{return 0};
++  if stored.len()!=n || stored.as_ptr()!=ptr{return 0;}
++  // The allocation is retained by Bytes for the entire lookup. Only the exact
++  // immutable slice produced when computing the host hash qualifies.
++  unsafe{std::ptr::copy_nonoverlapping(digest.as_ptr(),out,32);}
++  1
++ })
++}
++pub fn begin104(enabled:bool){
++ BOOK104.with_borrow_mut(|slot|{
++  assert!(slot.is_none());
++  if enabled{*slot=Some(Book104::with_capacity(256));}
++ });
++}
++pub fn end104(){
++ BOOK104.with_borrow_mut(|slot|{*slot=None;});
++}
++fn note104(code:&Code){
++ BOOK104.with_borrow_mut(|slot|{
++  if let Some(book)=slot{
++   if book.len()<1024 && code.len()!=0 && code.len()<=24576 {
++    let owned=code.code_bytes();
++    book.insert(owned.as_ptr() as usize,(owned,code.hash.0));
++   }
++  }
++ });
++}

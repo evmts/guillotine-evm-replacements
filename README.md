@@ -48,6 +48,19 @@ Blocks 26,608,787–789 on the same Apple M3 Max. The two time columns show medi
 | ethrex | 1 | 59.712 | 63.478 | 0.943× | 0/24 | 0.894× |
 | ethrex | 8 | 59.028 | 61.597 | 0.964× | 1/24 | 0.998× |
 
+### Reusing verified contract code in witness replay
+
+These experimental Geth and ethrex adapters reuse work from witness preparation. The table compares each with its host’s default EVM on the M3 Max. The Geth clock includes database construction with the same Keccak implementation on both sides. The ethrex clock covers stateless validation. [Boundaries, controls and raw data](results/witness-code-20261216/README.md)
+
+| Client | Scored blocks | Warmup | Stock ms | Prototype ms | Paired time change | Wins | With warmup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Geth | 26,608,787–789 | 1 | 113.195 | 109.319 | -3.70% | 28/30 | -2.01% |
+| Geth | 26,600,107 | 1 | 94.512 | 87.514 | -7.46% | 29/30 | -4.56% |
+| Geth | 26,608,787–789 | 8 | 112.557 | 105.836 | -6.41% | 17/18 | -0.66% |
+| ethrex | 26,608,787–789 | 1 | 59.262 | 58.086 | -2.08% | 27/30 | +1.84% |
+| ethrex | 26,600,107 | 1 | 69.234 | 56.234 | -18.77% | 30/30 | -11.85% |
+| ethrex | 26,608,787–789 | 8 | 58.972 | 57.203 | -2.88% | 15/18 | -0.54% |
+
 ## Stateful ethrex transactions
 
 Stock LEVM and guillotine-ethrex ran the same synthetic transactions on ethrex v34.0.0 on an Apple M3 Max. Each sample covers 10,000 transactions. These timings exclude node I/O and consensus. [Method and samples](ethrex/stateful/results/m3-20261215/README.md)

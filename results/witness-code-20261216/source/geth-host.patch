@@ -1,0 +1,17 @@
+--- a/core/stateless/database.go
++++ b/core/stateless/database.go
+@@ -36 +36,2 @@
+-func (w *Witness) MakeHashDB() ethdb.Database {
++func (w *Witness) MakeHashDB() ethdb.Database { return w.MakeHashDB105(nil) }
++func (w *Witness) MakeHashDB105(h func([]byte, []byte)) ethdb.Database {
+@@ -50,3 +51,7 @@
+-		hasher.Reset()
+-		hasher.Write(blob)
+-		hasher.Read(hash)
++		if h != nil {
++			h(blob, hash)
++		} else {
++			hasher.Reset()
++			hasher.Write(blob)
++			hasher.Read(hash)
++		}

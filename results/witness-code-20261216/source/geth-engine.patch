@@ -1,0 +1,63 @@
+--- a/src/evmc_c_api.zig
++++ b/src/evmc_c_api.zig
+@@ -279,10 +279,57 @@
+ }
+ const CodeDigests = @import("evmc_digest.zig");
+
++// Development only. Each validation owns the table on its validation thread.
++// Lifecycle and failed allocation are explicit. No caller buffer is retained.
++threadlocal var book103:?*CodeDigests=null;
++threadlocal var mode103:c_int=0;
++threadlocal var counts103:[5]u64=@splat(0);
++
++pub export fn start103(mode:c_int) callconv(.c) void {
++    if(mode103!=0 or book103!=null or mode<1 or mode>3) @panic("bad validation lifecycle");
++    counts103=@splat(0);
++    mode103=mode;
++    if(mode==3)return;
++    const table=c_alloc.create(CodeDigests) catch @panic("out of memory");
++    table.reset();
++    book103=table;
++}
++pub export fn end103stats(out:*[5]u64) callconv(.c) void{
++    if(mode103==0)@panic("missing validation");
++    out.*=counts103;
++    if(book103)|table|c_alloc.destroy(table);
++    book103=null;
++    mode103=0;
++}
++fn direct103(code:[]const u8)[32]u8 {
++    var out:[32]u8=undefined;
++    @import("crypto").keccak_fast.keccak256Bytes(code,&out);
++    return out;
++}
++pub export fn keccak103(ptr:[*]const u8,len:usize,out:*[32]u8)callconv(.c)void{
++    if(mode103==0)@panic("code outside validation");
++    counts103[0]+=1;
++    const code=ptr[0..len];
++    out.*=if(book103)|table|table.resolve(code,direct103) else direct103(code);
++}
++fn extra103(code:[]const u8)[32]u8{
++    counts103[2]+=1;
++    return direct103(code);
++}
+ fn fullDigest(code: []const u8) [32]u8 {
+-    var out: [32]u8 = undefined;
+-    @import("crypto").keccak_fast.keccak256Bytes(code, &out);
+-    return out;
++    if(mode103==0)return direct103(code);
++    counts103[3]+=1;
++    if(book103)|table|{
++        const miss=counts103[2];
++        const key=table.resolve(code,extra103);
++        if(counts103[2]==miss){
++            counts103[1]+=1;
++            counts103[4]+=code.len;
++            if(mode103==2 and !std.mem.eql(u8,&key,&direct103(code)))@panic("verified code disagrees");
++        }
++        return key;
++    }
++    return extra103(code);
+ }
+
+ fn Workspace(comptime Vm: type) type {
