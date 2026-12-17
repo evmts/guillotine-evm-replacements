@@ -111,6 +111,89 @@ def witness_results(directory):
     return lines
 
 
+SEQUENCE_RESULTS = Path("results/mainnet-sequence-20261216")
+
+
+def sequence_results(directory):
+    """Validate balanced whole-process pairs before summing the same three blocks."""
+    warmup = (26599538, 26599886, 26600107, 26607954, 26608018, 26608340, 26608601, 26608602)
+    scored = (26608787, 26608788, 26608789)
+    blocks = json.loads((directory / "inputs.json").read_text())["blocks"]
+    frames = {}
+    for n in warmup + scored:
+        ref = blocks[str(n)]
+        counts = ref["frames"]
+        if (ref["number"] != n or len(counts) != 6 or counts[2:] != [0, 0, 4, 0]
+                or any(type(x) is not int or x < 0 for x in counts)):
+            raise ValueError(f"invalid frame reference at {n}")
+        frames[n] = sum(counts)
+    for prev, n in zip(scored, scored[1:]):
+        if blocks[str(prev)]["hash"] != blocks[str(n)]["parent"]:
+            raise ValueError(f"broken chain at {n}")
+
+    clients = ("geth", "ethrex")
+    engines = ("stock", "guillotine")
+    pairs = {(c, k): [] for c in clients for k in (1, 8)}
+    header = "warmup_blocks round client position engine interpreted native".split()
+    header += [f"ns_{n}" for n in warmup + scored]
+    with (directory / "samples.csv").open(newline="") as stream:
+        reader = csv.reader(stream)
+        if next(reader, None) != header:
+            raise ValueError("invalid sequence columns")
+        for k in (1, 8):
+            expected = sum(frames[h] for h in warmup[:k] + scored)
+            for i in range(24):
+                seen = set()
+                for _ in clients:
+                    pair_client = None
+                    times = {}
+                    for position in range(2):
+                        row = next(reader, [])
+                        if len(row) != len(header):
+                            raise ValueError("incomplete sequence sample")
+                        client, engine = row[2], row[4]
+                        if (client not in clients or client in seen or engine not in engines
+                                or engine in times or row[:2] != [str(k), str(i)]
+                                or row[3] != str(position) or (position and client != pair_client)):
+                            raise ValueError(f"invalid pair at warmup {k} round {i}")
+                        pair_client = client
+                        interpreted, native = map(int, row[5:7])
+                        if (min(interpreted, native) < 0 or (k == 1 and native != 0)
+                                or interpreted + native != (expected if engine == "guillotine" else 0)):
+                            raise ValueError("inconsistent sequence coverage")
+                        prior = list(map(int, row[7:7+k]))
+                        timed = list(map(int, row[-3:]))
+                        if any(row[7+k:-3]) or min(prior + timed) <= 0:
+                            raise ValueError("invalid time or unexpected warmup block")
+                        times[engine] = (sum(timed), sum(timed) + sum(prior))
+                    seen.add(pair_client)
+                    pairs[pair_client, k].append(times)
+        if next(reader, None) is not None:
+            raise ValueError("extra sequence sample")
+
+    lines = [
+        "### Three consecutive blocks after different warmups",
+        "",
+        "Blocks 26,608,787–789 on the same Apple M3 Max. The two time columns show "
+        "median milliseconds for the three blocks. The last column includes warmup "
+        "in both sides of the speedup ratio. "
+        f"[Timing boundaries, coverage and samples]({SEQUENCE_RESULTS.as_posix()}/README.md)",
+        "",
+        "| Client | Warmup blocks | Stock | Guillotine | Speedup | Pairs won | Speedup with warmup |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for (client, k), runs in pairs.items():
+        if sum(next(iter(run)) == "stock" for run in runs) != 12:
+            raise ValueError("unbalanced sequence order")
+        stock, replacement = [[r[a][0] for r in runs] for a in engines]
+        ratios = [a / b for a, b in zip(stock, replacement)]
+        inclusive = [r["stock"][1] / r["guillotine"][1] for r in runs]
+        name = "Geth" if client == "geth" else "ethrex"
+        lines.append(f"| {name} | {k} | {median(stock)/1e6:.3f} | {median(replacement)/1e6:.3f} | "
+                     f"{median(ratios):.3f}× | {sum(r > 1 for r in ratios)}/24 | {median(inclusive):.3f}× |")
+    return lines
+
+
 def hosted_results(directory):
     score = runpy.run_path(str(ROOT / "nethermind/upstream/hosted_pairs.py"))["score"]
     rows = score(directory)
@@ -360,6 +443,7 @@ def render():
             "Compare timings within each row.",
         ])
     lines.extend(["", *witness_results(ROOT / WITNESS_RESULTS)])
+    lines.extend(["", *sequence_results(ROOT / SEQUENCE_RESULTS)])
     lines.extend(["", *ethrex_results(ROOT / ETHREX_RESULTS)])
     lines.extend(["", *go_m3_results(ROOT / GO_M3_RESULTS)])
     lines.extend(["", *hosted_results(ROOT / HOSTED_RESULTS)])

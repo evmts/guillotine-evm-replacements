@@ -37,6 +37,17 @@ Stateless execution and validation in milliseconds. Each row compares stock with
 | ethrex (M5) | Heavy block | 39.943 | 37.786 | 1.055× | 12/12 |
 | ethrex (M5) | Heavy block with warmup | 49.575 | 50.482 | 0.977× | 1/12 |
 
+### Three consecutive blocks after different warmups
+
+Blocks 26,608,787–789 on the same Apple M3 Max. The two time columns show median milliseconds for the three blocks. The last column includes warmup in both sides of the speedup ratio. [Timing boundaries, coverage and samples](results/mainnet-sequence-20261216/README.md)
+
+| Client | Warmup blocks | Stock | Guillotine | Speedup | Pairs won | Speedup with warmup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Geth | 1 | 84.230 | 85.041 | 0.996× | 9/24 | 0.961× |
+| Geth | 8 | 80.945 | 80.823 | 1.004× | 14/24 | 0.999× |
+| ethrex | 1 | 59.712 | 63.478 | 0.943× | 0/24 | 0.894× |
+| ethrex | 8 | 59.028 | 61.597 | 0.964× | 1/24 | 0.998× |
+
 ## Stateful ethrex transactions
 
 Stock LEVM and guillotine-ethrex ran the same synthetic transactions on ethrex v34.0.0 on an Apple M3 Max. Each sample covers 10,000 transactions. These timings exclude node I/O and consensus. [Method and samples](ethrex/stateful/results/m3-20261215/README.md)
