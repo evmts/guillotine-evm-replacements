@@ -48,6 +48,19 @@ Blocks 26,608,787–789 on the same Apple M3 Max. The two time columns show medi
 | ethrex | 1 | 59.712 | 63.478 | 0.943× | 0/24 | 0.894× |
 | ethrex | 8 | 59.028 | 61.597 | 0.964× | 1/24 | 0.998× |
 
+## Shared witness engine on M3 Max
+
+One opt-in Guillotine library served both clients. Negative values mean less elapsed time than the host default. Compare within a row. Each process validated a 57-transaction warmup first.
+
+| Host | Scored transactions | Paired change | Wins | Including warmup |
+| --- | ---: | ---: | ---: | ---: |
+| Geth | 815 | -3.93% | 24/24 | -3.22% |
+| ethrex | 815 | -4.12% | 24/24 | -2.14% |
+| Geth | 513 | -5.01% | 23/24 | -3.58% |
+| ethrex | 513 | -11.68% | 24/24 | -8.63% |
+
+[Replay details and controls](results/owned-code-20261217/README.md) · [Build the opt-in drivers](evmc/stateful/witness/README.md)
+
 ### Reusing verified contract code in witness replay
 
 These experimental Geth and ethrex adapters reuse work from witness preparation. The table compares each with its host’s default EVM on the M3 Max. The Geth clock includes database construction with the same Keccak implementation on both sides. The ethrex clock covers stateless validation. [815-transaction follow-up](results/witness-code-20261217/README.md) · [Earlier comparisons](results/witness-code-20261216/README.md)
