@@ -58,3 +58,53 @@ class VerifiedCodeResults(unittest.TestCase):
         self.assertEqual(MODULE["comparison"](pairs, "a", "b", 0)[2:], (25, 1))
         with self.assertRaises(ValueError):
             MODULE["comparison"]([pairs[0], pairs[0]], "a", "b", 0)
+
+    def test_followup_vs_default_and_with_warmup(self):
+        panels = MODULE["followup"](ROOT)
+        self.assertEqual(sum(len(batch) for p in panels.values() for batch in p), 168)
+        for client, expected, inclusive, wins in [
+            ("geth", -3.54, -2.99, 23), ("ethrex", -3.59, -1.63, 24)
+        ]:
+            rounds = panels[client, "followup"]
+            self.assertEqual(len(rounds), 24)
+            result = MODULE["comparison"](rounds, "stock", "shared", 0)
+            self.assertEqual((round(result[2], 2), result[3]), (expected, wins))
+            self.assertEqual(round(MODULE["comparison"](rounds, "stock", "shared", 1)[2], 2), inclusive)
+            if client == "ethrex":
+                change = MODULE["comparison"](rounds, "separate", "shared", 0)[2]
+                self.assertEqual(round(change, 2), -9.58)
+
+    def test_followup_integrity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            previous = root / MODULE["ARCHIVE"]
+            previous.mkdir(parents=True)
+            (previous / "builds.json").write_bytes((ARCHIVE / "builds.json").read_bytes())
+            folder = root / MODULE["FOLLOWUP"]
+            folder.mkdir()
+            for name in ("inputs.json", "builds.json", "samples.csv"):
+                (folder / name).write_bytes((ROOT / MODULE["FOLLOWUP"] / name).read_bytes())
+            MODULE["followup"](root)
+
+            def reject(name, data):
+                file = folder / name
+                original = file.read_bytes()
+                file.write_text(data)
+                with self.assertRaises(ValueError):
+                    MODULE["followup"](root)
+                file.write_bytes(original)
+
+            inputs = json.loads((folder / "inputs.json").read_text())
+            block = inputs["blocks"]["26608673"]
+            for field, bad in (("parent", "wrong"), ("transactions", 0), ("frames", [2120])):
+                old = block[field]
+                block[field] = bad
+                reject("inputs.json", json.dumps(inputs))
+                block[field] = old
+            builds = json.loads((folder / "builds.json").read_text())
+            builds["geth"]["binaries"]["driver"] = "different"
+            reject("builds.json", json.dumps(builds))
+            rows = (folder / "samples.csv").read_text().splitlines(keepends=True)
+            reject("samples.csv", "".join(rows[:-1]))
+            rows[1], rows[2] = rows[2], rows[1]
+            reject("samples.csv", "".join(rows))

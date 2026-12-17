@@ -1,0 +1,83 @@
+{
+  "geth": {
+    "binaries": {
+      "shared103.dylib": "6a97fdee779f0ce36d157cb2d032a9e668ec0151a8bcfba0cbde4443f8029052",
+      "driver": "ab6e5b978aae054150da2c82d9e8897ded0c358a0bf3f2e7fb46b037588b115d",
+      "engine.dylib": "6ef13328f4cfae9ed0e9486ab5a037dc575c5abe64ca6f71e72a931918673ca2",
+      "hash.dylib": "f0b3b6a85553db6fc1f3431993516355ca1a64144fad508824bec2615debe276"
+    },
+    "qualification": {
+      "followup": {
+        "26599538": [
+          148,
+          118,
+          27,
+          145,
+          1243929
+        ],
+        "26608672": [
+          408,
+          133,
+          249,
+          382,
+          1259132
+        ],
+        "26608673": [
+          376,
+          140,
+          194,
+          334,
+          1471036
+        ],
+        "26608674": [
+          257,
+          133,
+          68,
+          201,
+          1311949
+        ]
+      }
+    }
+  },
+  "ethrex": {
+    "binaries": {
+      "stock-probe": "6135f8be74b3cf9e1996d7d0f257e59330b985bf420746f95fc57107b0a8ba06",
+      "adapter-probe": "5495e5daa38bfd20732c39e6931cf9936307a3e7a859b3ba065f5059e8da5827",
+      "engine.dylib": "6ef13328f4cfae9ed0e9486ab5a037dc575c5abe64ca6f71e72a931918673ca2",
+      "adapter104": "002ad0c87b5b57c770c336510decb63bac75ba3a84a979580ad01e5891072e0c",
+      "shared104.dylib": "64b4cd94a0d53df3eb22820c185eb6ccbd570cfe88ecfe8035c2fe183c66727a"
+    },
+    "qualification": {
+      "followup": {
+        "26599538": [
+          1079,
+          1079,
+          0,
+          1079,
+          11389741
+        ],
+        "26608672": [
+          2358,
+          2357,
+          1,
+          2358,
+          24058512
+        ],
+        "26608673": [
+          2120,
+          2120,
+          0,
+          2120,
+          22907870
+        ],
+        "26608674": [
+          1087,
+          1085,
+          2,
+          1087,
+          10984078
+        ]
+      }
+    }
+  }
+}

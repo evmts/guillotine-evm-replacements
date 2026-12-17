@@ -50,10 +50,12 @@ Blocks 26,608,787–789 on the same Apple M3 Max. The two time columns show medi
 
 ### Reusing verified contract code in witness replay
 
-These experimental Geth and ethrex adapters reuse work from witness preparation. The table compares each with its host’s default EVM on the M3 Max. The Geth clock includes database construction with the same Keccak implementation on both sides. The ethrex clock covers stateless validation. [Boundaries, controls and raw data](results/witness-code-20261216/README.md)
+These experimental Geth and ethrex adapters reuse work from witness preparation. The table compares each with its host’s default EVM on the M3 Max. The Geth clock includes database construction with the same Keccak implementation on both sides. The ethrex clock covers stateless validation. [815-transaction follow-up](results/witness-code-20261217/README.md) · [Earlier comparisons](results/witness-code-20261216/README.md)
 
 | Client | Scored blocks | Warmup | Stock ms | Prototype ms | Paired time change | Wins | With warmup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Geth | 26,608,672–674 | 1 | 267.350 | 257.603 | -3.54% | 23/24 | -2.99% |
+| ethrex | 26,608,672–674 | 1 | 148.245 | 143.085 | -3.59% | 24/24 | -1.63% |
 | Geth | 26,608,787–789 | 1 | 113.195 | 109.319 | -3.70% | 28/30 | -2.01% |
 | Geth | 26,600,107 | 1 | 94.512 | 87.514 | -7.46% | 29/30 | -4.56% |
 | Geth | 26,608,787–789 | 8 | 112.557 | 105.836 | -6.41% | 17/18 | -0.66% |
