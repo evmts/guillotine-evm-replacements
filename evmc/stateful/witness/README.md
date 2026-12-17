@@ -21,6 +21,8 @@ Only a trusted in-process adapter can make the immutable transfer. The Rust cons
 
 The [optional ethrex experiment](deferred/README.md) delays construction of each host jump map until its first reader. It includes a matched LEVM control.
 
+The [dispatch experiment](admission/README.md) uses a single VM binary to compare two interpreter preparation policies in Geth and ethrex.
+
 ## Build and check
 
 From this directory, provide upstream checkouts in VM, GETH and ETHREX and use a new absolute directory OUT. Each preparation command calls the corresponding pinned benchmark exporter. The upstream trees remain untouched. The commands below target the measured arm64 macOS configuration with Zig 0.17.1, Go 1.27.4 and Rust 1.100.0.

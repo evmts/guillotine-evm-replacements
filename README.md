@@ -68,6 +68,8 @@ On the EPYC 7443P, Guillotine lost to ethrex on 815 transactions. Geth was incon
 
 [Follow-up with deferred ethrex jump maps and unchanged controls](results/epyc-deferred-20261217/README.md)
 
+[Preparing interpreter blocks later in Geth and ethrex](results/epyc-admission-20261217/README.md)
+
 ## Shared witness engine on M3 Max
 
 Geth used the default EVM with the same Keccak provider as Guillotine. ethrex used its default implementation. Negative changes mean less time. The 57-transaction warmup overlaps an earlier training window. Scored transactions are separate.

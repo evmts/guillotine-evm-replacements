@@ -1,0 +1,51 @@
+--- a/src/evm.zig
++++ b/src/evm.zig
+@@ -5139,7 +5139,20 @@
+             const cold_admit_calls: u32 = 2;
+             /// Additional cached-JumpDests Tier 0 calls in large caches (block replay)
+             /// before emitting Tier 1 blocks for non-looping contracts.
+-            const tier1_admit_calls: u16 = if (max_entries >= 1024) 64 else 0;
++            const tier1_admit_calls: u16 = if (max_entries >= 1024) 64 else if(max_entries==256) 8 else 0;
++            threadlocal var portable227: ?u16 = null;
++            const Output227 = struct {
++                extern "c" fn write(fd:c_int, buf:[*]const u8,len:usize) isize;
++            };
++            fn choose227() u16 {
++                if(comptime max_entries!=256) return tier1_admit_calls;
++                if(portable227) |v|return v;
++                const v:u16=if(std.c.getenv("PORTABLE227"))|value| (if(value[0]=='8' and value[1]==0) @as(u16,8) else if(value[0]=='0' and value[1]==0) @as(u16,0) else @panic("unsupported threshold")) else 0;
++                portable227=v;
++                const msg:[]const u8=if(v==8)"POLICY227 8\n" else "POLICY227 0\n";
++                if(Output227.write(2,msg.ptr,msg.len)!=msg.len) @panic("policy output");
++                return v;
++            }
+             /// Use geometric 32 KiB..2 MiB slabs for large block-replay caches to avoid
+             /// SmpAllocator 64 KiB slab trimming churn, while keeping small single-tx
+             /// caches on the backing allocator's thread-local freelists (zero mmap per tx).
+@@ -6157,7 +6170,7 @@
+                         break :blocks handler_abi.errorFromExit(Frame.Error, code_exit);
+                     }
+                     if (comptime DispatchCache.tier1_admit_calls > 0) {
+-                        if (entry.blocks.ready == 0 and entry.tier0_calls < DispatchCache.tier1_admit_calls) {
++                        if (entry.blocks.ready == 0 and entry.tier0_calls < DispatchCache.choose227()) {
+                             entry.tier0_calls += 1;
+                             switch (Baseline.executeColdWithSchedule(
+                                 &frame,
+@@ -6294,7 +6307,7 @@
+         ) EvmcBaselineResult {
+             if (cached) |entry| {
+                 if (comptime DispatchCache.tier1_admit_calls > 0) {
+-                    if (entry.blocks.ready == 0 and entry.tier0_calls < DispatchCache.tier1_admit_calls) {
++                    if (entry.blocks.ready == 0 and entry.tier0_calls < DispatchCache.choose227()) {
+                         entry.tier0_calls += 1;
+                         return switch (Baseline.executeColdWithSchedule(
+                             frame,
+@@ -6429,7 +6442,7 @@
+         ) EvmcBaselineExitResult {
+             if (cached) |entry| {
+                 if (comptime DispatchCache.tier1_admit_calls > 0) {
+-                    if (entry.blocks.ready == 0 and entry.tier0_calls < DispatchCache.tier1_admit_calls) {
++                    if (entry.blocks.ready == 0 and entry.tier0_calls < DispatchCache.choose227()) {
+                         entry.tier0_calls += 1;
+                         return switch (Baseline.executeColdWithSchedule(
+                             frame,
