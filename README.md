@@ -48,9 +48,27 @@ Blocks 26,608,787–789 on the same Apple M3 Max. The two time columns show medi
 | ethrex | 1 | 59.712 | 63.478 | 0.943× | 0/24 | 0.894× |
 | ethrex | 8 | 59.028 | 61.597 | 0.964× | 1/24 | 0.998× |
 
+## Shared witness engine on Linux
+
+On the EPYC 7443P, Guillotine lost to ethrex on 815 transactions. Geth was inconclusive. Guillotine beat both defaults on the 513-transaction mix, driven by a single 53-transaction block. Neither client showed a clear win when the other 460 transactions ran separately. Negative changes mean less elapsed time. These replays exclude full-node persistence.
+
+| Reference | Scored transactions | Paired change | 95% interval | Wins | Including warmup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Geth | 815 | +1.70% | -1.25 to +3.59% | 4/12 | +2.17% |
+| Geth, same hashing | 815 | +2.57% | -0.83 to +5.74% | 3/12 | +2.87% |
+| ethrex | 815 | +1.90% | +1.03 to +2.38% | 0/12 | +2.76% |
+| Geth | 513 | -2.26% | -3.27 to -0.08% | 9/12 | -1.73% |
+| Geth, same hashing | 513 | -2.00% | -4.71 to +2.84% | 7/12 | -1.35% |
+| ethrex | 513 | -6.65% | -7.71 to -5.64% | 12/12 | -5.44% |
+| Geth | 460 | -0.97% | -3.91 to +7.62% | 6/12 | +0.17% |
+| Geth, same hashing | 460 | +2.53% | -0.64 to +4.96% | 3/12 | +3.34% |
+| ethrex | 460 | +1.04% | -0.19 to +1.58% | 4/12 | +3.07% |
+
+[Linux process records, controls and exclusions](results/epyc-witness-20261217/README.md)
+
 ## Shared witness engine on M3 Max
 
-One opt-in Guillotine library served both clients. Negative values mean less elapsed time than the host default. Compare within a row. Each process validated a 57-transaction warmup first.
+Geth used the default EVM with the same Keccak provider as Guillotine. ethrex used its default implementation. Negative changes mean less time. The 57-transaction warmup overlaps an earlier training window. Scored transactions are separate.
 
 | Host | Scored transactions | Paired change | Wins | Including warmup |
 | --- | ---: | ---: | ---: | ---: |

@@ -64,8 +64,12 @@ def check_counts(counts, prepared, frames, sharing):
 
 
 def validate(row, refs, panel):
+    return validate_process(row, refs, CODES[panel], 514 if panel == "sequence" else 719)
+
+
+def validate_process(row, refs, codes, expected_native, *, stock_hash=True):
     client, arm = row["client"], row["arm"]
-    stock = arm == "stock"
+    stock = arm == "stock" or (client == "geth" and arm == "stockhash")
     sharing = arm in ("shared", "verify", "copy", "recheck")
     require(len(row["blocks"]) == len(refs), "missing block")
     times = []
@@ -80,8 +84,9 @@ def validate(row, refs, panel):
             t = block["timing"]
             stages = [t[k] for k in ("Create", "process_ns", "validate_ns", "Done")]
             require(min(stages) > 0 and sum(stages) <= t["Whole"], "incomplete Geth timer")
-            require(t["Count"] == CODES[panel][idx], "Geth witness size")
-            check_counts(t["Checks"], t["Count"], sum(bank), sharing)
+            require(t["Count"] == codes[idx], "Geth witness size")
+            prepared = 0 if arm == "stock" and not stock_hash else t["Count"]
+            check_counts(t["Checks"], prepared, sum(bank), sharing)
             times.append(t["Whole"])
         require(row["coverage"] == prev["frames"], "Geth coverage receipt")
     else:
@@ -93,13 +98,13 @@ def validate(row, refs, panel):
             if sharing:
                 require(stderr and stderr[0].startswith("WITNESS_CODE "), "missing code receipt")
                 counts = list(map(int, stderr.pop(0).split()[1:]))
-                check_counts(counts, CODES[panel][idx], sum(ref["frames"]), True)
+                check_counts(counts, codes[idx], sum(ref["frames"]), True)
                 require(counts[3] == sum(ref["frames"]), "ethrex missing frame lookup")
         if not stock:
             require(len(stderr) == 1 and stderr[0].startswith("GUILLOTINE_RUN "), "missing VM receipt")
             stats = json.loads(stderr.pop().split(" ", 1)[1])
             frames = sum(sum(ref["frames"]) for ref in refs)
-            require(stats["native"] == (514 if panel == "sequence" else 719)
+            require(stats["native"] == expected_native
                     and stats["interpreted"] + stats["native"] == stats["frames"] == frames,
                     "ethrex frame mismatch")
             require(not any(stats[k] for k in ("failures", "contention", "compile_failures", "unhashed")),
@@ -139,18 +144,19 @@ def panel_data(root, panel):
     return batches
 
 
-def effect(data, client, control, metric, intervals=False):
+def effect(data, client, control, metric, intervals=False, *, pairs=24, seed=157521):
     changes = [[], []]
-    for i in range(24):
+    half = pairs // 2
+    for i in range(pairs):
         x = data[client, i, control]
         y = data[client, i, "shared"]
         changes[x["order"] < y["order"]].append(100 * (y[metric] / x[metric] - 1))
-    require(list(map(len, changes)) == [12, 12], "unbalanced order")
+    require(list(map(len, changes)) == [half, half], "unbalanced order")
     values = changes[0] + changes[1]
     result = [median(values), sum(d < 0 for d in values)]
     if intervals:
-        rng = random.Random(157521)
-        boot = sorted(median(rng.choices(changes[0], k=12) + rng.choices(changes[1], k=12))
+        rng = random.Random(seed)
+        boot = sorted(median(rng.choices(changes[0], k=half) + rng.choices(changes[1], k=half))
                       for _ in range(10000))
         result.extend([boot[249], boot[9749]])
     return result
@@ -160,7 +166,7 @@ def render(root):
     lines = [
         "## Shared witness engine on M3 Max",
         "",
-        "One opt-in Guillotine library served both clients. Negative values mean less elapsed time than the host default. Compare within a row. Each process validated a 57-transaction warmup first.",
+        "Geth used the default EVM with the same Keccak provider as Guillotine. ethrex used its default implementation. Negative changes mean less time. The 57-transaction warmup overlaps an earlier training window. Scored transactions are separate.",
         "",
         "| Host | Scored transactions | Paired change | Wins | Including warmup |",
         "| --- | ---: | ---: | ---: | ---: |",

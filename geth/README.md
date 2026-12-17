@@ -1,5 +1,7 @@
 # Geth
 
+[Linux mainnet witness comparisons and raw validation records](../results/epyc-witness-20261217/README.md) cover the opt-in stateful driver.
+
 The fork adds an opt-in `vm.Config.OsakaFrameExecutor` to Geth v1.17.11. The benchmark enters `vm.EVM.Run` in both modes. Stock Geth dispatches through its interpreter, and Guillotine dispatches through the EVMC v12 adapter. The adapter accepts registered bytecode that uses stack, calldata, memory, arithmetic and control flow. Its scope is untraced Osaka frames without state access, precompiles, nested calls or block context opcodes.
 
 - [Geth fork and example](https://github.com/roninjin10/go-ethereum-guillotine/blob/dda80f11f66d0ad3437454bd90863ab6aca6e829/core/vm/guillotine_bench_test.go)

@@ -1,5 +1,7 @@
 # ethrex
 
+[Linux mainnet witness comparisons and raw validation records](../results/epyc-witness-20261217/README.md) cover the opt-in stateful driver.
+
 See the [stateful v34 transaction measurements](stateful/results/m3-20261215/README.md) for the 14-workload guillotine-ethrex comparison.
 
 ## v33 example

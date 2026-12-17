@@ -1,0 +1,215 @@
+{
+  "binaries": {
+    "driver": "f854c095e3ae325080f297c9892acd61b86dcba58d3aaba27762d390cb57a257",
+    "hash.so": "9bbf97caa3b1bcceca816cfe5f0a3b5467d39679c6751ff16480e8bf95edd5e1",
+    "common.so": "2be7da993727584c179f912cee31ab7bfa5e22c4fbdb6a4c596e03d23480c0cd",
+    "adapter-iso": "0b1a7e4e3f96e181e627f2c6854877676981108e58bf666d5ac15ddd1cc57d9f",
+    "stock-probe": "c734942288fceba3438512b17e9c6876b9a8a0c77be3f4cc72b59bb967c0646b"
+  },
+  "plans": {
+    "sequence": {
+      "pins.json": "9c32b99b1c01d9e78f57503cfe6055526b083e0e68c9657c35c1ff06f97eecbf",
+      "geth.py": "d7b5878db438f9dd25c3446dd4183ea7cb9ccb942ccd1fa38c90bd1c5c5b8de7",
+      "eth.py": "ab4983c35fa5e363a4b65f0e627c34d57701728b5cd9645bd45361aa43f7451c",
+      "pinned.py": "4eb038cc5de0ccfda2a17ea19d19069627e5f6db8060fd93522485fad4e21b6d",
+      "audit.py": "642bd1ae528922d934ad74e4e5c319c5dd5ffe0cbf341ec6a26e12dc348b8f59",
+      "panel.py": "89f1b68d4f7e9154536aa695abb1bfb8a6098bcb65811df283b8e16bd74c4ffc",
+      "rows.jsonl": "e12d5cf1b80708425be0124eebdc3cfa1dd141bbc3ae34efdabcc49e8845691d",
+      "rejected.jsonl": "2104e5b699741e263d9fd296bc787776e21a3ebeea347230bbe72ad9f4704e1a",
+      "data": "3d21f26c59e4fc8a857b4f92625934d8e211cb15546da8b13211cbd4f25a080d",
+      "excluded": {
+        "order": [
+          "ethrex",
+          3,
+          "shared"
+        ],
+        "t": 6252868624294322,
+        "end": 6252868946690298,
+        "load": [
+          0.0,
+          0.0
+        ],
+        "affinity": [
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11
+          ],
+          [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            39,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47
+          ],
+          [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            39,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47
+          ]
+        ]
+      }
+    },
+    "mixed": {
+      "pins.json": "cb21c0da44618da25d651c2296c7dda6723218e48f94e8abb1ec1e3976b2a941",
+      "geth.py": "246896736197a6c0499809fa04623ba970db95c1b89b373b9ef57a95d56c2d91",
+      "eth.py": "0a88e375fbb6643772f66bc165040b74bf9519200de513f558a2872f85c23b98",
+      "pinned.py": "4eb038cc5de0ccfda2a17ea19d19069627e5f6db8060fd93522485fad4e21b6d",
+      "audit.py": "642bd1ae528922d934ad74e4e5c319c5dd5ffe0cbf341ec6a26e12dc348b8f59",
+      "panel.py": "89f1b68d4f7e9154536aa695abb1bfb8a6098bcb65811df283b8e16bd74c4ffc",
+      "rows.jsonl": "5c66ed8b27cfc236d52176f627d0cc92ef1628e8d8ea84a67dee771ac821a239",
+      "rejected.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "data": "8a087883041ff0b420d70519f93238ede3b1b763b834f2ca724f1885d26abd25"
+    },
+    "fresh": {
+      "pins.json": "d691f211f935ffeb42f5365a51659bd1472b4d1b3d331abb703ee8d5f3b7c356",
+      "geth.py": "027be5548df791cb271dc94b6c5b16fffdd685742c768ba364a8f53933b8aaaa",
+      "eth.py": "b8ebbc59a8657f1d450340da73ccbd4866a1ea7afb56d21b5f877dfba76c1878",
+      "pinned.py": "4eb038cc5de0ccfda2a17ea19d19069627e5f6db8060fd93522485fad4e21b6d",
+      "audit.py": "642bd1ae528922d934ad74e4e5c319c5dd5ffe0cbf341ec6a26e12dc348b8f59",
+      "panel.py": "1120fc65a3a87ee46c7b1edcff224b2af978e8c66aa0bdc0a8b5355cae494fe4",
+      "rows.jsonl": "374337edb2d1fd9818ed359c37456e8526246aa54e846f14111e55b286e23d79",
+      "rejected.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "data": "37abbe18f4173a215e36a39cecfedf6493ea8bab8704121bd8414d8d2dbc44bc"
+    }
+  },
+  "training": {
+    "prior": "751bb74f0b0b937715c7ee759e7253adf97ae7c8bf6e6127c1b1ab436ae504e0",
+    "prior-26599502-26599601": "c8cb7dcc6bd5a9a93608b5fc90bd1365a17290d93abd5d20dc89d5579e42c37d"
+  }
+}

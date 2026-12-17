@@ -2,6 +2,8 @@
 
 On an M3 Max the [opt-in adapters](../../evmc/stateful/witness/README.md) beat each host’s default EVM on both witness workloads. Including warmup, the smaller gains were 3.22% in Geth and 2.14% in ethrex. Both clients loaded the same library. The ordinary adapters still have their previous behavior.
 
+The [Linux follow-up](../epyc-witness-20261217/README.md) separates Geth’s default hashing from the matched hash control used here. It also replaces the 57-transaction warmup, which overlapped one historical training set. The scored inputs were disjoint from both training sets.
+
 These are stateless witness validations on one machine. The two hosts time different work. Compare engines within a host. A full-node ranking requires a separate test covering state access, import, fork choice and persistence.
 
 ## Results
