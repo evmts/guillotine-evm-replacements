@@ -5,6 +5,9 @@ Guillotine revision. It is a build input for clients loading the stateful
 library. Building it does not switch any running node. The separate managed
 Nethermind integration and Guillotine-native ZEVM have their own entry points.
 
+The [opt-in witness build](witness/README.md) lets Geth and ethrex share
+verified contract code with one engine during a single block replay.
+
 The control and reuse variants use the same stateful writeback, adaptive execution, fusion,
 Keccak opcode cache, limits and counters. The control computes a fresh Keccak
 digest per hosted frame. The default variant reuses a digest only after checking

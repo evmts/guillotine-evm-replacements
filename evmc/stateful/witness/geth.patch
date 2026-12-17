@@ -1,0 +1,84 @@
+--- a/core/stateless/database.go
++++ b/core/stateless/database.go
+@@ -36 +36,5 @@
+-func (w *Witness) MakeHashDB() ethdb.Database {
++func (w *Witness) MakeHashDB() ethdb.Database { return w.MakeHashDBWithCodeHasher(nil) }
++
++// MakeHashDBWithCodeHasher lets the witness benchmark hash each code blob
++// during construction. Headers and trie nodes always use the native hasher.
++func (w *Witness) MakeHashDBWithCodeHasher(h func([]byte, []byte)) ethdb.Database {
+@@ -50,3 +54,7 @@
+-		hasher.Reset()
+-		hasher.Write(blob)
+-		hasher.Read(hash)
++		if h != nil {
++			h(blob, hash)
++		} else {
++			hasher.Reset()
++			hasher.Write(blob)
++			hasher.Read(hash)
++		}
+--- a/cmd/guillotine-witness/main.go
++++ b/cmd/guillotine-witness/main.go
+@@ -4,0 +5,5 @@
++/*
++#cgo linux LDFLAGS: -ldl -pthread
++#include "witness_code.h"
++*/
++import "C"
+@@ -10,0 +16 @@
++	"runtime"
+@@ -11,0 +18 @@
++	"unsafe"
+@@ -24,0 +32 @@
++	"github.com/ethereum/go-ethereum/crypto"
+@@ -97,0 +106,5 @@
++	Create   int64
++	Done     int64
++	Whole    int64
++	Count    int
++	Checks   [5]uint64
+@@ -114 +127,42 @@
+-	mem := w.MakeHashDB()
++	runtime.LockOSThread()
++	defer runtime.UnlockOSThread()
++	before := time.Now()
++	mode := int(C.witness_code_begin())
++	if mode < 0 {
++		return errors.New("could not start witness code provider")
++	}
++	var buildTime int64
++	defer func() {
++		ending := time.Now()
++		var counts [5]uint64
++		if C.witness_code_end((*C.uint64_t)(unsafe.Pointer(&counts[0]))) != 1 || (mode > 0 && mode <= 3 && counts[0] != uint64(len(w.Codes))) {
++			panic("witness code accounting mismatch")
++		}
++		if elapsed != nil {
++			elapsed.Create = buildTime
++			elapsed.Count = len(w.Codes)
++			elapsed.Checks = counts
++			elapsed.Done = time.Since(ending).Nanoseconds()
++			elapsed.Whole = time.Since(before).Nanoseconds()
++		}
++	}()
++	if mode > 3 {
++		return errors.New("Geth witness codes require share, verify, hash or off")
++	}
++	var h func([]byte, []byte)
++	recheck := mode == 2 || os.Getenv("GUILLOTINE_WITNESS_RECHECK") == "1"
++	if mode != 0 {
++		h = func(data, dst []byte) {
++			if len(dst) != 32 {
++				panic("digest length")
++			}
++			if int(C.witness_code_hash((*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)), (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(dst))))) != mode {
++				panic("witness hashing failed")
++			}
++			if recheck && string(crypto.Keccak256(data)) != string(dst) {
++				panic("code digest mismatch")
++			}
++		}
++	}
++	mem := w.MakeHashDBWithCodeHasher(h)
++	buildTime = time.Since(before).Nanoseconds()

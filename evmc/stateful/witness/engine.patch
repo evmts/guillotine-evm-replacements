@@ -1,0 +1,110 @@
+--- a/src/evmc_c_api.zig
++++ b/src/evmc_c_api.zig
+@@ -279,7 +279,92 @@
+ }
+ const CodeDigests = @import("evmc_digest.zig");
+
++const CodeScope = @import("evmc_code_scope.zig");
++const OwnedScope = @import("evmc_owned_scope.zig");
++threadlocal var owned_scope: ?*OwnedScope = null;
++threadlocal var witness_scope: ?*CodeScope = null;
++threadlocal var witness_mode: c_int = 0;
++threadlocal var witness_counts: [5]u64 = @splat(0);
++
++// Versioned benchmark extension. Calls are synchronous on one OS thread.
++// Only the owned extension can retain immutable code through block end.
++pub export fn guillotine_evmc_witness_begin_v1(mode: c_int) callconv(.c) c_int {
++    if (witness_mode != 0 or mode < 1 or mode > 5) return 0;
++    if (mode >= 4) {
++        const book = c_alloc.create(OwnedScope) catch return 0;
++        book.reset();
++        owned_scope = book;
++    } else if (mode != 3) {
++        const book = c_alloc.create(CodeScope) catch return 0;
++        book.reset();
++        witness_scope = book;
++    }
++    witness_counts = @splat(0);
++    witness_mode = mode;
++    return 1;
++}
++
++pub export fn guillotine_evmc_witness_end_v1(out: ?*[5]u64) callconv(.c) c_int {
++    if (witness_mode <= 0) return 0;
++    witness_mode = -1;
++    if (owned_scope) |book| {
++        owned_scope = null;
++        book.deinit();
++        c_alloc.destroy(book);
++    }
++    if (witness_scope) |table| c_alloc.destroy(table);
++    witness_scope = null;
++    witness_mode = 0;
++    if (out) |dest| dest.* = witness_counts;
++    return 1;
++}
++
++pub export fn guillotine_evmc_witness_hash_v1(ptr: ?[*]const u8, len: usize, out: ?*[32]u8) callconv(.c) c_int {
++    if (witness_mode < 1 or witness_mode > 3 or (ptr == null and len != 0)) return 0;
++    const dest = out orelse return 0;
++    const code: []const u8 = if (ptr) |p| p[0..len] else &.{};
++    dest.* = if (witness_scope) |table| table.prepare(code, directDigest) else directDigest(code);
++    witness_counts[0] += 1;
++    return 1;
++}
++
++// Only the immutable Bytes adapter may use this extension. A return value
++// of 2 transfers one strong reference, 1 computes the digest without a
++// transfer, and 0 rejects the call. Never accept a caller-supplied digest.
++pub export fn guillotine_evmc_witness_owned_v1(
++    ptr: ?[*]const u8,
++    len: usize,
++    out: ?*[32]u8,
++    owner: ?*anyopaque,
++    release: ?OwnedScope.Release,
++) callconv(.c) c_int {
++    const book = owned_scope orelse return 0;
++    if ((ptr == null and len != 0) or owner == null or release == null) return 0;
++    const dest = out orelse return 0;
++    const code: []const u8 = if (ptr) |p| p[0..len] else &.{};
++    dest.* = directDigest(code);
++    witness_counts[0] += 1;
++    return if (book.retain(code, dest.*, owner.?, release.?)) 2 else 1;
++}
++
++fn lookupScope(code: []const u8) ?[32]u8 {
++    const hit = if (owned_scope) |book| book.find(code) else if (witness_scope) |table| table.find(code) else return null;
++    witness_counts[3] += 1;
++    const key = hit orelse {
++        witness_counts[2] += 1;
++        return null;
++    };
++    witness_counts[1] += 1;
++    witness_counts[4] += code.len;
++    if ((witness_mode == 2 or witness_mode == 5) and !std.mem.eql(u8, &key, &directDigest(code))) @panic("verified code disagrees");
++    return key;
++}
++
+ fn fullDigest(code: []const u8) [32]u8 {
++    return lookupScope(code) orelse directDigest(code);
++}
++
++fn directDigest(code: []const u8) [32]u8 {
+     var out: [32]u8 = undefined;
+     @import("crypto").keccak_fast.keccak256Bytes(code, &out);
+     return out;
+@@ -896,11 +981,11 @@
+                 code_hash = hr.code_hash.bytes;
+             }
+         } else {
+-            code_hash = if (reusable)
+-                inst.cache.?.digests.resolve(code_slice, fullDigest)
++            code_hash = lookupScope(code_slice) orelse if (reusable)
++                inst.cache.?.digests.resolve(code_slice, directDigest)
+             else
+-                fullDigest(code_slice);
++                directDigest(code_slice);
+         }
+     }
+
+     // STOP has zero gas cost and cannot read calldata or modify host state.

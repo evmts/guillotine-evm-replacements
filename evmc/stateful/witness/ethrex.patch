@@ -1,0 +1,72 @@
+--- a/crates/common/types/block_execution_witness.rs
++++ b/crates/common/types/block_execution_witness.rs
+@@ -699,7 +699,8 @@
+             .codes
+             .into_iter()
+             .map(|code| {
+-                let code = Code::from_bytecode(code.into(), crypto);
++                let bytes: Bytes = code.into();
++                let code = witness_code(bytes, crypto);
+                 (code.hash, code)
+             })
+             .collect();
+@@ -1703,3 +1704,59 @@
+         assert!(parsed.keys.is_empty());
+     }
+ }
++
++// Native witness benchmark only. Never use a borrowed pointer as a durable
++// identity. Each accepted transfer gives the engine its own immutable Bytes.
++fn witness_code(bytes: Bytes, crypto: &dyn Crypto) -> Code {
++    use std::ffi::c_void;
++    unsafe extern "C" {
++        fn witness_code_mode() -> i32;
++        fn witness_code_hash(ptr: *const u8, n: usize, digest: *mut u8) -> i32;
++        fn witness_code_owned(
++            ptr: *const u8,
++            n: usize,
++            digest: *mut u8,
++            owner: *mut c_void,
++            release: extern "C" fn(*mut c_void),
++        ) -> i32;
++    }
++
++    extern "C" fn release(owner: *mut c_void) {
++        // SAFETY: Every owner is created by Box::into_raw below and returned
++        // once, either locally on refusal or by the engine on scope teardown.
++        unsafe { drop(Box::from_raw(owner.cast::<Bytes>())) }
++    }
++
++    // SAFETY: The benchmark bridge reads only the current thread's mode.
++    let mode = unsafe { witness_code_mode() };
++    if mode == 0 {
++        return Code::from_bytecode(bytes, crypto);
++    }
++    // Build the padded execution allocation once. No one can observe this
++    // private Code until its digest is installed. Never hash the STOP padding.
++    let mut code = Code::from_bytecode_unchecked(bytes, H256::zero());
++    let bytes = code.code();
++    let mut digest = [0u8; 32];
++    if mode == 4 || mode == 5 {
++        let retained = Box::new(code.code_bytes());
++        let ptr = retained.as_ptr();
++        let owner = Box::into_raw(retained).cast::<c_void>();
++        // SAFETY: The pointer comes from the retained Bytes itself. Only a
++        // strong immutable reference crosses the call. The output is synchronous.
++        let status =
++            unsafe { witness_code_owned(ptr, bytes.len(), digest.as_mut_ptr(), owner, release) };
++        if status != 2 {
++            release(owner);
++            assert_eq!(status, 1, "witness owner rejected");
++        }
++    } else {
++        // SAFETY: The driver reads the input and fills the digest synchronously.
++        let result = unsafe { witness_code_hash(bytes.as_ptr(), bytes.len(), digest.as_mut_ptr()) };
++        assert_eq!(result, mode, "witness code hashing failed");
++    }
++    if mode == 2 || mode == 5 {
++        assert_eq!(digest, crypto.keccak256(bytes));
++    }
++    code.hash = H256(digest);
++    code
++}
