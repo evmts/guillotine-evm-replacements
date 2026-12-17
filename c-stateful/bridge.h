@@ -2,7 +2,9 @@
 static int wb_control;
 static guillotine_bind_v1 wb_bind;
 static __typeof__(&guillotine_evmc_writeback_stats_v1) wb_read;
+#ifndef STATE_TIMED
 static _Thread_local uint64_t wb_loads, wb_applies, wb_records;
+#endif
 
 static int wb_load(void *ctx, const uint8_t *a, const uint8_t *k, uint8_t *original, uint8_t *current) {
     H *h = ctx;

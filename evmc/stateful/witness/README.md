@@ -52,14 +52,20 @@ bash check.sh "$lib" "$OUT/standalone/hash.dylib"
 (
   cd "$OUT/ethrex"
   CARGO_PROFILE_RELEASE_DEBUG=0 cargo rustc --features ethrex-vm/c-kzg,ethrex-crypto/blst \
-    --release --locked -p ethrex-guest-program --example witness -- \
+    --release --locked --target-dir "$OUT/target-adapter" -p ethrex-guest-program --example witness -- \
     -C "link-arg=$PWD/bridge.o" -C "link-arg=$PWD/witness_code.o"
 )
 ```
 
-The Rust patch targets only this native example. Both object files must be linked. Use an unmodified stock ethrex tree for its baseline. The hash-only provider lets stock Geth measure the same code hashing without loading a replacement VM.
+The Rust patch targets only this native example. Both object files must be linked.
+
+Build the baseline from an unmodified stock ethrex tree with a separate `--target-dir "$OUT/target-stock"`. These trees have identical package names and versions. Sharing a target directory can reuse the stock common and VM crates in the adapter, even when Cargo relinks the witness example. During qualification, require the prepared code count to equal the number of witness code entries and confirm that Guillotine accounted for every expected frame.
+
+The hash-only provider lets stock Geth measure the same code hashing without loading a replacement VM.
 
 ## Qualify before measuring
+
+Freeze the signed transactions for training, warmup and scoring separately. Check all three sets for pairwise overlap, including the warmup even when it is outside the scoring timer. Keep warmup and scored block order identical across arms.
 
 Set both GUILLOTINE_EVMC and GUILLOTINE_EVMC_LIB to the same absolute library path. Use BENCH_MODE=guillotine for replacement runs, JIT=1, BENCH_JIT=1, FUSION=1, GUILLOTINE_OSAKA_ONLY=1 and GOMAXPROCS=2. For Geth supply a fresh zeroed 96-byte COVERAGE file per process, then run the driver with `--timed` and alternating payload JSON and witness RLP paths. Use GUILLOTINE_WITNESS_RECHECK=1 in qualification only. For ethrex run the example with decimal heights in a directory containing matching .block and .rlp files and stock/cmd/ethrex/networks/mainnet/genesis.json.
 
