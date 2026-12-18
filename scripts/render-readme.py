@@ -446,6 +446,8 @@ def render():
     lines.extend(["", *sequence_results(ROOT / SEQUENCE_RESULTS)])
     linux_witness = runpy.run_path(str(ROOT / "scripts/linux_witness.py"))
     lines.extend(["", *linux_witness["render"](ROOT)])
+    apple_witness = runpy.run_path(str(ROOT / "scripts/apple_witness.py"))
+    lines.extend(["", *apple_witness["render"](ROOT)])
     shared_witness = runpy.run_path(str(ROOT / "scripts/owned_witness.py"))
     lines.extend(["", *shared_witness["render"](ROOT)])
     code_reuse = runpy.run_path(str(ROOT / "scripts/witness_code.py"))

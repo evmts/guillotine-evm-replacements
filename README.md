@@ -70,6 +70,18 @@ On the EPYC 7443P, Guillotine lost to ethrex on 815 transactions. Geth was incon
 
 [Preparing interpreter blocks later in Geth and ethrex](results/epyc-admission-20261217/README.md)
 
+## Common engine on Apple M3 Max with a separate warmup
+
+The ten-block comparison uses each client's own default. The second Geth control changes only witness-code hashing. Negative changes mean less elapsed time. The 33 warmup and 1,579 scored transactions were disjoint from both training sets. Block 26,608,601 consumed over 80% of each default's validation time. The small ethrex advantage disappeared on process wall time. These development blocks have appeared in earlier studies.
+
+| Reference | Transactions | Control ms | Guillotine ms | Change (95% interval) | Wins | Including warmup | Process wall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Geth | 1,579 | 2711.51 | 2661.72 | -1.89% (-2.16 to -1.77%) | 12/12 | -1.77% | -1.71% |
+| Geth, same hashing | 1,579 | 2690.31 | 2661.72 | -1.12% (-1.29 to -0.70%) | 12/12 | -1.02% | -0.88% |
+| ethrex | 1,579 | 2737.61 | 2723.68 | -0.33% (-0.75 to -0.07%) | 9/12 | -0.22% | +0.12% |
+
+[Workload sensitivity, timing boundaries and raw observations](results/m3-witness-20261217/README.md)
+
 ## Shared witness engine on M3 Max
 
 Geth used the default EVM with the same Keccak provider as Guillotine. ethrex used its default implementation. Negative changes mean less time. The 57-transaction warmup overlaps an earlier training window. Scored transactions are separate.

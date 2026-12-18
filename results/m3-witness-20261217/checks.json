@@ -1,0 +1,12 @@
+{
+  "files": {
+    "inputs.json": "3fbbd5eb5706664f3bd3b4f5a95b9761f63564d57e1799c7ceda04734cbb1515",
+    "native.json": "72ef9c8fddfecae838e4f8241d1572f7c1b30e79162996cff232ec6e21a79397",
+    "plan.md": "85d173e568dd6a858b0be4e749b4cf526f3e6ce0f2a93badc87f083111a82fef",
+    "rechecks.jsonl": "c706b7d43c559820e3c2493e68e9d6b45872292f321040a567f27ee8658aa55f",
+    "repeat.jsonl": "30331a9dc447faaf1dd06f145f85de9e850180055e853d3966aa7906004a91ee",
+    "samples.jsonl": "36aafbe3503fb8a6d94eccaf1facadc0136c27c604e4b99e4462f331dd834eb5"
+  },
+  "qualification": "bfd52977cdb1d124de320d61b026bef0ef4d8690b11dae3430dad0a7a29edd04",
+  "runner": "77bced3bc6bfeff03d5d2aeb80cabcda3b0f6e29fda820aa8c133bfd3def5801"
+}
