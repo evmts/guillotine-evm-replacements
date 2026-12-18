@@ -1,7 +1,7 @@
 # EthereumJS
 
 The example injects an EVM into `createVM({ evm })` using the public VM option
-in EthereumJS 10.1.3. It replaces `runInterpreter` for two allowlisted Osaka
+in EthereumJS 10.2.0. It replaces `runInterpreter` for two allowlisted Osaka
 bytecode fixtures. EthereumJS keeps the message envelope, state manager, and
 journal. Guillotine runs the bytecode on a persistent native handle through
 the maintained TypeScript SDK and Bun FFI. [EthereumJS upstream](https://github.com/ethereumjs/ethereumjs-monorepo)
