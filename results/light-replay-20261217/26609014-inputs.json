@@ -1,0 +1,73 @@
+{
+  "binaries": {
+    "adapter157": "069882797ca9d58a1f663cc722eb93f7fff205f2a8fa9f31cdaf114c2f2314d9",
+    "common156.dylib": "6c726cc4ab423145d5faacc79d992837276c0630761f05015d0a20ecc4bb99d4",
+    "driver157": "9b638d519c3001c0e123dc66e8bdeee7c83f4d07afdd8f72c9e2bcb15ec6e60f",
+    "hash156.dylib": "e3b13453eaa207cac4a1e40ab4adfeadd6f3a8c9f98fdc12fa91d2c9b4bb018a",
+    "stock-probe": "6135f8be74b3cf9e1996d7d0f257e59330b985bf420746f95fc57107b0a8ba06",
+    "stock/cmd/ethrex/networks/mainnet/genesis.json": "33370fd7318f367917b4797ca82202d8ad275f8a24b7084819c1a8bb78c57249"
+  },
+  "codes": {
+    "26599886": 12,
+    "26609014": 54
+  },
+  "native": {
+    "26609014": 0
+  },
+  "ref": {
+    "26599886": {
+      "frames": [
+        21,
+        11,
+        0,
+        0,
+        4,
+        0
+      ],
+      "gasUsed": 1464574,
+      "hash": "0x43d6b98098bdc354f88ce6e28296e0844f993cb1431dbc415220a16683b07037",
+      "number": 26599886,
+      "receiptsRoot": "0x930b01413fb027675ae98255d43488441672a20fca53402d33edaced28c8952b",
+      "sha256": {
+        "block": "82db1f2be1e33e61478d2d061b7c2beeff8b592742410e0a31527bfc44a459e8",
+        "json": "73726be6a29f25aa061a75ffb5f6f6bc782beaf485380bdfc630a7bc79cbad95",
+        "rlp": "b1ce54353691e4127fcbf1e1676f1f8f43686cebc8cefe6410bcea621ea31d5d"
+      },
+      "stateRoot": "0x586fe07e53c8924471d106e5f9e6b1d380d55d56e2f90196a8b488c4df90622d",
+      "transactions": 33
+    },
+    "26609014": {
+      "frames": [
+        23,
+        195,
+        0,
+        0,
+        4,
+        0
+      ],
+      "gasUsed": 2941406,
+      "hash": "0xee10dbad14407aa3447beb159e913661fa319dfe830e34a4762e0cb3c51bf852",
+      "number": 26609014,
+      "receiptsRoot": "0x8fc087accd2b2913aa539509e6fc98750d079cb6b6961ec210990fea21236e16",
+      "sha256": {
+        "block": "25ed7ac58e082a65e83d0e8063e5fe54296271a372d4f8d3521692583d7bcdb7",
+        "json": "90f5270fde2ef68358492ced2a90bf09482e328840599235403d5a8b4f886940",
+        "rlp": "2885ee5856261cf87f582055048d0194290dcff74783e0cca10673b1d84ccb1c"
+      },
+      "stateRoot": "0x24cedcfc7de1b168ce7600e18d2878a27cf81e03a861bec08a235bdc985e0aec",
+      "transactions": 51
+    }
+  },
+  "training": {
+    "prior": {
+      "count": 28458,
+      "overlap": 0,
+      "sha256": "751bb74f0b0b937715c7ee759e7253adf97ae7c8bf6e6127c1b1ab436ae504e0"
+    },
+    "prior-26599502-26599601": {
+      "count": 29481,
+      "overlap": 0,
+      "sha256": "c8cb7dcc6bd5a9a93608b5fc90bd1365a17290d93abd5d20dc89d5579e42c37d"
+    }
+  }
+}

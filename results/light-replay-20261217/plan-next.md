@@ -1,0 +1,1 @@
+Process each height as its own complete diagnostic. Seed each fixed schedule with 242521 plus the block number. Use the Apple M3 Max for both primary measurements. The M5 has concurrent unrelated work. No timing data from preflight, collection or incomplete runs is used. Keep the CPU and disk limits unchanged.

@@ -70,6 +70,21 @@ On the EPYC 7443P, Guillotine lost to ethrex on 815 transactions. Geth was incon
 
 [Preparing interpreter blocks later in Geth and ethrex](results/epyc-admission-20261217/README.md)
 
+### Two light blocks on Apple silicon
+
+Each process validates one new mainnet block after the same 33-transaction warmup. These blocks make no point verification calls. Negative means less time for Guillotine.
+
+#### M3 Max
+
+| Height | Client | Control | Base ms | Guillotine ms | Change (95% interval) | Wins | With warmup | Wall |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 26,608,745 | Geth | Original | 11.975 | 11.613 | -2.50% (-3.99 to -1.26%) | 19/24 | +15.44% | +9.58% |
+| 26,608,745 | ethrex | Original | 5.928 | 5.976 | +1.22% (-0.79 to +2.16%) | 9/24 | +35.01% | +12.00% |
+| 26,609,014 | Geth | Original | 14.848 | 14.055 | -6.85% (-9.41 to -4.94%) | 22/24 | +8.34% | +3.59% |
+| 26,609,014 | ethrex | Original | 7.309 | 7.290 | +0.12% (-0.37 to +1.12%) | 12/24 | +29.17% | +11.72% |
+
+[Selection, additional controls and raw launches](results/light-replay-20261217/README.md)
+
 ### Geth and ethrex with the same point verifier
 
 Both EVMs use the same standalone Voltaire verifier. These ten-block mainnet witness replays include one cold proof. The change includes Guillotine’s code sharing. Negative values mean less time. Each process has a separate 33-transaction warmup.
