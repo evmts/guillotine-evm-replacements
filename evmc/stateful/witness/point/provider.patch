@@ -1,0 +1,54 @@
+--- a/crates/common/crypto/provider.rs
++++ b/crates/common/crypto/provider.rs
+@@ -454,16 +454,35 @@
+-        let c_kzg_settings = c_kzg::ethereum_kzg_settings(crate::kzg::KZG_PRECOMPUTE);
+-        c_kzg_settings
+-            .verify_kzg_proof(
+-                &(*commitment).into(),
+-                &(*z).into(),
+-                &(*y).into(),
+-                &(*proof).into(),
+-            )
+-            .map_err(|e| CryptoError::Other(e.to_string()))
+-            .and_then(|valid| {
+-                if valid {
+-                    Ok(())
+-                } else {
+-                    Err(CryptoError::VerificationFailed)
+-                }
+-            })
++        unsafe extern "C" {
++            fn witness_point_query(c: *const u8, z: *const u8, y: *const u8, proof: *const u8) -> i32;
++            fn witness_point_record(request: i32, valid: i32);
++        }
++        // SAFETY: the caller supplies fixed-width immutable arrays and the
++        // synchronous verifier retains no pointers beyond this call.
++        let request = unsafe {
++            witness_point_query(commitment.as_ptr(), z.as_ptr(), y.as_ptr(), proof.as_ptr())
++        };
++        let result = match request {
++            0 => Err(CryptoError::VerificationFailed),
++            1 => Ok(()),
++            -1 | 2 | 3 => {
++                let c_kzg_settings = c_kzg::ethereum_kzg_settings(crate::kzg::KZG_PRECOMPUTE);
++                c_kzg_settings
++                    .verify_kzg_proof(
++                        &(*commitment).into(),
++                        &(*z).into(),
++                        &(*y).into(),
++                        &(*proof).into(),
++                    )
++                    .map_err(|e| CryptoError::Other(e.to_string()))
++                    .and_then(|valid| {
++                        if valid {
++                            Ok(())
++                        } else {
++                            Err(CryptoError::VerificationFailed)
++                        }
++                    })
++            }
++            _ => panic!("invalid point verifier result"),
++        };
++        // SAFETY: this only passes the query tag and a Boolean result by value.
++        unsafe { witness_point_record(request, i32::from(result.is_ok())) };
++        result

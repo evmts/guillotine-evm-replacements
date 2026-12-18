@@ -1,0 +1,9 @@
+--- a/core/vm/contracts.go
++++ b/core/vm/contracts.go
+@@ -1595 +1595 @@
+-	if err := kzg4844.VerifyProof(commitment, point, claim, proof); err != nil {
++	if err := witnessVerifyPoint(commitment, point, claim, proof); err != nil {
+--- a/cmd/guillotine-witness/main.go
++++ b/cmd/guillotine-witness/main.go
+@@ -246,0 +247 @@
++	defer vm.WitnessPointReport()

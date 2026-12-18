@@ -1,0 +1,12 @@
+--- a/crates/guest-program/examples/witness.rs
++++ b/crates/guest-program/examples/witness.rs
+@@ -6,0 +7,9 @@
++    run_witnesses();
++    unsafe extern "C" {
++        fn witness_point_report();
++    }
++    // SAFETY: report takes no arguments and all client calls have returned.
++    unsafe { witness_point_report() };
++}
++
++fn run_witnesses() {

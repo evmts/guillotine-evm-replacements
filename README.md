@@ -70,6 +70,19 @@ On the EPYC 7443P, Guillotine lost to ethrex on 815 transactions. Geth was incon
 
 [Preparing interpreter blocks later in Geth and ethrex](results/epyc-admission-20261217/README.md)
 
+### Geth and ethrex with the same point verifier
+
+Both EVMs use the same standalone Voltaire verifier. These ten-block mainnet witness replays include one cold proof. The change includes Guillotine’s code sharing. Negative values mean less time. Each process has a separate 33-transaction warmup.
+
+| Host | Client | Default VM ms | Guillotine ms | Change (95% interval) | Wins | Process wall |
+|---|---|---:|---:|---:|---:|---:|
+| Apple M5 | Geth | 328.07 | 299.87 | -8.66% (-9.69 to -8.17%) | 10/10 | -6.49% |
+| Apple M5 | ethrex | 175.54 | 165.98 | -5.13% (-7.13 to -4.17%) | 10/10 | -2.29% |
+| Apple M3 Max | Geth | 552.38 | 506.12 | -8.47% (-8.99 to -7.78%) | 10/10 | -6.79% |
+| Apple M3 Max | ethrex | 311.93 | 292.00 | -6.60% (-7.78 to -5.38%) | 10/10 | -2.59% |
+
+[Original defaults, verifier effects and raw observations](results/point-evaluation-20261217/README.md)
+
 ### Current witness adapter and client defaults
 
 Ten mainnet blocks after a separate 33-transaction warmup. Both clients use the same bca6022b adapter. Validation includes first use of KZG. Changes are medians of 12 paired elapsed-time differences. Negative means faster.

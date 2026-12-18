@@ -1,0 +1,8 @@
+98e98fb92ef86d36fbb4996e3eec9273105aa2b84750f5fa8a17f036f6e26675  ../apple_witness.py
+77bced3bc6bfeff03d5d2aeb80cabcda3b0f6e29fda820aa8c133bfd3def5801  ../apple_replay.py
+4a341d3ed8f856ae886a1858293c2f9674d1366d106035d4cfa8460fed2d9c5f  ../linux_witness.py
+4f71fa3ec4cddcfba3a75590a07953772850de1fc3f0cf73a2097bf47048e356  ../owned_witness.py
+bd436d32753825a950cac1aa2f139ae27ec8745b44d2981020d1ab402f97ac31  ../geth_witness.py
+6a4adf622c344fffebfac19afaebf1d4fa439376f710a7f37f3eb35162aa010a  ../point_replay.py
+3fbbd5eb5706664f3bd3b4f5a95b9761f63564d57e1799c7ceda04734cbb1515  inputs.json
+9d5b5e166edf383a215c20dab9b4b20ebf15e2b3ea3e09c6e5f84be35e31338a  point-builds.json

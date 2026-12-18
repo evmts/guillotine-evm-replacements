@@ -446,6 +446,8 @@ def render():
     lines.extend(["", *sequence_results(ROOT / SEQUENCE_RESULTS)])
     linux_witness = runpy.run_path(str(ROOT / "scripts/linux_witness.py"))
     lines.extend(["", *linux_witness["render"](ROOT)])
+    point_report = runpy.run_path(str(ROOT / "scripts/point_report.py"))
+    lines.extend(["", *point_report["render"](ROOT)])
     engine_report = runpy.run_path(str(ROOT / "scripts/engine_report.py"))
     lines.extend(["", *engine_report["render"](ROOT)])
     apple_witness = runpy.run_path(str(ROOT / "scripts/apple_witness.py"))
