@@ -16,7 +16,7 @@ require = RUN["require"]
 PAIRS = RUN["PAIRS"]
 WARM = str(RUN["WARM"])
 WINDOW = "cf8d81440b661edd566fa6b610bc36b8c0f3fa53b255796c65edd772d84d6e4c"
-HOSTS = {"m3": "M3 Max"}
+HOSTS = {"m3": "M3 Max", "m5": "M5"}
 CLIENTS = {"geth": "Geth", "ethrex": "ethrex"}
 
 

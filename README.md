@@ -83,6 +83,15 @@ Each process validates one new mainnet block after the same 33-transaction warmu
 | 26,609,014 | Geth | Original | 14.848 | 14.055 | -6.85% (-9.41 to -4.94%) | 22/24 | +8.34% | +3.59% |
 | 26,609,014 | ethrex | Original | 7.309 | 7.290 | +0.12% (-0.37 to +1.12%) | 12/24 | +29.17% | +11.72% |
 
+#### M5
+
+| Height | Client | Control | Base ms | Guillotine ms | Change (95% interval) | Wins | With warmup | Wall |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 26,608,745 | Geth | Original | 9.058 | 8.975 | -1.82% (-3.51 to +3.08%) | 13/24 | +10.03% | +5.50% |
+| 26,608,745 | ethrex | Original | 4.666 | 4.163 | -3.05% (-9.68 to +2.67%) | 14/24 | +19.62% | +7.27% |
+| 26,609,014 | Geth | Original | 12.776 | 11.266 | -6.49% (-13.60 to -4.02%) | 20/24 | +3.24% | +4.21% |
+| 26,609,014 | ethrex | Original | 5.975 | 6.077 | +0.65% (-4.57 to +13.97%) | 12/24 | +24.47% | +13.48% |
+
 [Selection, additional controls and raw launches](results/light-replay-20261217/README.md)
 
 ### Geth and ethrex with the same point verifier
