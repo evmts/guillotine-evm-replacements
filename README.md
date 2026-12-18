@@ -70,6 +70,17 @@ On the EPYC 7443P, Guillotine lost to ethrex on 815 transactions. Geth was incon
 
 [Preparing interpreter blocks later in Geth and ethrex](results/epyc-admission-20261217/README.md)
 
+### Current witness adapter and client defaults
+
+Ten mainnet blocks after a separate 33-transaction warmup. Both clients use the same bca6022b adapter. Validation includes first use of KZG. Changes are medians of 12 paired elapsed-time differences. Negative means faster.
+
+| Host | Client | Default ms | Current ms | Change (95% interval) | Wins | Process wall |
+|---|---|---:|---:|---:|---:|---:|
+| Apple M5 | Geth | 1514.80 | 1479.96 | -2.16% (-4.39 to -0.44%) | 9/12 | -1.71% |
+| Apple M5 | ethrex | 1472.70 | 1477.14 | +0.36% (-0.95 to +1.58%) | 5/12 | +0.77% |
+
+[Previous engine, order effects and raw observations](results/apple-engine-20261217/README.md)
+
 ## Common engine on Apple M3 Max with a separate warmup
 
 The ten-block comparison uses each client's own default. The second Geth control changes only witness-code hashing. Negative changes mean less elapsed time. The 33 warmup and 1,579 scored transactions were disjoint from both training sets. Block 26,608,601 consumed over 80% of each default's validation time. The small ethrex advantage disappeared on process wall time. These development blocks have appeared in earlier studies.
