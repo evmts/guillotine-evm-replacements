@@ -23,6 +23,8 @@ The [optional ethrex experiment](deferred/README.md) delays construction of each
 
 The [dispatch experiment](admission/README.md) uses a single VM binary to compare two interpreter preparation policies in Geth and ethrex.
 
+The [December 17 engine adapter](current/README.md) runs the same drivers with Guillotine bca6022b. The commands below continue to export the historical engine.
+
 ## Build and check
 
 From this directory, provide upstream checkouts in VM, GETH and ETHREX and use a new absolute directory OUT. Each preparation command calls the corresponding pinned benchmark exporter. The upstream trees remain untouched. The commands below target the measured arm64 macOS configuration with Zig 0.17.1, Go 1.27.4 and Rust 1.100.0.

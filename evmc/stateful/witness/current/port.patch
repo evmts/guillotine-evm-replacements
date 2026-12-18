@@ -1,0 +1,1129 @@
+--- a/build.zig
++++ b/build.zig
+@@ -210 +210 @@
+-        .root_source_file = b.path("src/evmc_c_api.zig"),
++        .root_source_file = b.path("src/witness_api.zig"),
+--- a/src/evm.zig
++++ b/src/evm.zig
+@@ -30 +29,0 @@
+-const memory_mod = @import("memory/memory.zig");
+@@ -51,0 +51 @@
++const memory_mod = @import("memory/memory.zig");
+@@ -398,0 +399,4 @@
++        /// True when EIP-2929 warm/cold access lists are active for this hardfork.
++        const eip2929_active = config.eips.is_eip_active(2929);
++        /// True when `Db` exposes lazy EVMC transaction/block context loading.
++        const has_lazy_evmc_tx_context = @hasDecl(Db, "evmc_get_tx_context");
+@@ -598,3 +602,7 @@
+-        /// Compiled programs and counters of the native JIT (0 bytes unless `config.enable_jit`).
+-        jit_bridge: JitBridge = if (config.enable_jit) .{} else {},
+-        evmc_bridge: ?*JitBridge = null,
++        /// Compiled programs and counters of the native JIT (0 bytes unless owned by this EVM).
++        jit_bridge: if (config.enable_jit and !config.borrow_jit_bridge) JitBridge else void =
++            if (config.enable_jit and !config.borrow_jit_bridge) .{} else {},
++        /// Borrowed native JIT bridge when `config.borrow_jit_bridge` is enabled (null skips JIT).
++        borrowed_jit: if (config.enable_jit and config.borrow_jit_bridge) ?*JitBridge else void =
++            if (config.enable_jit and config.borrow_jit_bridge) null else {},
++        /// Lazy EVMC tx/block context hydration state (0 bytes for non-EVMC databases).
+@@ -603,0 +612,4 @@
++        evmc_tx_context_loaded: if (has_lazy_evmc_tx_context) bool else void =
++            if (has_lazy_evmc_tx_context) true else {},
++        evmc_tx_context_dirty: if (has_lazy_evmc_tx_context) bool else void =
++            if (has_lazy_evmc_tx_context) false else {},
+@@ -691,2 +703,2 @@
+-        /// Explicit REVERT refills `gas_left` spillover AND `state_gas_reservoir` (LIFO);
+-        /// exceptional halts burn execution gas and restore only `state_gas_reservoir`.
++        /// REVERT undoes both charges and provisional refunds against execution gas.
++        /// Exceptional halts burn execution gas. Both restore the exact state counters.
+@@ -700,3 +712,2 @@
+-            const reservoir_spent = ckpt.reservoir -| self.state_gas_reservoir;
+-            const spill_spent = self.state_gas_from_gas_left -| ckpt.from_gas_left;
+-            self.state_gas_reservoir +|= reservoir_spent;
++            const spill = self.state_gas_from_gas_left;
++            self.state_gas_reservoir = ckpt.reservoir;
+@@ -705 +716,5 @@
+-                child_gas_left.* +|= spill_spent;
++                if (spill >= ckpt.from_gas_left) {
++                    child_gas_left.* +|= spill - ckpt.from_gas_left;
++                } else {
++                    child_gas_left.* -|= ckpt.from_gas_left - spill;
++                }
+@@ -815,2 +830,2 @@
+-            self.jit_bridge = if (config.enable_jit) .{} else {};
+-            self.evmc_bridge = null;
++            self.jit_bridge = if (config.enable_jit and !config.borrow_jit_bridge) .{} else {};
++            self.borrowed_jit = if (config.enable_jit and config.borrow_jit_bridge) null else {};
+@@ -819,0 +835,2 @@
++            self.evmc_tx_context_loaded = if (has_lazy_evmc_tx_context) true else {};
++            self.evmc_tx_context_dirty = if (has_lazy_evmc_tx_context) false else {};
+@@ -1003 +1020,9 @@
+-            fn trim(self: *FrameStackPool) void {
++            inline fn trim(self: *FrameStackPool) void {
++                if (self.chunks.items.len == 0 and self.stacks.items.len == 0) {
++                    self.recent_peak = 0;
++                    return;
++                }
++                self.trimSlow();
++            }
++
++            noinline fn trimSlow(self: *FrameStackPool) void {
+@@ -1261 +1286 @@
+-            self.evmc_bridge = null;
++            if (comptime config.enable_jit and config.borrow_jit_bridge) self.borrowed_jit = null;
+@@ -1319 +1344 @@
+-            self.evmc_bridge = null;
++            if (comptime config.enable_jit and config.borrow_jit_bridge) self.borrowed_jit = null;
+@@ -1421 +1446 @@
+-            if (comptime config.enable_jit) self.jit_bridge.deinit();
++            if (comptime config.enable_jit and !config.borrow_jit_bridge) self.jit_bridge.deinit();
+@@ -1552,0 +1578,9 @@
++            self.resetForTxKeepingTouches();
++            if (comptime state_dump_enabled) {
++                if (!self.suppress_dump) self.resetTouched();
++            }
++        }
++
++        /// The serial transaction API accumulates diagnostic state until resetTouched.
++        /// Consensus touches, access warmth and transient storage still reset every time.
++        pub fn resetForTxKeepingTouches(self: *Self) void {
+@@ -1556 +1590,10 @@
+-            self.access_list.clearKeepingAddresses(self.keptWarmPrecompiles());
++            const kept_precompiles = self.keptWarmPrecompiles();
++            if (comptime fast_access_list) {
++                const al = &self.access_list;
++                const al_empty = kept_precompiles == 0 and self.warm_slots == null and
++                    al.inline_state.len == 0 and !al.inline_state.spilled and
++                    al.inline_state.slot_len == 0 and !al.inline_state.slot_spilled;
++                if (!al_empty) al.clearKeepingAddresses(kept_precompiles);
++            } else {
++                self.access_list.clearKeepingAddresses(kept_precompiles);
++            }
+@@ -1565 +1608 @@
+-            self.clearLogs();
++            if (self.logs.items.len != 0) self.clearLogs();
+@@ -1579,3 +1621,0 @@
+-            if (comptime state_dump_enabled) {
+-                if (!self.suppress_dump) self.resetTouched();
+-            }
+@@ -1582,0 +1623,138 @@
++        }
++
++        /// Fast per-message reset for pooled EVMC scratch instances whose database has
++        /// already been reset by the caller (`EvmcHostDb.reset(null, null)`).
++        pub inline fn resetForEvmcReuse(self: *Self) void {
++            self.tracer.assert(self.frame_stacks.in_use == 0, "resetForEvmcReuse: frame stacks still in use");
++            self.depth = 0;
++            self.clear_return_data();
++            self.gas_refund_counter = 0;
++            self.state_gas_reservoir = 0;
++            self.state_gas_from_gas_left = 0;
++            self.current_snapshot_id = 0;
++            self.tx_sender_nonce_incremented = false;
++            self.frame_tx = null;
++            self.host_failure = null;
++            if (self.call_arena.dirty) self.call_arena.resetRetainCapacity();
++            const al_dirty = if (comptime fast_access_list)
++                self.warm_slots != null or self.access_list.inline_state.len != 0 or
++                    self.access_list.inline_state.spilled or self.access_list.inline_state.slot_len != 0 or
++                    self.access_list.inline_state.slot_spilled
++            else
++                true;
++            const any_dirty = al_dirty or self.journal.entries.items.len != 0 or
++                self.journal.original_storage_dirty or self.journal.next_snapshot_id != 0 or
++                self.journal.original_storage.count() != 0 or self.logs.items.len != 0 or
++                self.created_contracts.count() != 0 or self.self_destruct.count() != 0 or
++                self.consensus_touched.items.len != 0 or self.frame_memory.buffers.items.len != 0 or
++                self.frame_stacks.chunks.items.len != 0 or self.frame_stacks.stacks.items.len != 0;
++            if (any_dirty) {
++                @branchHint(.cold);
++                self.resetForTx();
++            }
++        }
++
++        /// Update per-message block and transaction metadata on an already-reset EVM instance.
++        pub fn configureForMessage(
++            self: *Self,
++            block_info: BlockInfo,
++            context: TransactionContext,
++            gas_price: u256,
++            origin: primitives.Address,
++        ) void {
++            self.block_info = block_info;
++            self.context = context;
++            self.gas_price = gas_price;
++            self.origin = origin;
++            if (comptime has_lazy_evmc_tx_context) {
++                self.evmc_tx_context_loaded = true;
++                self.evmc_tx_context_dirty = true;
++            }
++            self.kzg_deinit_gen = if (comptime kzg_required) kzg_setup.deinitGeneration() else 0;
++            if (comptime config.enable_jit) {
++                self.skip_next_jit_lookup = false;
++                self.jit_child_gas = 0;
++                self.jit_child_ticks = 0;
++                self.jit_uncompiled_ancestors = 0;
++            }
++        }
++
++        /// Lightweight EVMC per-message setup. Defers `host.get_tx_context` until an
++        /// instruction actually observes a block or transaction environment field.
++        pub fn configureForEvmcMessage(
++            self: *Self,
++            gas_limit: u64,
++            sender: primitives.Address,
++            has_host: bool,
++        ) void {
++            comptime if (!has_lazy_evmc_tx_context) @compileError("configureForEvmcMessage requires evmc_get_tx_context");
++            if (has_host) {
++                self.evmc_tx_context_loaded = false;
++                self.context.gas_limit = gas_limit;
++                self.origin = sender;
++            } else {
++                if (self.evmc_tx_context_dirty) {
++                    @branchHint(.cold);
++                    self.block_info = BlockInfo.init();
++                    self.context = .{
++                        .gas_limit = gas_limit,
++                        .coinbase = primitives.ZERO_ADDRESS,
++                        .chain_id = self.block_info.chain_id,
++                    };
++                    self.gas_price = 0;
++                    self.evmc_tx_context_dirty = false;
++                } else {
++                    self.context.gas_limit = gas_limit;
++                }
++                self.origin = sender;
++                self.evmc_tx_context_loaded = true;
++            }
++            self.kzg_deinit_gen = if (comptime kzg_required) kzg_setup.deinitGeneration() else 0;
++            if (comptime config.enable_jit) {
++                self.skip_next_jit_lookup = false;
++                self.jit_child_gas = 0;
++                self.jit_child_ticks = 0;
++                self.jit_uncompiled_ancestors = 0;
++            }
++        }
++
++        inline fn ensureEvmcTxContext(self: *Self) void {
++            if (comptime !has_lazy_evmc_tx_context) return;
++            if (comptime @hasField(Db, "tx_context_loaded")) {
++                // The pooled FAST adapter resets the context together with its host.
++                if (!self.database.tx_context_loaded) self.loadEvmcTxContextSlow();
++            } else if (!self.evmc_tx_context_loaded) self.loadEvmcTxContextSlow();
++        }
++
++        noinline fn loadEvmcTxContextSlow(self: *Self) void {
++            @branchHint(.cold);
++            self.evmc_tx_context_loaded = true;
++            if (comptime @hasField(Db, "tx_context_loaded")) self.database.tx_context_loaded = true;
++            const tc = self.database.evmc_get_tx_context() orelse return;
++            self.evmc_tx_context_dirty = true;
++            self.gas_price = memory_mod.loadWordBigEndian(&tc.tx_gas_price.bytes);
++            self.origin = .{ .bytes = tc.tx_origin.bytes };
++            self.block_info.coinbase = .{ .bytes = tc.block_coinbase.bytes };
++            self.block_info.number = if (tc.block_number > 0) @intCast(tc.block_number) else 0;
++            self.block_info.timestamp = if (tc.block_timestamp > 0) @intCast(tc.block_timestamp) else 0;
++            self.block_info.gas_limit = if (tc.block_gas_limit >= 0) @intCast(tc.block_gas_limit) else 0;
++            self.block_info.difficulty = memory_mod.loadWordBigEndian(&tc.block_prev_randao.bytes);
++            self.block_info.prev_randao = tc.block_prev_randao.bytes;
++            const full_chain_id = memory_mod.loadWordBigEndian(&tc.chain_id.bytes);
++            if (comptime @hasField(Db, "chain_id_word")) self.database.chain_id_word = full_chain_id;
++            self.block_info.chain_id = @truncate(full_chain_id);
++            self.block_info.base_fee = @truncate(memory_mod.loadWordBigEndian(&tc.block_base_fee.bytes));
++            self.block_info.blob_base_fee = @truncate(memory_mod.loadWordBigEndian(&tc.blob_base_fee.bytes));
++            self.context.coinbase = self.block_info.coinbase;
++            self.context.chain_id = self.block_info.chain_id;
++            self.context.blob_base_fee = self.block_info.blob_base_fee;
++            if (tc.blob_hashes) |bh_ptr| {
++                if (tc.blob_hashes_count > 0) {
++                    const raw_ptr: [*]const [32]u8 = @ptrCast(bh_ptr);
++                    self.context.blob_versioned_hashes = raw_ptr[0..tc.blob_hashes_count];
++                    self.context.is_blob_transaction = true;
++                    return;
++                }
++            }
++            self.context.blob_versioned_hashes = &.{};
++            self.context.is_blob_transaction = false;
+@@ -1616,0 +1795,3 @@
++            // The database overlay does not cover state held by native precompiles.
++            const mark = self.statefulSnapshot() catch |err| return self.hostFailureResult(err);
++            defer self.statefulRevert(mark);
+@@ -1934 +2115 @@
+-        fn failHost(self: *Self, err: anyerror) void {
++        pub fn failHost(self: *Self, err: anyerror) void {
+@@ -3344 +3525,3 @@
+-        inline fn statefulSnapshot(self: *Self) anyerror!?usize {
++        /// Pair an outer database scope with a dispatcher checkpoint. Finish it exactly
++        /// once before replacing the dispatcher, including on output allocation failure.
++        pub inline fn statefulSnapshot(self: *Self) anyerror!?usize {
+@@ -3351 +3534 @@
+-        inline fn statefulCommit(self: *Self, maybe_mark: ?usize) void {
++        pub inline fn statefulCommit(self: *Self, maybe_mark: ?usize) void {
+@@ -3359 +3542 @@
+-        inline fn statefulRevert(self: *Self, maybe_mark: ?usize) void {
++        pub inline fn statefulRevert(self: *Self, maybe_mark: ?usize) void {
+@@ -3912,4 +4095,6 @@
+-            var val_be: [32]u8 = undefined;
+-            std.mem.writeInt(u256, &val_be, value, .big);
+-            var salt_be: [32]u8 = undefined;
+-            std.mem.writeInt(u256, &salt_be, if (params == .create2) params.create2.salt else 0, .big);
++            var val_be: [32]u8 = @splat(0);
++            if (value != 0) memory_mod.storeWordBigEndian(&val_be, value);
++            var salt_be: [32]u8 = @splat(0);
++            if (params == .create2 and params.create2.salt != 0) {
++                memory_mod.storeWordBigEndian(&salt_be, params.create2.salt);
++            }
+@@ -4027,3 +4212,2 @@
+-            const rdata: []const u8 = if ((succeeded and !is_create) or reverted) raw_out else &.{};
+-            self.set_return_data(rdata) catch |err| {
+-                self.failHost(err);
++            const has_rdata = (succeeded and !is_create) or reverted;
++            const out_slice: []const u8 = if (raw_out.len == 0) blk: {
+@@ -4031 +4215,22 @@
+-                return CallResult.failedWithReason(0, .out_of_memory);
++                break :blk &.{};
++            } else if (raw_out.len <= self.inline_return.len and self.simulation_return == null) blk: {
++                @memcpy(self.inline_return[0..raw_out.len], raw_out);
++                const inline_out = self.inline_return[0..raw_out.len];
++                if (has_rdata) {
++                    self.return_data = inline_out;
++                } else {
++                    self.clear_return_data();
++                }
++                break :blk inline_out;
++            } else blk: {
++                const arena_out = self.getCallArenaAllocator().dupe(u8, raw_out) catch |err| {
++                    self.failHost(err);
++                    return CallResult.failedWithReason(0, .out_of_memory);
++                };
++                const rdata: []const u8 = if (has_rdata) arena_out else &.{};
++                self.set_return_data(rdata) catch |err| {
++                    self.failHost(err);
++                    self.clear_return_data();
++                    return CallResult.failedWithReason(0, .out_of_memory);
++                };
++                break :blk arena_out;
+@@ -4033 +4237,0 @@
+-            const owned_out: []const u8 = self.return_data orelse &.{};
+@@ -4036 +4240 @@
+-                var out = CallResult.success_adopting(total_gas_left, owned_out);
++                var out = CallResult.success_adopting(total_gas_left, out_slice);
+@@ -4040 +4244 @@
+-            if (reverted) return CallResult.revert_adopting(total_gas_left, owned_out);
++            if (reverted) return CallResult.revert_adopting(total_gas_left, out_slice);
+@@ -4828 +5032,2 @@
+-        fn topLevelTrace(self: *Self) !?@import("frame/call_result.zig").ExecutionTrace {
++        inline fn topLevelTrace(self: *Self) !?@import("frame/call_result.zig").ExecutionTrace {
++            if (comptime !tracing_enabled) return null;
+@@ -5743,2 +5948,2 @@
+-            if (comptime @hasField(Db, "host_journal")) {
+-                if (self.database.hasHost() and self.database.host_journal and self.database.inner == null) {
++            if (comptime @hasDecl(Db, "evmc_call")) {
++                if (self.database.hasHost()) {
+@@ -5826,2 +6031,4 @@
+-        inline fn activeBridge(self: *Self) *JitBridge {
+-            return self.evmc_bridge orelse &self.jit_bridge;
++        pub inline fn activeJit(self: *Self) ?*JitBridge {
++            if (comptime !config.enable_jit) return null;
++            if (comptime config.borrow_jit_bridge) return self.borrowed_jit;
++            return &self.jit_bridge;
+@@ -5834,2 +6041,3 @@
+-                if (!self.activeBridge().tracksWork()) return .{};
+-                const wf_timed = self.activeBridge().tracksTicks();
++                const bridge = self.activeJit() orelse return .{};
++                if (!bridge.tracksWork()) return .{};
++                const wf_timed = bridge.tracksTicks();
+@@ -5855 +6063,2 @@
+-            if (!self.activeBridge().eligibleForWorkTracking(code_len)) return;
++            const bridge = self.activeJit() orelse return;
++            if (!bridge.eligibleForWorkTracking(code_len)) return;
+@@ -5862 +6071 @@
+-                if (self.activeBridge().tracksTicks()) {
++                if (bridge.tracksTicks()) {
+@@ -5900 +6109,3 @@
+-                    self.activeBridge().recordInterpretedWork(self.allocator, hash, code_len, self_gas, self_ticks);
++                    if (self.activeJit()) |bridge| {
++                        bridge.recordInterpretedWork(self.allocator, hash, code_len, self_gas, self_ticks);
++                    }
+@@ -5985,4 +6196,4 @@
+-            // Under a live EVMC host, the host owns EIP-2929 account warmth directly.
+-            const evmc_hosted = comptime @hasDecl(Db, "evmc_access_account");
+-            if (self.depth == 1 and !(evmc_hosted and self.database.hasHost())) {
+-                try config.eips.warm_contract_for_execution(&self.access_list, address);
++            // Hosted EVMC delegates all EIP-2929 account warmth to `host.access_account`.
++            if (comptime eip2929_active) {
++                const evmc_hosted = (comptime @hasDecl(Db, "hasHost")) and self.database.hasHost();
++                if (self.depth == 1 and !evmc_hosted) _ = try self.access_list.access_address(address);
+@@ -6013 +6223,0 @@
+-            var skipped_jit: bool = false;
+@@ -6017,15 +6227,31 @@
+-                skipped_jit = skip_jit;
+-                if (!skip_jit) {
+-                    if (comptime config.enable_jit_audit) {
+-                        const compiled_opt = self.jit_bridge.acquireProgram(self.allocator, code.bytes, code.hash);
+-                        my_compile_event = self.jit_bridge.last_compile_event;
+-                        if (compiled_opt) |compiled| {
+-                            defer self.jit_bridge.unpin(compiled);
+-                            const jit_status = self.jit_bridge.executePinned(compiled, &frame, code.bytes);
+-                            const rev = jit_status == error.REVERT;
+-                            const halted = !(jit_status == error.Stop or jit_status == error.SelfDestruct or jit_status == error.Return or rev);
+-                            const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
+-                            self.finishJitWork(&jit_work, null, 0, gas -| gleft);
+-                            if (self.jit_audit) |rec| {
+-                                rec.endFrame(audit_tok, gleft, true, my_compile_event, rev, halted, .general);
+-                                audit_closed = true;
++                if (self.activeJit()) |bridge| {
++                    if (!skip_jit) {
++                        if (comptime config.enable_jit_audit) {
++                            const compiled_opt = bridge.acquireProgram(self.allocator, code.bytes, code.hash);
++                            my_compile_event = bridge.last_compile_event;
++                            if (compiled_opt) |compiled| {
++                                defer bridge.unpin(compiled);
++                                const jit_status = bridge.executePinned(compiled, &frame, code.bytes);
++                                self.evmc_native = true;
++                                const rev = jit_status == error.REVERT;
++                                const halted = !(jit_status == error.Stop or jit_status == error.SelfDestruct or jit_status == error.Return or rev);
++                                const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
++                                self.finishJitWork(&jit_work, null, 0, gas -| gleft);
++                                if (self.jit_audit) |rec| {
++                                    rec.endFrame(audit_tok, gleft, true, my_compile_event, rev, halted, .general);
++                                    audit_closed = true;
++                                }
++                                switch (jit_status) {
++                                    error.REVERT => return self.handleFrameRevert(&frame),
++                                    error.Stop, error.SelfDestruct, error.Return => {
++                                        const raw: []const u8 = if (jit_status == error.Return) frame.output_data else &.{};
++                                        const output = try self.copyFrameOutput(raw);
++                                        var native = CallResult.success_adopting(
++                                            @intCast(@max(frame.gas_remaining, 0)),
++                                            output,
++                                        );
++                                        native.trace = try self.topLevelTrace();
++                                        return native;
++                                    },
++                                    else => return self.handleFrameHalt(jit_status, code.bytes.len, gas),
++                                }
+@@ -6033,13 +6259,20 @@
+-                            switch (jit_status) {
+-                                error.REVERT => return self.handleFrameRevert(&frame),
+-                                error.Stop, error.SelfDestruct, error.Return => {
+-                                    const raw: []const u8 = if (jit_status == error.Return) frame.output_data else &.{};
+-                                    const output = try self.copyFrameOutput(raw);
+-                                    var native = CallResult.success_adopting(
+-                                        @intCast(@max(frame.gas_remaining, 0)),
+-                                        output,
+-                                    );
+-                                    native.trace = try self.topLevelTrace();
+-                                    return native;
+-                                },
+-                                else => return self.handleFrameHalt(jit_status, code.bytes.len, gas),
++                        } else {
++                            if (bridge.tryExecute(self, &frame, code.bytes, code.hash)) |jit_status| {
++                                self.evmc_native = true;
++                                const halted = !(jit_status == error.Stop or jit_status == error.SelfDestruct or jit_status == error.Return or jit_status == error.REVERT);
++                                const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
++                                self.finishJitWork(&jit_work, null, 0, gas -| gleft);
++                                switch (jit_status) {
++                                    error.REVERT => return self.handleFrameRevert(&frame),
++                                    error.Stop, error.SelfDestruct, error.Return => {
++                                        const raw: []const u8 = if (jit_status == error.Return) frame.output_data else &.{};
++                                        const output = try self.copyFrameOutput(raw);
++                                        var native = CallResult.success_adopting(
++                                            @intCast(@max(frame.gas_remaining, 0)),
++                                            output,
++                                        );
++                                        native.trace = try self.topLevelTrace();
++                                        return native;
++                                    },
++                                    else => return self.handleFrameHalt(jit_status, code.bytes.len, gas),
++                                }
+@@ -6048,21 +6281,2 @@
+-                    } else {
+-                        if (self.activeBridge().tryExecute(self, &frame, code.bytes, code.hash)) |jit_status| {
+-                            self.evmc_native = true;
+-                            const halted = !(jit_status == error.Stop or jit_status == error.SelfDestruct or jit_status == error.Return or jit_status == error.REVERT);
+-                            const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
+-                            self.finishJitWork(&jit_work, null, 0, gas -| gleft);
+-                            switch (jit_status) {
+-                                error.REVERT => return self.handleFrameRevert(&frame),
+-                                error.Stop, error.SelfDestruct, error.Return => {
+-                                    const raw: []const u8 = if (jit_status == error.Return) frame.output_data else &.{};
+-                                    const output = try self.copyFrameOutput(raw);
+-                                    var native = CallResult.success_adopting(
+-                                        @intCast(@max(frame.gas_remaining, 0)),
+-                                        output,
+-                                    );
+-                                    native.trace = try self.topLevelTrace();
+-                                    return native;
+-                                },
+-                                else => return self.handleFrameHalt(jit_status, code.bytes.len, gas),
+-                            }
+-                        }
++                    } else if (comptime config.enable_jit_audit) {
++                        my_compile_event = bridge.last_compile_event;
+@@ -6070,4 +6284,2 @@
+-                } else if (comptime config.enable_jit_audit) {
+-                    my_compile_event = self.jit_bridge.last_compile_event;
+-                }
+-                if (!skip_jit) self.enterUncompiledJitWork(&jit_work, code.hash != null, code.bytes.len);
++                    self.enterUncompiledJitWork(&jit_work, code.hash != null, code.bytes.len);
++                }
+@@ -6118,7 +6330 @@
+-            defer if (cached) |entry| {
+-                if (entry.pins == 1 and entry.slot != null) {
+-                    entry.pins = 0;
+-                } else {
+-                    dc.release(entry);
+-                }
+-            };
++            defer if (cached) |entry| dc.release(entry);
+@@ -6208 +6414 @@
+-                if (!skipped_jit) {
++                if (self.activeJit()) |bridge| {
+@@ -6210,9 +6416,8 @@
+-                    self.activeBridge().recordGas(code_bytes, code.hash, burned);
+-                    const halted = if (status) |st| !(st == error.Stop or st == error.Return or st == error.SelfDestruct or st == error.REVERT) else false;
+-                    const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
+-                    self.finishJitWork(&jit_work, code.hash, code_bytes.len, gas -| gleft);
+-                } else if (jit_work.saved) {
+-                    const halted = if (status) |st| !(st == error.Stop or st == error.Return or st == error.SelfDestruct or st == error.REVERT) else false;
+-                    const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
+-                    self.finishJitWork(&jit_work, code.hash, code_bytes.len, gas -| gleft);
+-                }
++                    bridge.recordGas(code_bytes, code.hash, burned);
++                }
++            }
++
++            if (comptime config.enable_jit) {
++                const halted = if (status) |st| !(st == error.Stop or st == error.Return or st == error.SelfDestruct or st == error.REVERT) else false;
++                const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
++                self.finishJitWork(&jit_work, code.hash, code_bytes.len, gas -| gleft);
+@@ -6801 +7006 @@
+-                    if (self.activeBridge().tryExecute(self, &frame, code.bytes, code.hash)) |jit_status| {
++                    if (if (self.activeJit()) |bridge| bridge.tryExecute(self, &frame, code.bytes, code.hash) else null) |jit_status| {
+@@ -6874,7 +7079 @@
+-            defer if (cached) |entry| {
+-                if (entry.pins == 1 and entry.slot != null) {
+-                    entry.pins = 0;
+-                } else {
+-                    dc.release(entry);
+-                }
+-            };
++            defer if (cached) |entry| dc.release(entry);
+@@ -6920 +7119 @@
+-                        self.activeBridge().recordGas(code.bytes, code.hash, burned);
++                        if (self.activeJit()) |bridge| bridge.recordGas(code.bytes, code.hash, burned);
+@@ -7080,0 +7280 @@
++            const jit_bridge_opt = self.activeJit();
+@@ -7082 +7282 @@
+-                self.jit_bridge.acquireProgram(self.allocator, code_bytes, code_hash)
++                (if (jit_bridge_opt) |bridge| bridge.acquireProgram(self.allocator, code_bytes, code_hash) else null)
+@@ -7086 +7286 @@
+-                self.jit_bridge.last_compile_event
++                (if (jit_bridge_opt) |bridge| bridge.last_compile_event else .{})
+@@ -7090 +7290,3 @@
+-                if (jit_prog) |prog| self.jit_bridge.unpin(prog);
++                if (jit_prog) |prog| {
++                    if (jit_bridge_opt) |bridge| bridge.unpin(prog);
++                }
+@@ -7158 +7360 @@
+-                        const status = self.jit_bridge.executePinned(prog, &frame, code_bytes);
++                        const status = jit_bridge_opt.?.executePinned(prog, &frame, code_bytes);
+@@ -7196 +7398,3 @@
+-                if (jit_prog == null) self.activeBridge().recordGas(code_bytes, code_hash, burned);
++                if (jit_prog == null) {
++                    if (jit_bridge_opt) |bridge| bridge.recordGas(code_bytes, code_hash, burned);
++                }
+@@ -7267,0 +7472 @@
++            state_gas: if (eip8037_active) StateGasCheckpoint else void,
+@@ -7279 +7484 @@
+-        inline fn revertNestedMutable(self: *Self, cp: MutableCheckpoints) void {
++        inline fn revertNestedMutable(self: *Self, cp: MutableCheckpoints, remaining: ?u64) NestedCallOutcome {
+@@ -7288,0 +7494,3 @@
++            var left: u64 = remaining orelse 0;
++            if (comptime eip8037_active) self.restoreStateGasOnRevert(cp.state_gas, &left, remaining != null);
++            return .{ .gas_left = left, .success = false };
+@@ -7359,0 +7568 @@
++            const jit_bridge_opt = self.activeJit();
+@@ -7361 +7570 @@
+-                self.jit_bridge.acquireProgram(self.allocator, code_bytes, code_hash)
++                (if (jit_bridge_opt) |bridge| bridge.acquireProgram(self.allocator, code_bytes, code_hash) else null)
+@@ -7365 +7574 @@
+-                self.jit_bridge.last_compile_event
++                (if (jit_bridge_opt) |bridge| bridge.last_compile_event else .{})
+@@ -7369 +7578,3 @@
+-                if (jit_prog) |prog| self.jit_bridge.unpin(prog);
++                if (jit_prog) |prog| {
++                    if (jit_bridge_opt) |bridge| bridge.unpin(prog);
++                }
+@@ -7453 +7664 @@
+-                            const status = self.jit_bridge.executePinned(prog, &frame, code_bytes);
++                            const status = jit_bridge_opt.?.executePinned(prog, &frame, code_bytes);
+@@ -7491 +7702,3 @@
+-                    if (jit_prog == null) self.activeBridge().recordGas(code_bytes, code_hash, burned);
++                    if (jit_prog == null) {
++                        if (jit_bridge_opt) |bridge| bridge.recordGas(code_bytes, code_hash, burned);
++                    }
+@@ -7518,0 +7732 @@
++                .state_gas = if (comptime eip8037_active) self.checkpointStateGas() else {},
+@@ -7550,2 +7764 @@
+-                self.revertNestedMutable(cp);
+-                return .{ .gas_left = 0, .success = false };
++                return self.revertNestedMutable(cp, null);
+@@ -7556,2 +7769 @@
+-                self.revertNestedMutable(cp);
+-                return .{ .gas_left = 0, .success = false };
++                return self.revertNestedMutable(cp, null);
+@@ -7572,2 +7784 @@
+-                self.revertNestedMutable(cp);
+-                return .{ .gas_left = 0, .success = false };
++                return self.revertNestedMutable(cp, null);
+@@ -7581 +7792 @@
+-                        const status = self.jit_bridge.executePinned(prog, &frame, code_bytes);
++                        const status = jit_bridge_opt.?.executePinned(prog, &frame, code_bytes);
+@@ -7619 +7830,3 @@
+-                if (jit_prog == null) self.activeBridge().recordGas(code_bytes, code_hash, burned);
++                if (jit_prog == null) {
++                    if (jit_bridge_opt) |bridge| bridge.recordGas(code_bytes, code_hash, burned);
++                }
+@@ -7646,2 +7859 @@
+-                self.revertNestedMutable(cp);
+-                return .{ .gas_left = 0, .success = false };
++                return self.revertNestedMutable(cp, null);
+@@ -7654,2 +7866 @@
+-                        self.revertNestedMutable(cp);
+-                        return .{ .gas_left = 0, .success = false };
++                        return self.revertNestedMutable(cp, null);
+@@ -7670,3 +7881,2 @@
+-                    self.revertNestedMutable(cp);
+-                    if (self.host_failure != null) return .{ .gas_left = 0, .success = false };
+-                    return .{ .gas_left = @intCast(@max(frame.gas_remaining, 0)), .success = false };
++                    const left: ?u64 = if (self.host_failure == null) @intCast(@max(frame.gas_remaining, 0)) else null;
++                    return self.revertNestedMutable(cp, left);
+@@ -7681,2 +7891 @@
+-                    self.revertNestedMutable(cp);
+-                    return .{ .gas_left = 0, .success = false };
++                    return self.revertNestedMutable(cp, null);
+@@ -7800 +8009 @@
+-                jit_track_precompile and self.activeBridge().tracksTicks()
++                jit_track_precompile and (if (self.activeJit()) |bridge| bridge.tracksTicks() else false)
+@@ -8021,41 +8229,0 @@
+-        }
+-
+-        inline fn ensureEvmcTxContext(self: *Self) void {
+-            if (comptime @hasField(Db, "tx_context_loaded")) {
+-                if (!self.database.tx_context_loaded) {
+-                    @branchHint(.unlikely);
+-                    self.loadEvmcTxContext();
+-                }
+-            }
+-        }
+-
+-        noinline fn loadEvmcTxContext(self: *Self) void {
+-            if (comptime !@hasField(Db, "tx_context_loaded")) return;
+-            self.database.tx_context_loaded = true;
+-            const tc = self.database.evmc_get_tx_context() orelse return;
+-            self.gas_price = memory_mod.loadWordBigEndian(&tc.tx_gas_price.bytes);
+-            self.origin = .{ .bytes = tc.tx_origin.bytes };
+-            self.block_info.coinbase = .{ .bytes = tc.block_coinbase.bytes };
+-            self.block_info.number = if (tc.block_number > 0) @intCast(tc.block_number) else 0;
+-            self.block_info.timestamp = if (tc.block_timestamp > 0) @intCast(tc.block_timestamp) else 0;
+-            self.block_info.gas_limit = if (tc.block_gas_limit >= 0) @intCast(tc.block_gas_limit) else 0;
+-            self.block_info.difficulty = memory_mod.loadWordBigEndian(&tc.block_prev_randao.bytes);
+-            self.block_info.prev_randao = tc.block_prev_randao.bytes;
+-            const chain_id_word = memory_mod.loadWordBigEndian(&tc.chain_id.bytes);
+-            self.database.chain_id_word = chain_id_word;
+-            const chain_id_u64: u64 = @truncate(chain_id_word);
+-            self.block_info.chain_id = chain_id_u64;
+-            self.block_info.base_fee = std.mem.readInt(u64, tc.block_base_fee.bytes[24..32], .big);
+-            self.block_info.blob_base_fee = std.mem.readInt(u64, tc.blob_base_fee.bytes[24..32], .big);
+-            var blob_hashes: []const [32]u8 = &.{};
+-            if (tc.blob_hashes) |bh_ptr| {
+-                if (tc.blob_hashes_count > 0) {
+-                    const raw_ptr: [*]const [32]u8 = @ptrCast(bh_ptr);
+-                    blob_hashes = raw_ptr[0..tc.blob_hashes_count];
+-                }
+-            }
+-            self.context.coinbase = self.block_info.coinbase;
+-            self.context.chain_id = chain_id_u64;
+-            self.context.blob_base_fee = self.block_info.blob_base_fee;
+-            self.context.blob_versioned_hashes = blob_hashes;
+-            self.context.is_blob_transaction = blob_hashes.len > 0;
+@@ -13303,0 +13472,107 @@
++test "Amsterdam state gas rollback cancels child draws and provisional slot refunds" {
++    const Vm = Evm(.{ .eips = .{ .hardfork = .AMSTERDAM } });
++    const cost = @import("frame/fork_gas.zig").eip8037_new_slot_state_gas;
++    var prng = std.Random.DefaultPrng.init(8037);
++    for (0..131) |i| {
++        var vm: Vm = undefined;
++        vm.state_gas_from_gas_left = 0;
++        vm.state_gas_reservoir = switch (i) {
++            0 => 0,
++            1 => 50_000,
++            2 => 150_000,
++            else => prng.random().intRangeAtMost(u64, 0, 3 * cost),
++        };
++        var parent: u64 = 250_000;
++        try std.testing.expect(vm.chargeStateGasU64(cost, &parent));
++        const before = vm.checkpointStateGas();
++        var child: i64 = 20_000;
++        vm.refundStateGasSigned(i64, cost, &child);
++        var left: u64 = @intCast(child - 17);
++        vm.restoreStateGasOnRevert(before, &left, true);
++        try std.testing.expectEqual(before, vm.checkpointStateGas());
++        try std.testing.expectEqual(@as(u64, 19_983), left);
++
++        // A child that spent the provisional credit cannot return negative gas.
++        vm.refundStateGasSigned(i64, cost, &child);
++        left = 0;
++        vm.restoreStateGasOnRevert(before, &left, true);
++        try std.testing.expectEqual(before, vm.checkpointStateGas());
++        try std.testing.expectEqual(@as(u64, 0), left);
++
++        inline for (.{ true, false }) |explicit| {
++            left = 150_000;
++            try std.testing.expect(vm.chargeStateGasU64(cost, &left));
++            if (!explicit) left = 0;
++            vm.restoreStateGasOnRevert(before, &left, explicit);
++            try std.testing.expectEqual(before, vm.checkpointStateGas());
++            try std.testing.expectEqual(@as(u64, if (explicit) 150_000 else 0), left);
++        }
++    }
++}
++
++test "Amsterdam state gas rollback agrees across cold and cached CALL and DELEGATECALL" {
++    const Vm = Evm(.{ .eips = .{ .hardfork = .AMSTERDAM }, .enable_cold_tier0 = false, .enable_jit = false });
++    const allocator = std.testing.allocator;
++    const sender = primitives.Address.fromU256(0x1111);
++    const parent = primitives.Address.fromU256(0x2222);
++    const child = primitives.Address.fromU256(0x3333);
++    const cap = @as(u64, 1) << 24;
++    const info = BlockInfo{
++        .number = 1,
++        .timestamp = 1_800_000_000,
++        .difficulty = 0,
++        .gas_limit = 30_000_000,
++        .coinbase = primitives.ZERO_ADDRESS,
++        .base_fee = 1,
++        .prev_randao = @splat(0),
++    };
++    const context = TransactionContext{ .gas_limit = info.gas_limit, .coinbase = info.coinbase, .chain_id = 1 };
++    for ([_]bool{ false, true }) |delegate| {
++        for ([_]u8{ 0xfd, 0xfe }) |exit| {
++            var db = Database.init(allocator);
++            defer db.deinit();
++            var funded = Account.zero();
++            funded.balance = 1_000_000_000;
++            try db.set_account(sender.bytes, funded);
++            // CALL creates a slot in the child. DELEGATECALL clears a fresh parent slot.
++            const call = [_]u8{ 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x33, 0x33, 0x62, 7, 0xa1, 0x20, 0xf1, 0x00 };
++            const delegated = [_]u8{
++                0x60, 1, 0x5f, 0x55, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x33, 0x33, 0x62, 7, 0xa1, 0x20, 0xf4, 0x00,
++            };
++            var contract = Account.zero();
++            contract.code_hash = try db.set_code(if (delegate) &delegated else &call);
++            try db.set_account(parent.bytes, contract);
++            contract.code_hash = try db.set_code(&.{ 0x60, @intFromBool(!delegate), 0x5f, 0x55, 0x5f, 0x5f, exit });
++            try db.set_account(child.bytes, contract);
++            var vm = try Vm.init(allocator, &db, info, context, 1, sender);
++            defer vm.deinit();
++            var cold: ?u64 = null;
++            for ([_]u64{ 150_000, 150_000, 0, 50_000 }, 0..) |budget, nonce| {
++                if (delegate) try db.set_storage(parent.bytes, 0, 0);
++                const before = try db.get_balance(sender.bytes);
++                var result = try @import("tx_runner.zig").executeTx(Vm, allocator, &vm, .{
++                    .from = sender,
++                    .to = parent,
++                    .nonce = nonce,
++                    .gas_limit = cap + budget,
++                    .gas_price = 1,
++                });
++                defer result.deinit(allocator);
++                try std.testing.expect(result.success);
++                try std.testing.expectEqual(@as(u256, 0), try db.get_storage(child.bytes, 0));
++                try std.testing.expectEqual(@as(u256, @intFromBool(delegate)), try db.get_storage(parent.bytes, 0));
++                try std.testing.expectEqual(before - result.gas_used, try db.get_balance(sender.bytes));
++                if (exit == 0xfe) {
++                    try std.testing.expect(result.gas_used > 500_000);
++                } else if (delegate) {
++                    try std.testing.expect(result.gas_used > 100_000);
++                } else {
++                    try std.testing.expect(result.gas_used < 100_000);
++                }
++                if (cold) |expected| try std.testing.expectEqual(expected, result.gas_used) else cold = result.gas_used;
++            }
++        }
++    }
++}
++
++
+--- a/src/frame/tco_tier0.zig
++++ b/src/frame/tco_tier0.zig
+@@ -1485,0 +1486,40 @@
++        const has_evmc_storage = @hasDecl(FrameType.config.DatabaseType, "evmc_access_storage_bytes32") and
++            @hasDecl(FrameType.config.DatabaseType, "evmc_get_storage_bytes32") and
++            @hasDecl(FrameType.config.DatabaseType, "evmc_set_storage_bytes32");
++
++        fn opSloadEvmc(
++            ctx: *Context,
++            pc: [*]const u8,
++            sp: [*]Word,
++            gas_in: Gas,
++            t0: u64,
++            t1: u64,
++            t2: u64,
++            t3: u64,
++        ) callconv(handler_abi.handler_cc) ExitCode {
++            const db = ctx.frame.getDatabase();
++            if (!db.hasHost()) {
++                @branchHint(.cold);
++                return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
++            }
++            var gas = gas_in;
++            const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
++            const EvmcAddr = FrameType.config.DatabaseType.EvmcTypes.EvmcAddress;
++            const c_addr = EvmcAddr{ .bytes = ctx.frame.contract_address.bytes };
++            var c_key: FrameType.config.DatabaseType.EvmcTypes.EvmcBytes32 = undefined;
++            memory_mod.storeWordBigEndian(&c_key.bytes, slot);
++            if (comptime fork_gas.hasAccessLists(hardfork)) {
++                if (db.evmc_access_storage_bytes32(&c_addr, &c_key).?) {
++                    const surcharge: u64 = cold_sload_cost -| @as(u64, op_table[0x54].gas);
++                    if (surcharge != 0) {
++                        gas = verified_ops.chargeGasChecked(Gas, gas, surcharge) orelse {
++                            flush(ctx, sp, 0, slot);
++                            return .out_of_gas;
++                        };
++                    }
++                }
++            }
++            const value = db.evmc_get_storage_bytes32(&c_addr, &c_key, slot).?;
++            return next(ctx, pc + 1, sp, gas, value);
++        }
++
+@@ -1503,0 +1544,3 @@
++            }
++            if (comptime has_evmc_storage) {
++                return @call(handler_abi.tail_mod, outlined(&opSloadEvmc), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+@@ -1656,0 +1700,57 @@
++        fn opSstoreEvmc(
++            ctx: *Context,
++            pc: [*]const u8,
++            sp: [*]Word,
++            gas_in: Gas,
++            t0: u64,
++            t1: u64,
++            t2: u64,
++            t3: u64,
++        ) callconv(handler_abi.handler_cc) ExitCode {
++            const db = ctx.frame.getDatabase();
++            if (!db.hasHost()) {
++                @branchHint(.cold);
++                return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
++            }
++            const new_sp = sp + 2;
++            if (ctx.evm.is_static_context()) {
++                @branchHint(.cold);
++                flush(ctx, new_sp, gas_in, new_sp[0]);
++                return .write_protection;
++            }
++            if (gas_in <= @as(Gas, @intCast(fork_gas.sstore_sentry_gas))) {
++                @branchHint(.cold);
++                flush(ctx, new_sp, 0, new_sp[0]);
++                return .out_of_gas;
++            }
++            var gas = gas_in;
++            const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
++            const value = sp[1];
++            const EvmcAddr = FrameType.config.DatabaseType.EvmcTypes.EvmcAddress;
++            const c_addr = EvmcAddr{ .bytes = ctx.frame.contract_address.bytes };
++            var c_key: FrameType.config.DatabaseType.EvmcTypes.EvmcBytes32 = undefined;
++            memory_mod.storeWordBigEndian(&c_key.bytes, slot);
++            if (comptime fork_gas.hasAccessLists(hardfork)) {
++                if (db.evmc_access_storage_bytes32(&c_addr, &c_key).?) {
++                    gas = verified_ops.chargeGasChecked(Gas, gas, cold_sload_cost) orelse {
++                        flush(ctx, new_sp, 0, new_sp[0]);
++                        return .out_of_gas;
++                    };
++                }
++            }
++            const status = (db.evmc_set_storage_bytes32(&c_addr, &c_key, slot, value) catch {
++                flush(ctx, new_sp, gas, new_sp[0]);
++                return .allocation_error;
++            }).?;
++            const cost = fork_gas.sstoreCostForEvmcStatus(hardfork, status, false) orelse {
++                flush(ctx, new_sp, gas, new_sp[0]);
++                return .allocation_error;
++            };
++            gas = verified_ops.chargeGasChecked(Gas, gas, cost.gas) orelse {
++                flush(ctx, new_sp, 0, new_sp[0]);
++                return .out_of_gas;
++            };
++            db.evmc_add_refund(cost.refund);
++            return nextAfterBlockOp(ctx, pc, new_sp, gas, new_sp[0]);
++        }
++
+@@ -1669,0 +1770,3 @@
++            }
++            if (comptime has_evmc_storage and fork_gas.sstoreHasSentry(hardfork) and !hardfork.isAtLeast(.AMSTERDAM)) {
++                return @call(handler_abi.tail_mod, outlined(&opSstoreEvmc), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
+--- a/src/instructions/handlers_storage.zig
++++ b/src/instructions/handlers_storage.zig
+@@ -13,0 +14 @@
++const memory_mod = @import("../memory/memory.zig");
+@@ -639,0 +641,55 @@
++        inline fn evmcSloadHost(self: *FrameType, contract_addr: Address, slot: WordType) Error!WordType {
++            const database = self.getDatabase();
++            const EvmcAddr = FrameType.config.DatabaseType.EvmcTypes.EvmcAddress;
++            const c_addr = EvmcAddr{ .bytes = contract_addr.bytes };
++            var c_key: FrameType.config.DatabaseType.EvmcTypes.EvmcBytes32 = undefined;
++            memory_mod.storeWordBigEndian(&c_key.bytes, slot);
++            if (comptime fork_gas.hasAccessLists(FrameType.config.hardfork)) {
++                const is_cold = database.evmc_access_storage_bytes32(&c_addr, &c_key).?;
++                const surcharge: u64 = if (is_cold)
++                    cold_sload_cost -| OPCODE_INFO[@backingInt(Opcode.SLOAD)].gas_cost
++                else
++                    0;
++                if (surcharge != 0 and !self.chargeDynamicGas(surcharge)) {
++                    self.afterComplete(.SLOAD);
++                    return Error.OutOfGas;
++                }
++            }
++            return database.evmc_get_storage_bytes32(&c_addr, &c_key, slot).?;
++        }
++
++        inline fn evmcSstoreHost(
++            self: *FrameType,
++            contract_addr: Address,
++            slot: WordType,
++            value: WordType,
++        ) Error!void {
++            const hardfork = comptime FrameType.config.hardfork;
++            const database = self.getDatabase();
++            const EvmcAddr = FrameType.config.DatabaseType.EvmcTypes.EvmcAddress;
++            const c_addr = EvmcAddr{ .bytes = contract_addr.bytes };
++            var c_key: FrameType.config.DatabaseType.EvmcTypes.EvmcBytes32 = undefined;
++            memory_mod.storeWordBigEndian(&c_key.bytes, slot);
++            const is_cold: bool = if (comptime fork_gas.hasAccessLists(hardfork))
++                database.evmc_access_storage_bytes32(&c_addr, &c_key) orelse false
++            else
++                false;
++            if (is_cold and !self.chargeDynamicGas(cold_sload_cost)) {
++                self.afterComplete(.SSTORE);
++                return Error.OutOfGas;
++            }
++            const status = (database.evmc_set_storage_bytes32(&c_addr, &c_key, slot, value) catch {
++                self.afterComplete(.SSTORE);
++                return Error.AllocationError;
++            }).?;
++            const cost = fork_gas.sstoreCostForEvmcStatus(hardfork, status, false) orelse {
++                self.afterComplete(.SSTORE);
++                return Error.AllocationError;
++            };
++            if (!self.chargeDynamicGas(cost.gas)) {
++                self.afterComplete(.SSTORE);
++                return Error.OutOfGas;
++            }
++            database.evmc_add_refund(cost.refund);
++        }
++
+@@ -653,0 +710,7 @@
++            if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_access_storage_bytes32")) {
++                if (database.hasHost()) {
++                    const value = try evmcSloadHost(self, contract_addr, slot);
++                    self.stack.set_top_unsafe(value);
++                    return dispatch_next.nextInstruction(FrameType, self, cursor, .SLOAD);
++                }
++            }
+@@ -756 +819 @@
+-            if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_set_storage")) {
++            if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_set_storage_bytes32")) {
+--- a/src/jit/evm_bridge.zig
++++ b/src/jit/evm_bridge.zig
+@@ -1885 +1885,2 @@
+-            const cache = if (evm.jit_bridge.cache) |*c| c else return null;
++            const bridge = evm.activeJit() orelse return null;
++            const cache = if (bridge.cache) |*c| c else return null;
+@@ -1919 +1920 @@
+-            evm.jit_bridge.stats.native_frames += 1;
++            bridge.stats.native_frames += 1;
+--- a/src/jit/jit_cache.zig
++++ b/src/jit/jit_cache.zig
+@@ -526,0 +527,12 @@
++        inline fn hashEq32(a: *const [32]u8, b: *const [32]u8) bool {
++            const a0 = std.mem.readInt(u64, a[0..8], .little);
++            const a1 = std.mem.readInt(u64, a[8..16], .little);
++            const a2 = std.mem.readInt(u64, a[16..24], .little);
++            const a3 = std.mem.readInt(u64, a[24..32], .little);
++            const b0 = std.mem.readInt(u64, b[0..8], .little);
++            const b1 = std.mem.readInt(u64, b[8..16], .little);
++            const b2 = std.mem.readInt(u64, b[16..24], .little);
++            const b3 = std.mem.readInt(u64, b[24..32], .little);
++            return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) == 0;
++        }
++
+@@ -533 +545 @@
+-                if (entry.options_bits == options_bits and std.mem.eql(u8, &entry.hash, hash)) return slot;
++                if (entry.options_bits == options_bits and hashEq32(&entry.hash, hash)) return slot;
+@@ -942,0 +955 @@
++            if (self.compiled_count == 0) return null;
+@@ -946 +959 @@
+-                if (entry.live and entry.options_bits == options_bits and std.mem.eql(u8, &entry.hash, hash)) {
++                if (entry.live and entry.options_bits == options_bits and hashEq32(&entry.hash, hash)) {
+@@ -961,0 +975 @@
++            if (self.compiled_count == 0) return null;
+@@ -970 +984 @@
+-                    self.entry_gens[a.entry_idx] == a.entry_gen and std.mem.eql(u8, &a.hash, hash))
++                    self.entry_gens[a.entry_idx] == a.entry_gen and hashEq32(&a.hash, hash))
+@@ -1118 +1132 @@
+-        pub fn lookup(self: *Self, hash: *const [32]u8, code: []const u8) Backend.Error!?*const Backend.Program {
++        pub inline fn lookup(self: *Self, hash: *const [32]u8, code: []const u8) Backend.Error!?*const Backend.Program {
+@@ -1130,0 +1145 @@
++            if (self.compiled_count == 0) return null;
+@@ -1136 +1151 @@
+-                    std.mem.eql(u8, &entry.hash, hash) and self.sameCode(entry, code))
++                    hashEq32(&entry.hash, hash) and self.sameCode(entry, code))
+@@ -1156,0 +1172,20 @@
++        }
++
++        inline fn finishCompiledHit(
++            self: *Self,
++            entry: *Entry,
++            code: []const u8,
++            options: Options,
++        ) ?*const Backend.Program {
++            entry.hits +|= entry.work_per_hit;
++            if (!self.sameCode(entry, code)) return null;
++            if (comptime tiered) {
++                if (self.tier3) |service| {
++                    entry.runs +|= 1;
++                    if (entry.tier3 == .cold and !entry.is_template and entry.runs >= service.config.threshold) {
++                        @branchHint(.cold);
++                        self.considerTier3(entry, code, options);
++                    }
++                }
++            }
++            return &entry.program;
+@@ -1175,0 +1211,4 @@
++            if (self.async_pool == null) {
++                if (self.config.min_code_bytes > 0 and code.len < self.config.min_code_bytes) return null;
++                if (self.aboveCompileLimit(code.len)) return null;
++            }
+@@ -1182,13 +1221 @@
+-                    const entry = &self.entries[number];
+-                    entry.hits +|= entry.work_per_hit;
+-                    if (!self.sameCode(entry, code)) return null;
+-                    if (comptime tiered) {
+-                        if (self.tier3) |service| {
+-                            entry.runs +|= 1;
+-                            if (entry.tier3 == .cold and !entry.is_template and entry.runs >= service.config.threshold) {
+-                                @branchHint(.cold);
+-                                self.considerTier3(entry, code, options);
+-                            }
+-                        }
+-                    }
+-                    return &entry.program;
++                    return self.finishCompiledHit(&self.entries[number], code, options);
+@@ -2866,0 +2894,19 @@
++
++    // Repeat the pin case, but lose the narrow entry before the widening can
++    // be installed. Recompilation must still read both clone-specific values.
++    var retry = try JitCache.init(allocator, cache.config);
++    defer retry.deinit();
++    try testing.expect((try retry.lookup(&h1, &c1)) == null);
++    retry.recordWork(&h1, c1.len, opts, 10_000, 0);
++    try testing.expect((try retry.lookup(&h2, &c2)) == null);
++    retry.recordWork(&h2, c2.len, opts, 10_000, 0);
++    const narrow = (try retry.lookup(&h1, &c1)).?;
++    retry.pin(narrow);
++    try testing.expect((try retry.lookup(&h4, &c4)) == null);
++    retry.unpin(narrow);
++    try testing.expectEqual(@as(u64, 0), retry.template_widens);
++    retry.evictToFreeList(retry.oldest);
++    const rebuilt = (try retry.lookup(&h4, &c4)).?;
++    try testing.expectEqual(@as(u256, 0x400 + 0x2000 + 77), try runOne(rebuilt, &c4));
++    try testing.expectEqual(@as(u256, 0x100 + 0x1000 + 77), try runOne(rebuilt, &c1));
++    try testing.expect(retry.isConsistent());
+--- a/src/witness_api.zig
++++ b/src/witness_api.zig
+@@ -502,0 +503 @@
++    verify_code_hash: bool = false,
+@@ -572 +573 @@
+-const host_db = @import("evmc_host_db.zig");
++const host_db = @import("witness_host_db.zig");
+@@ -588 +589 @@
+-        .gas_left = gas_left,
++        .gas_left = if (status == .success or status == .revert) gas_left else 0,
+@@ -693 +694 @@
+-        .gas_left = @intCast(call_res.gas_left),
++        .gas_left = if (status == .success or status == .revert) @intCast(call_res.gas_left) else 0,
+@@ -708,0 +710 @@
++        .borrow_jit_bridge = true,
+@@ -1029 +1031 @@
+-    if (use_native) vm.evmc_bridge = @ptrCast(@alignCast(inst.cache.?.bridge));
++    if (use_native) vm.borrowed_jit = @ptrCast(@alignCast(inst.cache.?.bridge));
+@@ -1094 +1096 @@
+-            .gas_left = @intCast(outcome.gas_left),
++            .gas_left = if (outcome.status == .success or outcome.status == .revert) @intCast(outcome.gas_left) else 0,
+@@ -1107 +1109 @@
+-        .gas_left = @intCast(outcome.gas_left),
++        .gas_left = if (outcome.status == .success or outcome.status == .revert) @intCast(outcome.gas_left) else 0,
+@@ -1188,0 +1191,4 @@
++    if (std.mem.eql(u8, name, "verify_code_hash")) {
++        @atomicStore(bool, &inst.verify_code_hash, parseSwitch(value) orelse return .invalid_value, .monotonic);
++        return .success;
++    }
+@@ -1240,0 +1247,48 @@
++}
++
++const empty_code_hash = [32]u8{
++    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
++    0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
++    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b,
++    0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
++};
++
++inline fn isSentinelHash(hash: [32]u8) bool {
++    const w0 = std.mem.readInt(u64, hash[0..8], .little);
++    const w1 = std.mem.readInt(u64, hash[8..16], .little);
++    const w2 = std.mem.readInt(u64, hash[16..24], .little);
++    const w3 = std.mem.readInt(u64, hash[24..32], .little);
++    if ((w0 | w1 | w2 | w3) == 0) return true;
++    const e0 = comptime std.mem.readInt(u64, empty_code_hash[0..8], .little);
++    const e1 = comptime std.mem.readInt(u64, empty_code_hash[8..16], .little);
++    const e2 = comptime std.mem.readInt(u64, empty_code_hash[16..24], .little);
++    const e3 = comptime std.mem.readInt(u64, empty_code_hash[24..32], .little);
++    return ((w0 ^ e0) | (w1 ^ e1) | (w2 ^ e2) | (w3 ^ e3)) == 0;
++}
++
++/// Standard EVMC extension. Only the separate witness protocol can reuse
++/// scoped digest entries. Ordinary calls can verify a supplied hash, but
++/// always use the execution bytes to populate their cache.
++pub export fn guillotine_evmc_execute_with_code_hash(
++    vm_ptr: ?*EvmcVm,
++    host: ?*const EvmcHostInterface,
++    ctx: ?*EvmcHostContext,
++    rev: EvmcRevision,
++    msg: ?*const EvmcMessage,
++    code: ?[*]const u8,
++    code_size: usize,
++    code_hash: ?*const EvmcBytes32,
++) callconv(.c) EvmcResult {
++    const vm = vm_ptr orelse return failResult(.rejected);
++    const message = msg orelse return failResult(.rejected);
++    if (vm.execute != evmcExecute) return failResult(.rejected);
++    const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm);
++    if (code_hash) |h| {
++        if (code != null and code_size != 0 and message.kind != .create and message.kind != .create2 and
++            @atomicLoad(bool, &inst.verify_code_hash, .monotonic) and !isSentinelHash(h.bytes))
++        {
++            const actual = directDigest(code.?[0..code_size]);
++            if (!std.mem.eql(u8, &actual, &h.bytes)) return failResult(.rejected);
++        }
++    }
++    return evmcExecute(vm, host, ctx, rev, message, code, code_size);
+@@ -1524 +1578 @@
+-                    .gas_left = @intCast(outcome.gas_left),
++                    .gas_left = if (outcome.status == .success or outcome.status == .revert) @intCast(outcome.gas_left) else 0,
+@@ -1540 +1594 @@
+-                .gas_left = @intCast(outcome.gas_left),
++                .gas_left = if (outcome.status == .success or outcome.status == .revert) @intCast(outcome.gas_left) else 0,
