@@ -1,17 +1,54 @@
 # Comparing the new and previous Guillotine witness adapters
 
-**On the M5, the current adapter beat stock Geth by 2.16% over ten blocks. The same comparison for ethrex was inconclusive.** The current library did not establish a ten-block improvement over the previous adapter for either client. Both clients used less validation time than stock on the separate 815-transaction sequence. Including launch and exit erased the ethrex advantage there.
+**The current integration beat stock Geth on both machines. The ethrex result depended on the machine.** Across ten blocks, Geth validation took 1.57% less time on the M3 Max and 2.16% less on the M5. Ethrex took 0.93% less time on the M3 Max. Its 0.36% increase on the M5 was inconclusive. On the separate 815-transaction sequence both clients used less validation time on both machines. Including launch and exit erased the ethrex advantage there.
 
-Block 26,608,601 accounted for 79.74% of current Geth validation time and 88.90% of current ethrex validation time at the paired study’s medians. Its 60 transactions include first use of KZG. This is a whole-block measurement. The [earlier immediate-repeat diagnostic](../m3-witness-20261217/README.md) provides additional context on initialization. Keep that cost in the primary score.
+The new adapter makes the current engine measurable. Most of the savings against stock were already present in the previous adapter. The new build edged out the previous one by 0.09% for ethrex on the full M3 Max sample. That difference did not resolve on the M5. On the short Geth sequence, the current library took 0.68% longer than the previous build on the M5. Its interval excluded zero but the sign reversed by launch order. Each library won six of the 12 pairs. The integration remains opt-in.
 
-On the short Geth sequence, the current library took 0.68% longer than the previous build. This interval excluded zero but the sign reversed by launch order. Each library won six of the 12 pairs. The integration remains opt-in.
+Block 26,608,601 accounted for 80–81% of current Geth validation time and 89–90% of current ethrex validation time. Its 60 transactions include first use of KZG. This is a whole-block measurement. The [earlier immediate-repeat diagnostic](../m3-witness-20261217/README.md) provides context on initialization. Keep that cost in the primary score.
 
-This independent M5 series used battery power, a library targeting apple_m3 and the same drivers as the previous M3 Max study. The launch script, inputs and both library hashes were checked again after the last process. All 40 qualification and 144 timed launches passed. Each primary replay covered 14,251 scored frames and 36 warmup frames. The 1,579 scored and 33 warmup transactions were disjoint from one another and from 57,939 transactions in two training windows.
+Both hosts ran identical binaries. The new library targeted the M3. The M5 ran on battery. Each series passed 40 qualifying and 144 timed launches. The second machine ran independently and the two samples remain separate. Each primary replay covered 14,251 scored frames and 36 warmup frames. The 1,579 scored and 33 warmup transactions were disjoint from one another and from 57,939 transactions in two training windows. Both replacement libraries executed exactly 2,325 native frames per full ethrex replay. Geth’s native counts varied, while the total frame counts matched.
 
 
 ## Paired results
 
 The control for each client is its default EVM and normal hashing. Previous uses the d2462d8c adapter. Current uses the bca6022b adapter. Each comparison uses the same 12 rounds on one machine. Times are separate medians. The percentage is the median change in elapsed time within pairs. Negative means faster. The interval covers bootstrap resampling within the two relative orders. Wall time spans process launch to exit. The 815 transactions also appear in the 1,579-transaction sample.
+
+## Apple M3 Max
+
+[Plan](m3/plan.md) · [Raw launches](m3/samples.jsonl) · [Hashes](m3/observations.json)
+
+| Client | Transactions | Reference | Reference ms | Current ms | Change (95% interval) | Wins | Wall time |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Geth | 1,579 | stock | 2709.15 | 2663.30 | -1.57% (-1.74 to -1.46%) | 12/12 | -1.46% |
+| Geth | 1,579 | previous | 2660.59 | 2663.30 | +0.22% (-0.13 to +0.56%) | 5/12 | +0.13% |
+| ethrex | 1,579 | stock | 2745.10 | 2719.01 | -0.93% (-1.47 to -0.67%) | 11/12 | -0.68% |
+| ethrex | 1,579 | previous | 2721.26 | 2719.01 | -0.09% (-0.65 to -0.01%) | 9/12 | -0.20% |
+| Geth | 815 | stock | 284.57 | 259.29 | -8.72% (-10.57 to -6.81%) | 12/12 | -7.46% |
+| Geth | 815 | previous | 255.25 | 259.29 | +0.26% (-0.49 to +2.80%) | 4/12 | +0.10% |
+| ethrex | 815 | stock | 152.78 | 147.28 | -3.61% (-4.58 to -2.34%) | 11/12 | +0.03% |
+| ethrex | 815 | previous | 148.20 | 147.28 | +0.76% (-2.01 to +1.64%) | 5/12 | +0.94% |
+
+| Client | Transactions | Reference | Reference first | Current first | Drop one round | With warmup | Block 26,608,601 |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Geth | 1,579 | stock | -1.57% | -1.67% | -1.58 to -1.56% | -1.46% | -0.05% |
+| Geth | 1,579 | previous | +0.36% | +0.10% | +0.22 to +0.23% | +0.21% | +0.04% |
+| ethrex | 1,579 | stock | -0.97% | -0.93% | -0.95 to -0.91% | -0.82% | -0.06% |
+| ethrex | 1,579 | previous | -0.09% | -0.12% | -0.09 to -0.08% | -0.08% | -0.05% |
+| Geth | 815 | stock | -8.13% | -9.76% | -9.22 to -8.23% | -7.52% | — |
+| Geth | 815 | previous | +0.18% | +0.81% | +0.26 to +0.27% | +0.25% | — |
+| ethrex | 815 | stock | -3.04% | -4.08% | -3.68 to -3.55% | -1.55% | — |
+| ethrex | 815 | previous | +0.86% | -0.38% | +0.43 to +1.08% | +0.71% | — |
+
+The following diagnostic describes the block that first invokes KZG. The last column recomputes the paired change on the other nine blocks against stock. It is exploratory and includes any effects of having already run the omitted block.
+
+| Client | Arm | Block 26,608,601 ms | Share of scored time | Other nine vs stock |
+|---|---|---:|---:|---:|
+| Geth | stock | 2171.76 | 80.15% | — |
+| Geth | previous | 2169.55 | 81.57% | -8.67% |
+| Geth | current | 2170.65 | 81.49% | -7.80% |
+| ethrex | stock | 2441.04 | 88.99% | — |
+| ethrex | previous | 2439.71 | 89.66% | -7.33% |
+| ethrex | current | 2439.99 | 89.71% | -7.76% |
 
 ## Apple M5
 

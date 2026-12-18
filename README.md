@@ -76,6 +76,8 @@ Ten mainnet blocks after a separate 33-transaction warmup. Both clients use the 
 
 | Host | Client | Default ms | Current ms | Change (95% interval) | Wins | Process wall |
 |---|---|---:|---:|---:|---:|---:|
+| Apple M3 Max | Geth | 2709.15 | 2663.30 | -1.57% (-1.74 to -1.46%) | 12/12 | -1.46% |
+| Apple M3 Max | ethrex | 2745.10 | 2719.01 | -0.93% (-1.47 to -0.67%) | 11/12 | -0.68% |
 | Apple M5 | Geth | 1514.80 | 1479.96 | -2.16% (-4.39 to -0.44%) | 9/12 | -1.71% |
 | Apple M5 | ethrex | 1472.70 | 1477.14 | +0.36% (-0.95 to +1.58%) | 5/12 | +0.77% |
 

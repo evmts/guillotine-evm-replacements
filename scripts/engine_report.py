@@ -11,7 +11,7 @@ RUN = runpy.run_path(str(Path(__file__).with_name("engine_replay.py")))
 OLD = RUN["AUDIT"]
 require = RUN["require"]
 PATH = Path("results/apple-engine-20261217")
-HOSTS = {"m5": "Apple M5"}
+HOSTS = {"m3": "Apple M3 Max", "m5": "Apple M5"}
 ENGINE = "146c82bdae46d764c8db9e18c93b809cfcceb671810f94e33946248afb786a3b"
 
 
