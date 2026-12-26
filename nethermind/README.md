@@ -30,14 +30,16 @@ The setup downloads the pinned Nethermind source and pins `Microsoft.Bcl.Cryptog
 ## Hosted JIT comparison
 
 The default build retains the interpreter configuration used in the table above.
-For a separate hosted JIT run, use the [frame build](../evmc/stateful/README.md)
-on Linux x86-64 or Apple silicon. Start in the repository root with the same
-.NET SDK and a Guillotine checkout containing the pinned commit.
+For a separate hosted JIT run on Linux x86-64 or Apple silicon, use the same
+.NET SDK and the [frame build prerequisites](../evmc/stateful/README.md#build).
+From the repository root, set `GUILLOTINE_SOURCE` as in [Run](#run) to a Git
+clone of `evmts/guillotine` containing `d2462d8c634f966bce325cf2b49dcff12a3a80f7`.
+`prepare.sh` exports that commit to a new directory without changing your checkout.
 
 ```bash
 set -eu
 work=$(mktemp -d)
-evmc/stateful/prepare.sh "$GUILLOTINE_REPO" "$work/frame" frame
+evmc/stateful/prepare.sh "$GUILLOTINE_SOURCE" "$work/frame" frame
 (cd "$work/frame" && zig build evmc -Doptimize=ReleaseFast -Dllvm-jit=false -Dstrip=true)
 suffix=so
 if [[ $(uname) == Darwin ]]; then suffix=dylib; fi
