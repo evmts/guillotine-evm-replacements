@@ -16,11 +16,23 @@ case "$MODE" in
     *) echo "Expected mode timed or audit, got: $MODE" >&2; exit 2 ;;
 esac
 
-if [[ -e "$OUT" ]]; then
+if [[ -e "$OUT" || -L "$OUT" ]]; then
     echo "Refusing to overwrite existing output directory: $OUT" >&2
     exit 2
 fi
-mkdir -p "$OUT"
+# Resolve directory aliases before creating anything inside the source.
+python3 - "$SRC" "$OUT" <<'PYTHON'
+from pathlib import Path
+import sys
+source, dest = (Path(p).resolve() for p in sys.argv[1:])
+if source.is_dir() and source in dest.parents:
+    raise SystemExit("Output must be outside the source directory")
+PYTHON
+
+mkdir -p -- "$(dirname -- "$OUT")"
+# Acquire the leaf exclusively. Only clean up a directory this run created.
+mkdir -- "$OUT"
+trap 'rm -rf -- "$OUT"' EXIT
 
 if [[ -e "$SRC/.git" ]]; then
     pin=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ethrex"]["commit"])' "$HERE/pins.json")
@@ -47,7 +59,18 @@ PYTHON
 cp "$HERE/stateful.rs" "$OUT/crates/vm/levm/src/stateful.rs"
 (
     cd "$OUT"
-    git apply --no-index --whitespace=error "$HERE/ethrex.patch"
+    # A parent worktree makes git apply skip paths outside this subdirectory.
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    GIT_CEILING_DIRECTORIES="$(cd .. && pwd -P)" \
+        git apply --no-index --whitespace=error "$HERE/ethrex.patch"
 )
+# A successful apply can still skip a target. Require both integration hooks.
+grep -Fq 'include!("stateful.rs");' "$OUT/crates/vm/levm/src/vm.rs" || {
+    echo 'Missing patch in crates/vm/levm/src/vm.rs' >&2; exit 1
+}
+grep -Fq 'bridge.display()' "$OUT/cmd/ethrex/build.rs" || {
+    echo 'Missing patch in cmd/ethrex/build.rs' >&2; exit 1
+}
 "$CC" -O2 -Wall -Wextra -Werror -pthread -I"$BRIDGE_DIR" -c "$BRIDGE_SRC" -o "$OUT/bridge.o"
+trap - EXIT
 echo "Prepared ethrex stateful tree ($MODE) at $OUT with $OUT/bridge.o"

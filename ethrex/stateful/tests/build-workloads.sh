@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 # Build the identical example in pristine and patched v34.0.0 trees.
 set -euo pipefail
-here="$(cd "$(dirname "$0")" && pwd)"
-src="$(cd "${1:?provide an unmodified ethrex v34.0.0 source directory}" && pwd)"
-mkdir "${2:?provide a new output directory outside the source tree}"
-out="$(cd "$2" && pwd)"
-case "$out/" in "$src/"*) echo "Output must be outside the source directory" >&2; exit 1;; esac
+here="$(cd "$(dirname "$0")" && pwd -P)"
+src="$(cd "${1:?provide an unmodified ethrex v34.0.0 source directory}" && pwd -P)"
+dest="${2:?provide a new output directory outside the source tree}"
+parent="$(cd "$(dirname -- "$dest")" && pwd -P)"
+case "$parent/" in "$src/"*) echo "Output must be outside the source directory" >&2; exit 1;; esac
+mkdir -- "$dest"
+out="$(cd "$dest" && pwd -P)"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-"$here/../prepare.sh" "$src" "$out/adapter" timed
+"$here/../prepare.sh" "$src" "$out/adapter" timed || {
+    status=$?
+    rmdir "$out"
+    exit "$status"
+}
 mkdir "$out/stock"
 if [[ -e "$src/.git" ]]; then
     pin=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ethrex"]["commit"])' "$here/../pins.json")

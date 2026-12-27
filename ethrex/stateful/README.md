@@ -84,6 +84,22 @@ Pass `audit` as the third argument to `prepare.sh` to build with `c-stateful/hos
 (`COVERAGE` JSONL diagnostics). Runtime controls (`BENCH_MODE`, `GUILLOTINE_EVMC`,
 `GUILLOTINE_OSAKA_ONLY`) are documented in [`../../c-stateful/README.md`](../../c-stateful/README.md).
 
+### Preparation regression checks
+
+Choose a new output path outside the source directory. It may be inside
+another worktree. Preparation checks for both the VM include and the bridge
+link step before reporting success. After a preparation error, correct the
+input and retry with the same path. Existing output directories are preserved.
+
+Run these offline checks from the repository root. The first uses synthetic
+release files, Git and a C compiler. The second uses Cargo and a local stub
+of the C build dependency to check header invalidation.
+
+```sh
+python3 -B -m unittest discover -s ethrex/stateful/tests
+python3 -B -m unittest discover -s ethrex/tests
+```
+
 ### Differential LEVM fixtures
 
 Use a pristine v34.0.0 source directory and an absolute path to the stateful
