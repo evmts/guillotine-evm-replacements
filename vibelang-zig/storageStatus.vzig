@@ -1,0 +1,9 @@
+storageStatus assigned 0
+storageStatus added 1
+storageStatus deleted 2
+storageStatus modified 3
+storageStatus deleted_added 4
+storageStatus modified_deleted 5
+storageStatus deleted_restored 6
+storageStatus added_deleted 7
+storageStatus modified_restored 8

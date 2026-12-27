@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "forms": {
+    "callKind": {
+      "fields": {
+        "tag": "id",
+        "code": "i32"
+      },
+      "key": "code",
+      "emit": "    $tag = $code,\n"
+    },
+    "status": {
+      "fields": {
+        "tag": "id",
+        "code": "i32"
+      },
+      "key": "code",
+      "emit": "    $tag = $code,\n"
+    },
+    "revision": {
+      "fields": {
+        "tag": "id",
+        "code": "i32"
+      },
+      "key": "code",
+      "emit": "    $tag = $code,\n"
+    },
+    "optionResult": {
+      "fields": {
+        "tag": "id",
+        "code": "i32"
+      },
+      "key": "code",
+      "emit": "    $tag = $code,\n"
+    },
+    "storageStatus": {
+      "fields": {
+        "tag": "id",
+        "code": "i32"
+      },
+      "key": "code",
+      "emit": "    $tag = $code,\n"
+    },
+    "access": {
+      "fields": {
+        "tag": "id",
+        "code": "i32"
+      },
+      "key": "code",
+      "emit": "    $tag = $code,\n"
+    }
+  },
+  "regions": [
+    {
+      "form": "callKind",
+      "file": "evmc/stateful/test/frames.zig",
+      "source": "vibelang-zig/callKind.vzig",
+      "start": 9,
+      "lines": 6
+    },
+    {
+      "form": "status",
+      "file": "evmc/stateful/test/frames.zig",
+      "source": "vibelang-zig/status.vzig",
+      "start": 19,
+      "lines": 21
+    },
+    {
+      "form": "revision",
+      "file": "evmc/stateful/test/frames.zig",
+      "source": "vibelang-zig/revision.vzig",
+      "start": 43,
+      "lines": 15
+    },
+    {
+      "form": "optionResult",
+      "file": "evmc/stateful/test/frames.zig",
+      "source": "vibelang-zig/optionResult.vzig",
+      "start": 62,
+      "lines": 3
+    },
+    {
+      "form": "storageStatus",
+      "file": "evmc/stateful/test/frames.zig",
+      "source": "vibelang-zig/storageStatus.vzig",
+      "start": 68,
+      "lines": 9
+    },
+    {
+      "form": "access",
+      "file": "evmc/stateful/test/frames.zig",
+      "source": "vibelang-zig/access.vzig",
+      "start": 80,
+      "lines": 2
+    }
+  ]
+}

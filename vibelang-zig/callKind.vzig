@@ -1,0 +1,6 @@
+callKind call 0
+callKind delegatecall 1
+callKind callcode 2
+callKind create 3
+callKind create2 4
+callKind eofcreate 5
