@@ -1,6 +1,6 @@
 # Guillotine EVM replacements
 
-Runnable integrations and paired upstream benchmark results. [Benchmark method](METHOD.md)
+Runnable integrations and paired upstream benchmark results. [Benchmark method](METHOD.md) · [Check the tables](METHOD.md#checking-the-tables)
 
 [Reth](reth/README.md) · [Geth](geth/README.md) · [Nethermind](nethermind/README.md) · [EthereumJS](ethereumjs/README.md) · [Foundry](foundry/README.md) · [Besu](besu/README.md) · [Erigon](erigon/README.md) · [ethrex](ethrex/README.md) · [ZEVM](zevm/README.md) · [evmone / EVMC](evmc/README.md) · [Py-EVM](py-evm/README.md)
 

@@ -1,0 +1,14 @@
+{
+  "README.md": [
+    "scripts/test_go_results.py",
+    "scripts/test_ethrex_results.py",
+    "scripts/test_witness_results.py",
+    "scripts/test_render_readme.py"
+  ],
+  "METHOD.md": [
+    "scripts/test_go_results.py",
+    "scripts/test_ethrex_results.py",
+    "scripts/test_witness_results.py",
+    "scripts/test_render_readme.py"
+  ]
+}

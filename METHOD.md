@@ -92,3 +92,13 @@ Do not add partition or RAID counters to physical drive totals. Other jobs
 also contribute to these counters. Repeat on an idle host before attributing
 a slowdown to a client. A failed driver still produces a diagnostic report
 and exits nonzero. Never use sampler wall time as the payload score.
+
+## Checking the tables
+
+The [index test](scripts/test_render_readme.py) runs the renderer and compares its output byte for byte with the root README. The [Go](scripts/test_go_results.py) and [Ethrex](scripts/test_ethrex_results.py) tests reject missing rows and nonfinite times. The [sequence tests](scripts/test_witness_results.py) check both prelude costs. These checks use recorded samples. To measure performance again, run the individual client workloads.
+
+```sh
+python3 -B -m unittest scripts.test_go_results scripts.test_ethrex_results scripts.test_witness_results scripts.test_render_readme
+```
+
+Update the affected pages in the same change as a [linked test](.smithers/doc-tests.json). [Smithers dependency checks](https://github.com/smithersai/action/blob/201f5da6e2334d60b13ad220f33c391a5403cbab/docs/impact.md)

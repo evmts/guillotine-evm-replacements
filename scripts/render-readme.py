@@ -403,7 +403,7 @@ def render():
     lines = [
         "# Guillotine EVM replacements",
         "",
-        "Runnable integrations and paired upstream benchmark results. [Benchmark method](METHOD.md)",
+        "Runnable integrations and paired upstream benchmark results. [Benchmark method](METHOD.md) · [Check the tables](METHOD.md#checking-the-tables)",
         "",
         " · ".join(f"[{name}]({directory}/README.md)" for name, directory in CLIENTS),
     ]
