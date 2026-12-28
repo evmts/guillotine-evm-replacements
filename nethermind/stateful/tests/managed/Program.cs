@@ -180,11 +180,14 @@ static (string Json, string Root, ulong Gas, string Output) RunSingleCase(string
             world.CreateAccount(caller, 1_000_000);
             world.CreateAccount(target, 500, 1);
             world.InsertCode(target, ValueKeccak.Compute(code), code, BPO2.Instance);
-            if (callee.Length > 0)
+            if (callee.Length > 0 || name == "selfdestruct")
             {
-                byte[] other = Convert.FromHexString(callee);
                 world.CreateAccount(child, 77, 1);
-                world.InsertCode(child, ValueKeccak.Compute(other), other, BPO2.Instance);
+                if (callee.Length > 0)
+                {
+                    byte[] other = Convert.FromHexString(callee);
+                    world.InsertCode(child, ValueKeccak.Compute(other), other, BPO2.Instance);
+                }
             }
             if (name.StartsWith("delegate-code") || name == "extcodehash-delegated")
             {
@@ -291,8 +294,17 @@ static void RunParityMatrix()
             {
                 foreach (var (name, raw, callee) in cases)
                 {
-                    var (json, _, _, _) = RunSingleCase(name, raw, callee);
+                    var (json, _, gas, _) = RunSingleCase(name, raw, callee);
                     Console.WriteLine(json);
+                    // Only an absent beneficiary pays the 25,000 new-account charge.
+                    ulong? expectedGas = name switch
+                    {
+                        "selfdestruct" => 7_603UL,
+                        "selfdestruct-absent" => 32_603UL,
+                        _ => null
+                    };
+                    if (expectedGas is not null && gas != expectedGas)
+                        throw new InvalidOperationException($"Parity [{name}]: expected gas {expectedGas}, got {gas}");
                 }
             }
         }
@@ -684,6 +696,15 @@ static void RunFootprintChecks()
                 replayMethod.Invoke(seededFp, [replayWorld, BPO2.Instance]);
                 if (replayWorld.GetBalance(realCoinbase) != 1_000)
                     throw new InvalidOperationException($"Mempool [{label}]: fee was not remapped to realCoinbase!");
+                if (label == "token-transfer-diff-ts")
+                {
+                    StorageCell slot0 = new(target, UInt256.Zero);
+                    StorageCell slot1 = new(target, UInt256.One);
+                    replayWorld.Get(slot0, out UInt256 replayed0);
+                    replayWorld.Get(slot1, out UInt256 replayed1);
+                    if (replayed0 != 93 || replayed1 != 7)
+                        throw new InvalidOperationException($"Mempool [{label}]: replayed slots {replayed0}/{replayed1}, expected 93/7");
+                }
             }
             finally
             {

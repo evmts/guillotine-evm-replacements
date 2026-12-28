@@ -29,7 +29,7 @@ fi
 lib="$native_dir/lib/$libname"
 test -s "$lib"
 
-# 2. Native ABI, adversarial (12 suites), lifecycle/concurrency, and BOLT stack metadata tests
+# 2. Native ABI, adversarial (13 suites), lifecycle/concurrency, and build/verifier gate tests
 echo "=== [Native 1/4] ABI v3+v4 & Keccak TLS ==="
 python3 -B "$here/native/abi.py" "$lib"
 
@@ -43,8 +43,10 @@ python3 -B "$here/native/test_adversarial.py" "${adv_args[@]}"
 echo "=== [Native 3/4] Lifecycle, Thread Migration & Ownership ==="
 python3 -B "$here/native/test_lifecycle.py" "$lib"
 
-echo "=== [Native 4/4] Linux ELF PT_GNU_STACK Verifier Unit Tests ==="
+echo "=== [Native 4/4] ELF Stack, PGO Gate & Optimized-Mode Unit Tests ==="
 python3 -B "$here/native/test_verify_stack.py"
+python3 -B "$here/native/test_pgo_checks.py"
+python3 -B "$here/native/test_optimized_mode.py"
 
 # 3. Managed Nethermind integration build & tests
 nm_work="$build/nethermind-8b187c8ce01590ea60cfae0aa6cc0665bb70c74e"

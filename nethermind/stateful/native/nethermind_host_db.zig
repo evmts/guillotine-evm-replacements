@@ -1654,6 +1654,8 @@ pub const NethermindHostDb = struct {
         const raw = try self.fetchHostMeta(address);
         const bal = if (raw.exists) std.mem.readInt(u256, &raw.balance, .big) else 0;
         const nonce = if (raw.exists) raw.nonce else 0;
+        // Fetch code before marking the account loaded so a failed fetch can be retried.
+        const host_code: ?HostCodeResult = if (raw.exists) try self.fetchHostCodeBytes(address) else null;
         const entry = try self.markAccountLoaded(address, raw.exists, bal, nonce);
         if (pending) |p| {
             if (!p.isZero()) {
@@ -1670,7 +1672,7 @@ pub const NethermindHostDb = struct {
                     });
                     return;
                 }
-                const code_res = try self.fetchHostCodeBytes(address);
+                const code_res = host_code.?;
                 var acc = Account{
                     .balance = eff_bal,
                     .nonce = nonce,
@@ -1690,7 +1692,7 @@ pub const NethermindHostDb = struct {
         }
         if (!raw.exists) return;
 
-        const code_res = try self.fetchHostCodeBytes(address);
+        const code_res = host_code.?;
         var acc = Account{
             .balance = bal,
             .nonce = nonce,
@@ -2164,6 +2166,43 @@ test "NethermindHostDb rejects partial and oversized v3 bytecode copies fail-clo
         try std.testing.expectError(error.DatabaseCorrupted, db.get_account(addr));
         try std.testing.expectEqual(@as(?NethermindHostDb.Error, error.DatabaseCorrupted), db.failure);
     }
+}
+
+test "NethermindHostDb retries account hydration after a failed code fetch" {
+    const bytecode = [_]u8{ 0x60, 0x01, 0x00 };
+    const Host = struct {
+        short_copies: usize = 1,
+        fn account(_: ?*anyopaque, _: *const [20]u8, out: *GuillotineHostAccount) callconv(.c) bool {
+            out.exists = true;
+            out.balance[31] = 9;
+            out.nonce = 7;
+            return true;
+        }
+        fn code(ctx: ?*anyopaque, _: *const [20]u8, buf: ?[*]u8, len: usize) callconv(.c) usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const ptr = buf orelse return bytecode.len;
+            const n: usize = @min(len, bytecode.len);
+            @memcpy(ptr[0..n], bytecode[0..n]);
+            if (self.short_copies == 0) return n;
+            self.short_copies -= 1;
+            return n - 1;
+        }
+    };
+    var host = Host{};
+    var db = NethermindHostDb.init(std.testing.allocator, .{
+        .get_account = Host.account,
+        .get_code = Host.code,
+    }, &host);
+    defer db.deinit();
+
+    const addr: [20]u8 = @splat(0x44);
+    try std.testing.expectError(error.DatabaseCorrupted, db.get_account(addr));
+    const acc = (try db.get_account(addr)).?;
+    try std.testing.expectEqual(@as(u256, 9), acc.balance);
+    try std.testing.expectEqual(@as(u64, 7), acc.nonce);
+    try std.testing.expectEqualSlices(u8, &bytecode, try db.get_code(acc.code_hash));
+    // The first failure stays recorded even though the retry succeeds.
+    try std.testing.expectEqual(@as(?NethermindHostDb.Error, error.DatabaseCorrupted), db.failure);
 }
 
 test "WorkerCodeStore grows cleanly across 64..4096 boundary and enforces epoch pinning" {

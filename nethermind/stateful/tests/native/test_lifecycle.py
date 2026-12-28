@@ -8,7 +8,8 @@ import sys
 import threading
 from pathlib import Path
 
-assert __debug__, "Run without -O so assertions execute"
+if not __debug__:
+    raise SystemExit("Run without -O so assertions execute")
 assert "GUILLOTINE_NO_KECCAK_CACHE" not in os.environ
 
 u, p = c.c_uint64, c.c_void_p

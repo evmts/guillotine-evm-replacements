@@ -4,6 +4,9 @@ import json
 import sys
 from pathlib import Path
 
+if not __debug__:
+    raise SystemExit("Run without -O so assertions execute")
+
 
 def main() -> None:
     out_dir = Path(sys.argv[1])

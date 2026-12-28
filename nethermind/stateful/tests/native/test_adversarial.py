@@ -5,7 +5,7 @@ Usage:
   python3 -B test_adversarial.py <candidate_lib> [--baseline <baseline_lib>]
 
 Without --baseline, verifies v3 vs v4 self-parity plus exact semantic assertions
-across all 11 suites. With --baseline, also asserts bit-for-bit parity against
+across all 13 suites. With --baseline, also asserts bit-for-bit parity against
 the baseline shared library on every suite.
 """
 import argparse
@@ -15,7 +15,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-assert __debug__, "Run without -O so assertions execute"
+if not __debug__:
+    raise SystemExit("Run without -O so assertions execute")
 assert "GUILLOTINE_NO_KECCAK_CACHE" not in os.environ
 
 u = c.c_uint64
