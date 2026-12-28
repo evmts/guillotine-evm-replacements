@@ -99,6 +99,8 @@ The RPC receipt digests in `prewarm/receipts.json` come from stock Reth.
 From this directory, point `GETH` at a pristine go-ethereum checkout at
 `8f1cb1550562e2066276b9b815af025758e03926`. Use a fresh directory for the
 generated chain. The generator uses deterministic test keys only.
+Run these commands in the same shell as the build above. They reuse its
+`work` and `lib` variables.
 
 ```bash
 fixtures=$(mktemp -d)
@@ -106,7 +108,7 @@ generator="$PWD/prewarm/generate.go"
 (cd "$GETH" && go build -mod=readonly -o "$fixtures/generate" "$generator")
 (cd "$fixtures" && ./generate)
 python3 -m unittest test_replay test_prewarming
-python3 prewarming.py "$RETH" "$LIB" "$fixtures" "$fixtures/results"
+python3 prewarming.py "$work/node/reth-stateful" "$lib" "$fixtures" "$fixtures/results"
 ```
 
 The driver alternates launch order over eight fresh nodes. With

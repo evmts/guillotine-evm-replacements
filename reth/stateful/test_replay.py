@@ -1,12 +1,56 @@
 import json
+import os
 import unittest
 import tempfile
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from copy import deepcopy
 
 import replay
+
+
+class RpcTests(unittest.TestCase):
+    def serve(self, reply):
+        paths = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                paths.append(self.path)
+                body = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return server.server_port, paths
+
+    def test_loopback_ignores_proxy_environment(self):
+        port, paths = self.serve(dict(jsonrpc="2.0", id=1, result="0x1"))
+        # Drop any cached default opener so proxy settings are read again.
+        urllib.request.install_opener(None)
+        self.addCleanup(urllib.request.install_opener, None)
+        # The server doubles as the proxy. A proxied request has an absolute URL.
+        with patch.dict(os.environ, {"http_proxy": f"http://127.0.0.1:{port}"}, clear=True):
+            self.assertEqual(replay.rpc([port, port], b"key", "eth_chainId", []), "0x1")
+        self.assertEqual(paths, ["/"])
+
+    def test_error_names_method_code_and_message(self):
+        error = dict(code=-32602, message="bad payload")
+        port, _ = self.serve(dict(jsonrpc="2.0", id=1, error=error))
+        with self.assertRaisesRegex(ValueError, "engine_newPayloadV4.*-32602.*bad payload"):
+            replay.rpc([port, port], b"key", "engine_newPayloadV4", [])
 
 
 class ParityTests(unittest.TestCase):

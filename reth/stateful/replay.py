@@ -22,6 +22,8 @@ GENESIS = "bd9545ac35013408cb6fc953bfda1aae9f170e7420852978c7c52befe86c045a"
 HEAD = "0x58b0689a8ff37dc82cd2840dabcd79afae585d9a261ac5658e4720a9a5ade187"
 STACK = 128 * 1024 * 1024
 ARMS = ("stock", "guillotine")
+# The node is always on loopback, so ignore any configured HTTP proxy.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def check(ok, detail):
@@ -64,8 +66,10 @@ def rpc(ports, key, method, params):
         headers["Authorization"] = "Bearer " + (message + b"." + signature).decode()
     body = json.dumps(dict(method=method, params=params, id=1, jsonrpc="2.0")).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{ports[int(engine)]}", body, headers)
-    with urllib.request.urlopen(req, timeout=240) as reply:
-        return json.load(reply)["result"]
+    with OPENER.open(req, timeout=240) as reply:
+        response = json.load(reply)
+    check(response.get("error") is None, (method, response.get("error")))
+    return response["result"]
 
 
 def replay_block(call, ref, payload, choice):
