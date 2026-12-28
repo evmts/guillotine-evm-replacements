@@ -46,6 +46,34 @@ class PrewarmingTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     p.verify_events(bad, "guillotine", disabled)
 
+    def test_stack_above_minimum_in_both_modes(self):
+        events = trace()
+        for event in events:
+            event["stack"] = p.replay.STACK + 1
+        for disabled in (True, False):
+            with self.subTest(disabled=disabled):
+                self.assertEqual(p.verify_events(events, "guillotine", disabled), 0)
+
+    def test_transaction_before_second_system_call_in_default_mode(self):
+        events = trace()
+        events[1], events[2] = events[2], events[1]
+        self.assertEqual(p.verify_events(events, "guillotine", False), 0)
+        with self.assertRaisesRegex(ValueError, "unexpected system call"):
+            p.verify_events(events, "guillotine", True)
+
+    def test_stock_backend_without_fusion_in_both_modes(self):
+        for disabled in (True, False):
+            with self.subTest(disabled=disabled):
+                events = trace()
+                for event in events:
+                    event["engine"] = "stock"
+                    event["backend"] = "evm2"
+                    del event["fusion"]
+                self.assertEqual(p.verify_events(events, "stock", disabled), 0)
+                events[2]["backend"] = "evmc"
+                with self.assertRaisesRegex(ValueError, "backend"):
+                    p.verify_events(events, "stock", disabled)
+
     def test_wrong_block_boundary(self):
         events = trace()
         events[2], events[6] = events[6], events[2]

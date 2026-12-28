@@ -27,6 +27,13 @@ class StackTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         verify(path)
 
+    def test_truncated_program_header(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "lib.so"
+            path.write_bytes(image(RW)[:ELF.size + PHDR.size - 1])
+            with self.assertRaisesRegex(ValueError, "^truncated program header table$"):
+                verify(path)
+
 
 if __name__ == "__main__":
     unittest.main()
