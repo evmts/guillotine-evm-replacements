@@ -76,6 +76,13 @@ class VerifierTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 REPORT["audit"](lines, DATA)
 
+    def test_duplicate_fields_cannot_hide_a_failed_process(self):
+        raw = self.raw[0].lstrip()
+        self.assertTrue(raw.startswith(b"{"))
+        duplicate = b'{"exit":1,' + raw[1:]
+        with self.assertRaisesRegex(ValueError, "duplicate.*exit"):
+            REPORT["audit"]([duplicate, *self.raw[1:]], DATA)
+
     def test_archives(self):
         for host in REPORT["HOSTS"]:
             scores = REPORT["read"](ROOT, host)

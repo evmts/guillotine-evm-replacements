@@ -23,6 +23,14 @@ CONTRASTS = (
 )
 
 
+def observation_fields(pairs):
+    row = {}
+    for name, value in pairs:
+        require(name not in row, f"duplicate observation field: {name}")
+        row[name] = value
+    return row
+
+
 def audit(lines, data):
     keys = list(RUN["schedule"]())
     require(len(lines) == len(keys), "incomplete observations")
@@ -30,7 +38,7 @@ def audit(lines, data):
     end = 0
     for line, case in zip(lines, keys):
         panel, client, rep, cell = case
-        row = json.loads(line)
+        row = json.loads(line, object_pairs_hook=observation_fields)
         require(type(row["exit"]) is int and row["t"] >= end, "exit status or overlapping processes")
         end = row["end"]
         result = RUN["check"](row, data, case)
