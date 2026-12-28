@@ -71,7 +71,14 @@ nethermind/stateful/build-node.sh
 Verify exported symbols and zero runtime LLVM dependency:
 
 ```bash
-readelf -d "$NODE_OUT_DIR/libguillotine_stateful.so" | grep -i llvm && exit 1 || echo "OK: no runtime LLVM"
+(
+    dynamic=$(readelf -d "$NODE_OUT_DIR/libguillotine_stateful.so") || exit 1
+    if grep -qi llvm <<<"$dynamic"; then
+        echo "ERROR: runtime LLVM dependency" >&2
+        exit 1
+    fi
+    echo "OK: no runtime LLVM"
+)
 nm -gD "$NODE_OUT_DIR/libguillotine_stateful.so" | grep -E 'nm_(new|free|execute_osaka_v3|execute_osaka_v4|stats_v1|keccak_state|no_llvm_v1)'
 ```
 
@@ -106,6 +113,8 @@ Then merge and build the PGO + BOLT-instrumented DSO:
 nethermind/stateful/build-linux-pgo-bolt.sh pgo-bolt-prep "$PGO_WORK" "$PGO_WORK/profraw"
 ```
 
+Rerunning this stage deletes `profile.*.fdata` from `$PGO_WORK`, because those profiles describe the previous input library. Copy any you want to keep first.
+
 ### Stage 3: Collect Prior-Only BOLT Profiles (`26,607,980..26,608,029`) and Emit Final DSO
 
 1. Advance a fresh clone through unprofiled prefix blocks `26,607,930..26,607,979` using `$PGO_WORK/pgo/lib/libguillotine_stateful.so`.
@@ -129,7 +138,7 @@ Before running the scored range, replay `26,607,930..26,608,029` on identical fr
 
 Required gates before scoring:
 1. Bit-for-bit identical block hashes, state roots, receipt roots, gas used, and logs blooms across all 100 prior blocks (`26,607,930..26,608,029`).
-2. `NM_DIRECT_STATS` confirms: `keccak_entries == 131072`, `keccak_max_len == 87`, `fusion == 1`, `cold_tier0 == 1`, `tier2 == 1`, `tier3_llvm == 0`, `compile_failures == 0`, `native_frames > 0`.
+2. `NM_DIRECT_STATS` writes a 24-element JSON array. Using the [index table](stateful/README.md#native-stats-array), confirm: `[0] keccak_entries == 131072`, `[1] keccak_max_len == 87`, `[2] fusion == 1`, `[3] cold_tier0 == 1`, `[4] tier2 == 1`, `[5] tier3_llvm == 0`, `[18] compile_failures == 0`, `[15] native_frames > 0`.
 3. Capture `FootprintRecorder` / `BlockCachePreWarmer` handoff metrics (`accepted`, `missing`, `rejected`, receipt dispatch frames) and `perf` breakdown on prior blocks only.
 
 ---

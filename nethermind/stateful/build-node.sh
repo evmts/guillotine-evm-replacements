@@ -47,10 +47,17 @@ test -s "$native_dir/lib/$libname"
 # 2. Prepare disposable patched Nethermind source tree (never mutates NETHERMIND_SOURCE)
 nm_work="$build/nethermind-${NETHERMIND_COMMIT}"
 nm_stamp="$nm_work/.stateful-injected"
-if [ ! -f "$nm_stamp" ]; then
+# The stamp is a copy of the injector, so changed edits get a fresh tree.
+if ! cmp -s "$here/managed/inject.py" "$nm_stamp"; then
     rm -rf "$nm_work"
     mkdir -p "$nm_work"
-    if [ -n "${NETHERMIND_SOURCE:-}" ] && [ -d "$NETHERMIND_SOURCE/src/Nethermind" ]; then
+    if [ -n "${NETHERMIND_SOURCE:-}" ] && [ -e "$NETHERMIND_SOURCE/.git" ]; then
+        if ! git -C "$NETHERMIND_SOURCE" cat-file -e "${NETHERMIND_COMMIT}^{commit}" 2>/dev/null; then
+            echo "NETHERMIND_SOURCE does not contain commit ${NETHERMIND_COMMIT}" >&2
+            exit 1
+        fi
+        git -C "$NETHERMIND_SOURCE" archive "$NETHERMIND_COMMIT" | tar -x -C "$nm_work"
+    elif [ -n "${NETHERMIND_SOURCE:-}" ] && [ -d "$NETHERMIND_SOURCE/src/Nethermind" ]; then
         (cd "$NETHERMIND_SOURCE" && tar --exclude=.git --exclude=artifacts --exclude=bin --exclude=obj -cf - .) | tar -x -C "$nm_work"
     else
         echo "Fetching pinned Nethermind ${NETHERMIND_COMMIT} from GitHub..."
@@ -63,7 +70,7 @@ if [ "${NETHERMIND_OFFLINE:-0}" != "1" ]; then
     inject_args+=("--pin-crypto")
 fi
 python3 "$here/managed/inject.py" "$nm_work" ${inject_args[@]+"${inject_args[@]}"}
-touch "$nm_stamp"
+cp "$here/managed/inject.py" "$nm_stamp"
 
 # 3. Build or publish Nethermind
 dotnet_extra=()

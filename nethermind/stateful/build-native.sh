@@ -40,10 +40,12 @@ fi
 work="$build/guillotine-${GUILLOTINE_COMMIT}"
 stamp="$work/.stateful-patched"
 
-if [ ! -f "$stamp" ]; then
+# The stamp is a copy of the applied patch, so a changed patch gets a fresh tree.
+if ! cmp -s "$here/native/guillotine-stateful.patch" "$stamp"; then
     rm -rf "$work"
     mkdir -p "$work"
-    if [ -n "${GUILLOTINE_SOURCE:-}" ] && [ -d "$GUILLOTINE_SOURCE/.git" ]; then
+    # .git is a file in worktrees and submodules.
+    if [ -n "${GUILLOTINE_SOURCE:-}" ] && [ -e "$GUILLOTINE_SOURCE/.git" ]; then
         if ! git -C "$GUILLOTINE_SOURCE" cat-file -e "${GUILLOTINE_COMMIT}^{commit}" 2>/dev/null; then
             echo "GUILLOTINE_SOURCE does not contain commit ${GUILLOTINE_COMMIT}" >&2
             exit 1
@@ -59,7 +61,7 @@ if [ ! -f "$stamp" ]; then
     cp "$here/native/stateful.zig" "$work/src/stateful.zig"
     cp "$here/native/nethermind_host_db.zig" "$work/src/nethermind_host_db.zig"
     (cd "$work" && patch -p1 --batch --forward < "$here/native/guillotine-stateful.patch")
-    touch "$stamp"
+    cp "$here/native/guillotine-stateful.patch" "$stamp"
 else
     # Keep adapter Zig files synced if edited during iterative development
     cp "$here/native/stateful.zig" "$work/src/stateful.zig"

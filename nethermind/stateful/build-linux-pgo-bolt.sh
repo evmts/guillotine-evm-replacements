@@ -9,7 +9,7 @@
 #   Stage 2 (build PGO + BOLT-instrumented library from prior-only profraw files):
 #     LLVM_BIN=/path/to/llvm23/bin ./build-linux-pgo-bolt.sh pgo-bolt-prep <work_dir> <profraw_dir>
 #
-#   Stage 3 (apply BOLT from prior-only fdata files -> <work_dir>/final/libguillotine_stateful.so):
+#   Stage 3 (apply BOLT from prior-only fdata files -> <work_dir>/final/lib/libguillotine_stateful.so):
 #     LLVM_BIN=/path/to/llvm23/bin ./build-linux-pgo-bolt.sh bolt-apply <work_dir> <fdata_dir>
 #
 # IMPORTANT: PGO and BOLT profiles MUST be collected strictly on prior blocks
@@ -102,6 +102,8 @@ PY
         STATEFUL_OBJECT="$work/use.o" STATEFUL_RELOCS=1 BUILD_JOBS="$jobs" \
             "$here/build-native.sh" --out "$work/pgo"
         cp "$work/pgo/lib/libguillotine_stateful.so" "$work/input.so"
+        # Profiles left by an earlier run describe the previous input.so.
+        rm -f "$work"/profile.*.fdata
         if [ -f "$src_tree/scripts/bolt-sanitize-symbols.py" ]; then
             python3 "$src_tree/scripts/bolt-sanitize-symbols.py" "$work/input.so"
         fi

@@ -44,6 +44,39 @@ Reproducible, production stateful integration of Guillotine (`evmts/guillotine` 
 - Optional coverage audit JSONL: `NM_TEST_COVERAGE=/path/to/frames.jsonl`
 - Optional process-exit native stats JSON: `NM_DIRECT_STATS=/path/to/stats.json`
 
+### Native stats array
+
+`NM_DIRECT_STATS` writes the 24 values from `nm_stats_v1` as an unlabelled JSON array.
+Indexes 0 to 12 are build settings. Indexes 13 to 23 are totals across live and freed workers.
+A call that fails before execution finishes is not counted.
+
+| Index | Name | Meaning |
+|---|---|---|
+| 0 | `keccak_entries` | Keccak cache entries |
+| 1 | `keccak_max_len` | Longest cached Keccak input in bytes |
+| 2 | `fusion` | 1 if fusion is enabled |
+| 3 | `cold_tier0` | 1 if Cold Tier 0 is enabled |
+| 4 | `tier2` | 1 if the native JIT is supported |
+| 5 | `tier3_llvm` | 1 if the LLVM tier is enabled |
+| 6 | `call_threshold` | Tier policy call threshold |
+| 7 | `min_code_bytes` | Tier policy minimum code size |
+| 8 | `gas_min` | Tier policy minimum gas |
+| 9 | `gas_per_byte` | Tier policy gas per code byte |
+| 10 | `compile_floor_bytes` | Tier policy compile floor |
+| 11 | `cache_capacity` | Native code cache entries |
+| 12 | `max_native_bytes` | Native code size limit |
+| 13 | `executions` | Top-level executions |
+| 14 | `frames` | Executed frames |
+| 15 | `native_frames` | Frames run by the native JIT |
+| 16 | `compiles` | Completed compilations |
+| 17 | `compile_attempts` | Attempted compilations |
+| 18 | `compile_failures` | Failed compilations |
+| 19 | `evictions` | Native code cache evictions |
+| 20 | `tier1` | Change in the engine's `nmTier1` counter |
+| 21 | `keccak_cold_starts` | Executions that began with Keccak cache status 0 |
+| 22 | `keccak_status_2` | Executions that ended with Keccak cache status 2 |
+| 23 | `worker_first_calls` | Executions that were their worker's first call |
+
 ## Build & Verify
 
 ```sh
@@ -58,6 +91,14 @@ GUILLOTINE_SOURCE=/path/to/guillotine NETHERMIND_SOURCE=/path/to/nethermind \
 GUILLOTINE_SOURCE=/path/to/guillotine NETHERMIND_SOURCE=/path/to/nethermind \
   BUILD_JOBS=2 ./build-node.sh
 ```
+
+If `GUILLOTINE_SOURCE` or `NETHERMIND_SOURCE` is a Git checkout, worktree or submodule, the
+scripts export the pinned commit and ignore local edits. They fail if it does not contain the
+pin. A directory without `.git` is copied as is, so its revision cannot be checked.
+Changing `guillotine-stateful.patch` or `inject.py` recreates the matching source tree.
+
+Run `python3 -B tests/native/test_build_inputs.py` from this directory to test this with stub
+build tools.
 
 See [../LINUX.md](../LINUX.md) for full Linux x86_64 reproduction, prior-only PGO/BOLT instructions (`26,607,930..26,608,029`), and scored EXPB (`26,608,030..26,609,029`) readiness.
 
