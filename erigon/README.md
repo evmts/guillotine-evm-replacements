@@ -19,14 +19,7 @@ Median of nine alternating pairs on an AMD Ryzen 5 PRO 3600 running Ubuntu 24.04
 | `loop2-100M` | 103.67 ms/call | 12.30 ms/call | 8.43× |
 | `loop3-100M` | 102.90 ms/call | 12.18 ms/call | 8.45× |
 
-Set `GUILLOTINE_EVMC_LIB` to the absolute path of the shared library before running the suite.
-
-```sh
-python3 scripts/checkout-forks.py erigon
-patch -d erigon/upstream -p1 < erigon/official-runtime.patch
-python3 geth/measure.py erigon erigon/upstream --suite upstream \
-  --library "$GUILLOTINE_EVMC_LIB" --out /tmp/erigon-upstream-results.json
-```
+See [Reproduce](#reproduce) for the commands to run both suites.
 
 ## Secondary frame measurements
 
@@ -46,15 +39,30 @@ The Guillotine library was built with Zig 0.17.1 and `zig build evmc shared napi
 
 Use Go 1.26.8, a C/C++ compiler, Python 3.11 or later, and the Guillotine EVMC library built with Zig 0.17.1 and `-Doptimize=ReleaseFast`.
 
-Run from the benchmark repository root. Set `GUILLOTINE_EVMC_LIB` to the absolute path of the Guillotine shared library.
+Run from the benchmark repository root with `jj` and `patch` on your PATH. Set `GUILLOTINE_EVMC_LIB` to the absolute path of the shared library. Run the frame suite on the clean fork first. Then apply the official workload patch once and run the upstream suite.
 
 ```sh
-python3 scripts/checkout-forks.py erigon
-python3 geth/measure.py erigon erigon/upstream --suite frames \
-  --library "$GUILLOTINE_EVMC_LIB" --out /tmp/erigon-results.json
+(
+  set -e
+  python3 scripts/checkout-forks.py erigon
+  python3 geth/measure.py erigon erigon/upstream --suite frames \
+    --library "$GUILLOTINE_EVMC_LIB" --out /tmp/erigon-results.json
+
+  patch -d erigon/upstream -p1 < erigon/official-runtime.patch
+  python3 geth/measure.py erigon erigon/upstream --suite upstream \
+    --library "$GUILLOTINE_EVMC_LIB" --out /tmp/erigon-upstream-results.json
+)
 ```
 
-Add `--cpu <logical-cpu>` on Linux to pin both backends to the same core. The script runs the Go parity example before collecting samples.
+Add `--cpu <logical-cpu>` to either measurement on Linux to pin both backends to the same core. The frame suite runs the Go parity test before collecting samples. The upstream suite checks the pinned revision and verifies that the patch can be reversed.
+
+### Repeat a run
+
+The patch stays in `erigon/upstream`. The checkout script requires a clean fork at the pinned revision, so inspect `jj --no-pager -R erigon/upstream diff --git` before repeating the setup.
+
+- **Upstream suite only** — With just the official patch applied, rerun the last `measure.py` command.
+- **Both suites** — If the only changes are from the patch, undo it with `patch -d erigon/upstream -R -p1 < erigon/official-runtime.patch` and repeat the sequence.
+- **Other local edits** — Leave the checkout intact. From the benchmark repository root, run `jj --no-pager workspace add -r @ ../erigon-bench-clean`. Run the sequence in that new workspace.
 
 ## Stateful node integration
 
